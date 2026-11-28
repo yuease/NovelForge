@@ -263,3 +263,42 @@ class StagePolicyIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated["llmConfig"]["budgetProfile"], "balanced")
         self.assertNotIn("stageBudgets", updated["llmConfig"])
         self.assertEqual(updated["llmConfig"]["stageThinking"], {"chapter_verify": "medium"})
+
+    async def test_retitle_and_drift_patch_scale_output_budget_for_thinking_models(self):
+        sent = []
+
+        async def handler(request):
+            body = json.loads(request.content)
+            sent.append((body["model"], body.get("reasoning_effort"), body.get("max_tokens")))
+            if "补丁" in body["messages"][0]["content"] or "DRIFT_PATCH" in body["messages"][0]["content"]:
+                return chat_ok('{"patches": []}')
+            return chat_ok("港口夜审")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            runtime = PipelineRuntime(self.store, client=client)
+            job_id = self.store.create_job()["id"]
+            # 1) Retitle with thinking-capable model (gemini-4-hydrogen) gets 2048 instead of 128
+            hydrogen = {"provider": "openai", "baseUrl": LOCAL, "apiKey": "k", "model": "gemini-4-hydrogen"}
+            ambiguous_body = "一吨起拍销往内海，两吨起拍运往外港。"
+            title, meta = await runtime._reconcile_title(
+                job_id, 1, "十吨起拍", ambiguous_body, [], hydrogen,
+            )
+            self.assertEqual(title, "港口夜审")
+            self.assertEqual(meta["method"], "llm")
+            self.assertEqual(sent[0], ("gemini-4-hydrogen", "minimal", 2048))
+
+            # 2) Retitle with explicitly elevated archive thinking gets 4096
+            await runtime._reconcile_title(
+                job_id, 2, "十吨起拍", ambiguous_body, [],
+                {**hydrogen, "stageThinking": {"archive": "high"}},
+            )
+            self.assertEqual(sent[1], ("gemini-4-hydrogen", "high", 4096))
+
+            # 3) Drift patch: low -> 4096, high -> 16384
+            prompt = {"system": "[TASK:DRIFT_PATCH]\n返回补丁 JSON", "prompt": "测试"}
+            await runtime._request_drift_patch(job_id, hydrogen, prompt)
+            self.assertEqual(sent[2], ("gemini-4-hydrogen", "low", 4096))
+
+            await runtime._request_drift_patch(job_id, {**hydrogen, "stageThinking": {"chapter_verify": "high"}}, prompt)
+            self.assertEqual(sent[3], ("gemini-4-hydrogen", "high", 16_384))
+

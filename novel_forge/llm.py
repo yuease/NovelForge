@@ -1141,9 +1141,12 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
         budget = max(budget, min(_env_positive_int("NOVEL_FORGE_MIN_OUTPUT_TOKENS", 0), DEFAULT_MAX_TOKENS))
     if transport == "vertex" and stage != "RETITLE":
         budget = max(1024, budget or DEFAULT_MAX_TOKENS)
-    if transport == "openai" and guard and apply_output_floor and stage != "RETITLE":
-        eff = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) else ""
-        if eff in ("medium", "high") or (not eff and is_openai_gemini_model(creds.provider, creds.model) and creds.thinking_mode == "enabled"):
+    if guard and apply_output_floor and stage != "RETITLE":
+        if transport == "openai":
+            eff = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) else ""
+            if eff in ("medium", "high") or (not eff and is_openai_gemini_model(creds.provider, creds.model) and creds.thinking_mode == "enabled"):
+                budget = max(budget, 16_384)
+        elif transport == "deepseek" and creds.thinking_mode == "enabled":
             budget = max(budget, 16_384)
     rejected_at = math.inf
     truncation = None

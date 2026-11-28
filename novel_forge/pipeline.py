@@ -1450,7 +1450,16 @@ class PipelineRuntime:
             request = build_retitle_prompt(planned_title=planned_title, conflicts=conflicts, chapter_text=body,
                                            recent_titles=recent_titles)
             try:
-                reply = await self._llm(job_id, "chapter_retitle", auxiliary, request, 0.2, max_tokens=128)
+                effective = _stage_llm_config("chapter_retitle", auxiliary)
+                cap = thinking_capability(effective.get("provider"), effective.get("model"), effective.get("baseUrl"))
+                effort = effective.get("reasoningEffort")
+                if effective.get("thinkingMode") == "enabled" or effort in ("medium", "high"):
+                    retitle_max_tokens = 4096
+                elif effective.get("provider") != "mock" and (cap != "none" or effort):
+                    retitle_max_tokens = 2048
+                else:
+                    retitle_max_tokens = 128
+                reply = await self._llm(job_id, "chapter_retitle", auxiliary, request, 0.2, max_tokens=retitle_max_tokens)
             except LLMError:
                 reply = {}
             candidate = clean_retitle(str(reply.get("text") or ""))
@@ -1769,7 +1778,13 @@ class PipelineRuntime:
     async def _request_drift_patch(self, job_id, config, prompt):
         effective = _stage_llm_config("drift_patch", config)
         effort = effective.get("reasoningEffort")
-        max_tokens = 4096 if effort in ("low", "medium", "high") else 2400
+        cap = thinking_capability(effective.get("provider"), effective.get("model"), effective.get("baseUrl"))
+        if effective.get("thinkingMode") == "enabled" or effort in ("medium", "high"):
+            max_tokens = 16_384
+        elif effort == "low" or cap == "always":
+            max_tokens = 4096
+        else:
+            max_tokens = 2400
         options = {**_llm_options(effective), "retries": 0, "max_tokens": max_tokens, "apply_output_floor": False}
         return await call_llm(**options, **prompt, temperature=0.1, cache_key=f"nf-drift-{job_id}"[:64],
                               store=self.store, client=self.client)
