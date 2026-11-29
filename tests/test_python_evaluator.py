@@ -395,3 +395,73 @@ class EvaluationCompatibilityTests(unittest.TestCase):
         self.assertEqual(evaluator.evaluation_source(job, chapters), source)
         self.assertEqual(evaluator.collect_book_signals(chapters), signals)
         self.assertNotEqual(evaluator.evaluation_source(job, chapters[::-1]), source)
+
+    def test_export_evaluation_report_markdown_json_and_http_routes(self):
+        from fastapi.testclient import TestClient
+        from novel_forge.app import create_app
+        from novel_forge.storage import Store
+
+        report = {
+            "evaluatedAt": "2026-11-30T02:00:00Z",
+            "mode": "full",
+            "models": {"flash": "gemini-3.8-flash", "pro": "gemini-4-argon"},
+            "bookTitle": "潮汐档案",
+            "totalChapters": 120,
+            "totalWords": 300000,
+            "readiness": "major_rework",
+            "overallSummary": "中后段节奏拖沓，需集中收束三条暗线。",
+            "topVerdicts": {
+                "openingHook": {"verdict": "强", "summary": "开篇悬念抓人。"},
+                "middlePacing": {"verdict": "偏慢", "summary": "中段支线过多。"},
+                "endingPayoff": {"verdict": "合格", "summary": "主线回收基本完整。"},
+            },
+            "sixDimensions": {
+                "plotAndPacing": {"score": 2.5, "chapterNumber": 68, "comment": "中段水章偏多", "evidence": "连查三日未果", "fixAdvice": "合并第66-69章"},
+            },
+            "blindReaderFirst3Chapters": {
+                "whyKeepReading": [{"chapterNumber": 1, "quote": "铜钥刻着海燕号", "reason": "悬念钩子利落"}],
+                "whereToSkip": [{"chapterNumber": 3, "quote": "他又解释了一遍规则", "reason": "说教偏长"}],
+            },
+            "aiFlavorIssues": [
+                {"id": "i2", "chapterNumber": 80, "category": "over_explaining", "priority": "P1", "quote": "他暗想这就是真相", "impact": "画蛇添足", "suggestion": "删去心理补白"},
+                {"id": "i1", "chapterNumber": 12, "category": "inconsistent_details", "priority": "P0", "quote": "三百贯写成五百贯", "impact": "账目矛盾", "suggestion": "统一为三百贯"},
+            ],
+            "rewritePlan": ["先修前20章账目硬伤", "压缩中段重复调查桥段"],
+        }
+
+        md = evaluator.export_evaluation_report(report, book_title="潮汐档案", fmt="md")
+        self.assertEqual(md["filename"], "潮汐档案-评估报告.md")
+        self.assertIn("# 《潮汐档案》全书评估报告", md["content"])
+        self.assertIn("建议大修结构", md["content"])
+        self.assertIn("[P0] 第 12 章", md["content"])
+        # P0 sorts before P1
+        self.assertLess(md["content"].index("[P0]"), md["content"].index("[P1]"))
+
+        js = evaluator.export_evaluation_report(report, book_title="潮汐档案", fmt="json")
+        self.assertEqual(js["filename"], "潮汐档案-评估报告.json")
+        self.assertEqual(json.loads(js["content"])["readiness"], "major_rework")
+
+        with self.assertRaises(evaluator.EvaluationError):
+            evaluator.export_evaluation_report(report, fmt="pdf")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(Path(tmp))
+            with TestClient(app) as client:
+                store: Store = app.state.store
+                job = store.create_job({"title": "潮汐档案", "premise": "测试"})
+                self.assertEqual(client.get(f"/api/jobs/{job['id']}/evaluation/export").status_code, 409)
+                self.assertEqual(client.get("/api/jobs/nonexistent/evaluation/export").status_code, 404)
+                store.update_job(job["id"], {"evaluationReport": report})
+
+                r_md = client.get(f"/api/jobs/{job['id']}/evaluation/export?format=md")
+                self.assertEqual(r_md.status_code, 200)
+                self.assertIn("attachment; filename*=UTF-8''", r_md.headers["content-disposition"])
+                self.assertIn("# 《潮汐档案》全书评估报告", r_md.text)
+
+                r_json = client.get(f"/api/jobs/{job['id']}/evaluation/export?format=json")
+                self.assertEqual(r_json.status_code, 200)
+                self.assertEqual(r_json.json()["totalChapters"], 120)
+
+                r_bad = client.get(f"/api/jobs/{job['id']}/evaluation/export?format=docx")
+                self.assertEqual(r_bad.status_code, 400)
+

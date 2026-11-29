@@ -18,7 +18,10 @@ from .acceptance import run_acceptance
 from .book_plan import collect_boundary_state, is_v2_book_plan
 from .candidate_rounds import CandidateRounds
 from .editor_desk import EditorDesk
-from .evaluator import EvaluationError, de_ai_rewrite_chapters, is_book_evaluation_running, recover_interrupted_evaluations, start_book_evaluation
+from .evaluator import (
+    EvaluationError, de_ai_rewrite_chapters, export_evaluation_report, is_book_evaluation_running,
+    recover_interrupted_evaluations, start_book_evaluation,
+)
 from .hotspots import generate_concept
 from .llm import LLMError, test_connection
 from .openai_siwc import OpenAISiwc, SiwcError
@@ -595,6 +598,16 @@ def create_app(data_dir: Path | None = None, *, client=None):
             headers["X-Fanqie-Within-Limit"] = str(not exported["exceedsFanqieLimit"]).lower()
         return Response(exported["content"], media_type=exported["contentType"], headers=headers)
 
+    @app.get("/api/jobs/{job_id}/evaluation/export")
+    async def export_evaluation(job_id: str, format: str = "md"):
+        job = await asyncio.to_thread(app.state.store.get_job_record, job_id)
+        if job is None:
+            return error_response("Job not found", 404)
+        title = job.get("title") or (job.get("bookPlan") or {}).get("title") or ""
+        exported = export_evaluation_report(job.get("evaluationReport"), book_title=title, fmt=format)
+        headers = {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(exported["filename"], safe="")}
+        return Response(exported["content"], media_type=exported["contentType"], headers=headers)
+
     @app.post("/api/test/run-acceptance")
     async def acceptance(request: Request):
         payload = await job_payload(request)
@@ -630,6 +643,15 @@ def create_app(data_dir: Path | None = None, *, client=None):
     @app.get("/api/jobs/{job_id}/revisions/{revision_id}/round-evaluations/{turn}")
     def candidate_assessment(job_id: str, revision_id: str, turn: int, request: Request):
         return request.app.state.candidate_rounds.detail(job_id, revision_id, turn)
+
+    @app.get("/api/jobs/{job_id}/revisions/{revision_id}/round-evaluations/{turn}/export")
+    def export_candidate_assessment(job_id: str, revision_id: str, turn: int, request: Request, format: str = "md"):
+        detail = request.app.state.candidate_rounds.detail(job_id, revision_id, turn)
+        job = app.state.store.get_job_record(job_id) or {}
+        base_title = job.get("title") or (job.get("bookPlan") or {}).get("title") or "作品"
+        exported = export_evaluation_report(detail.get("report"), book_title=f"{base_title}-第{turn + 1}版候选稿", fmt=format)
+        headers = {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(exported["filename"], safe="")}
+        return Response(exported["content"], media_type=exported["contentType"], headers=headers)
 
     @app.post("/api/jobs/{job_id}/revisions/{revision_id}/round-evaluations/{turn}", status_code=202)
     async def candidate_assessment_action(job_id: str, revision_id: str, turn: int, request: Request):

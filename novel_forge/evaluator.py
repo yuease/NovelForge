@@ -1124,3 +1124,172 @@ async def de_ai_rewrite_chapters(store, job_id, *, chapter_numbers=None, priorit
         "level": "info", "stage": "de_ai", "message": f"✨ 完成定点去 AI 味精修：已处理 {descriptions}，当前全书 {total} 字",
     })
     return {"job": result, "updatedChapters": updated, "evaluationReport": result.get("evaluationReport")}
+
+
+_READINESS_EXPORT_LABELS = {
+    "ready_to_submit": "可准备投稿",
+    "revise_recommended": "建议精修",
+    "major_rework": "建议大修结构",
+}
+_CATEGORY_EXPORT_LABELS = {item["id"]: item["label"] for item in AI_FLAVOR_CATEGORIES}
+_PRIORITY_ORDER = {"P0": 0, "P1": 1, "P2": 2}
+
+
+def render_evaluation_markdown(report, *, book_title="") -> str:
+    data = _dict(report)
+    title = str(book_title or data.get("bookTitle") or "未命名作品").strip()
+    readiness_key = str(data.get("readiness") or "")
+    readiness = _READINESS_EXPORT_LABELS.get(readiness_key, readiness_key or "待定")
+    models = _dict(data.get("models"))
+    dims = _dict(data.get("sixDimensions"))
+    scores = [
+        _dict(dims.get(d["id"])).get("score")
+        for d in SIX_DIMENSION_DEFS
+        if isinstance(_dict(dims.get(d["id"])).get("score"), (int, float))
+    ]
+    avg = f"{sum(scores) / len(scores):.1f} / 5" if scores else "—"
+    issues = [row for row in (data.get("aiFlavorIssues") or []) if isinstance(row, dict)]
+    p_counts = {p: sum(1 for item in issues if item.get("priority") == p) for p in ("P0", "P1", "P2")}
+
+    lines = [
+        f"# 《{title}》全书评估报告",
+        "",
+        "## 基本信息",
+        f"- 评估结论：**{readiness}**（六维均分：{avg}）",
+        f"- 篇幅：{data.get('totalChapters') or '—'} 章 / {data.get('totalWords') or '—'} 字",
+        f"- 评估时间：{data.get('evaluatedAt') or '—'}",
+        f"- 评估模式：{data.get('mode') or 'full'}",
+    ]
+    model_parts = [f"{label}：`{models[key]}`" for key, label in (("flash", "初审"), ("pro", "精读")) if models.get(key)]
+    if model_parts:
+        lines.append(f"- 使用模型：{' · '.join(model_parts)}")
+    lines.append(f"- 问题汇总：共 {len(issues)} 条（P0 必须修 {p_counts['P0']} · P1 建议改 {p_counts['P1']} · P2 可打磨 {p_counts['P2']}）")
+
+    if data.get("overallSummary"):
+        lines.extend(["", "## 主编总体判断", "", str(data["overallSummary"]).strip()])
+
+    verdicts = _dict(data.get("topVerdicts"))
+    verdict_rows = [
+        ("开头想不想追", _dict(verdicts.get("openingHook"))),
+        ("中段读不读得下去", _dict(verdicts.get("middlePacing"))),
+        ("结尾值不值得", _dict(verdicts.get("endingPayoff"))),
+    ]
+    if any(row for _, row in verdict_rows):
+        lines.extend(["", "## 三问结论", ""])
+        for label, row in verdict_rows:
+            if row:
+                lines.append(f"- **{label}**（{row.get('verdict') or '—'}）：{row.get('summary') or '—'}")
+
+    if dims:
+        lines.extend(["", "## 六维评分", ""])
+        for d in SIX_DIMENSION_DEFS:
+            item = _dict(dims.get(d["id"]))
+            if not item:
+                continue
+            ch = f" · 代表第 {item['chapterNumber']} 章" if item.get("chapterNumber") else ""
+            lines.append(f"### {d['label']}：{item.get('score', '—')} / 5{ch}")
+            if item.get("comment"):
+                lines.append(f"- 点评：{item['comment']}")
+            if item.get("evidence"):
+                lines.append(f"- 原文证据：「{item['evidence']}」")
+            if item.get("fixAdvice"):
+                lines.append(f"- 改稿建议：{item['fixAdvice']}")
+            lines.append("")
+
+    blind = _dict(data.get("blindReaderFirst3Chapters"))
+    keep = [row for row in (blind.get("whyKeepReading") or []) if isinstance(row, dict)]
+    skip = [row for row in (blind.get("whereToSkip") or []) if isinstance(row, dict)]
+    if keep or skip:
+        lines.extend(["## 前三章盲测反馈", ""])
+        if keep:
+            lines.append("### 为什么会追下去")
+            for row in keep:
+                ch = f"第 {row['chapterNumber']} 章 · " if row.get("chapterNumber") else ""
+                quote_part = f"「{row['quote']}」—— " if row.get("quote") else ""
+                lines.append(f"- {ch}{quote_part}{row.get('reason') or ''}")
+            lines.append("")
+        if skip:
+            lines.append("### 哪里可能会弃书")
+            for row in skip:
+                ch = f"第 {row['chapterNumber']} 章 · " if row.get("chapterNumber") else ""
+                quote_part = f"「{row['quote']}」—— " if row.get("quote") else ""
+                lines.append(f"- {ch}{quote_part}{row.get('reason') or ''}")
+            lines.append("")
+
+    plan = [str(step).strip() for step in (data.get("rewritePlan") or []) if str(step).strip()]
+    if plan:
+        lines.extend(["## 改稿建议清单", ""])
+        for idx, step in enumerate(plan, 1):
+            lines.append(f"{idx}. {step}")
+        lines.append("")
+
+    if issues:
+        ordered = sorted(
+            issues,
+            key=lambda row: (_PRIORITY_ORDER.get(str(row.get("priority") or ""), 9), _chapter_number(row), str(row.get("id") or "")),
+        )
+        lines.extend([f"## 问题清单（共 {len(ordered)} 条）", ""])
+        for idx, item in enumerate(ordered, 1):
+            priority = str(item.get("priority") or "P2")
+            cat = _CATEGORY_EXPORT_LABELS.get(str(item.get("category") or ""), str(item.get("category") or "其他"))
+            ch = f"第 {item['chapterNumber']} 章" if item.get("chapterNumber") else "全书"
+            status = "（已精修）" if item.get("resolved") else ""
+            lines.append(f"{idx}. **[{priority}] {ch} · {cat}**{status}")
+            if item.get("impact"):
+                lines.append(f"   - 问题：{item['impact']}")
+            if item.get("quote"):
+                lines.append(f"   - 原文：「{item['quote']}」")
+            if item.get("suggestion"):
+                lines.append(f"   - 建议：{item['suggestion']}")
+        lines.append("")
+
+    signals = _dict(data.get("deterministicSignals"))
+    reactions = _dict(signals.get("reactionStats"))
+    hooks = _dict(signals.get("endingHookStats"))
+    if reactions or hooks:
+        lines.extend(["## 重复表达与钩子统计", ""])
+        for label, stat in reactions.items():
+            row = _dict(stat)
+            if row.get("totalCount"):
+                lines.append(f"- 高频反应「{label}」：共 {row['totalCount']} 次（涉及 {row.get('chapterCount', 0)} 章）")
+        for label, stat in hooks.items():
+            row = _dict(stat)
+            if row.get("count"):
+                lines.append(f"- 章末钩子「{label}」：共 {row['count']} 章")
+        lines.append("")
+
+    batches = [row for row in (data.get("batchSummaries") or []) if isinstance(row, dict)]
+    if batches:
+        lines.extend(["## 分批剧情与节奏摘要", ""])
+        for batch in batches:
+            span = batch.get("batchRange") or "分批"
+            lines.append(f"### {span}")
+            if batch.get("timelineSummary"):
+                lines.append(f"- 剧情推进：{batch['timelineSummary']}")
+            if batch.get("situationDelta"):
+                lines.append(f"- 处境变化：{batch['situationDelta']}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def export_evaluation_report(report, *, book_title="", fmt="md") -> dict:
+    fmt = (fmt or "md").strip().lower()
+    if fmt not in ("md", "json"):
+        raise EvaluationError("仅支持导出 md 或 json 格式的评估报告。", "INVALID_EXPORT_FORMAT", 400)
+    data = _dict(report)
+    if not data:
+        raise EvaluationError("暂无可导出的评估报告，请先运行评估。", "EVALUATION_NOT_FOUND", 409)
+    raw_title = str(book_title or data.get("bookTitle") or "未命名作品").strip()
+    safe_name = re.sub(r'[\x00-\x1f<>:"/\\|?*]+', "_", raw_title).strip(" ._")[:80] or "作品"
+    if fmt == "json":
+        return {
+            "filename": f"{safe_name}-评估报告.json",
+            "content": json.dumps(data, ensure_ascii=False, indent=2),
+            "contentType": "application/json; charset=utf-8",
+        }
+    return {
+        "filename": f"{safe_name}-评估报告.md",
+        "content": render_evaluation_markdown(data, book_title=raw_title),
+        "contentType": "text/markdown; charset=utf-8",
+    }

@@ -341,6 +341,14 @@ export const api = {
     return `${API_BASE}/jobs/${encodeURIComponent(jobId)}/export?format=${format}`
   },
 
+  getEvaluationExportUrl(jobId: string, format: 'md' | 'json' = 'md'): string {
+    return `${API_BASE}/jobs/${encodeURIComponent(jobId)}/evaluation/export?format=${format}`
+  },
+
+  getCandidateEvaluationExportUrl(jobId: string, runId: string, turn: number, format: 'md' | 'json' = 'md'): string {
+    return `${API_BASE}${roundsPath(jobId, runId)}/${turn}/export?format=${format}`
+  },
+
   getRevision(jobId: string): Promise<{ revision: RevisionRun | null; legacyRevision: RevisionRun | null }> {
     return request('/jobs/' + encodeURIComponent(jobId) + '/revisions')
   },

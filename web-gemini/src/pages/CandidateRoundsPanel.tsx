@@ -59,7 +59,7 @@ export default function CandidateRoundsPanel({ run, flash, pro, modelReady, revi
   revisionBusy: boolean; onContinue: (turn: number) => Promise<void>
 }) {
   const toast = useToast()
-  const [downloading, setDownloading] = useState(false)
+  const [downloadingKey, setDownloadingKey] = useState<'candidate' | 'md' | 'json' | null>(null)
   const [history, setHistory] = useState<CandidateEvaluationRound[]>([])
   const [baseline, setBaseline] = useState<EvaluationRoundSummary | null>(null)
   const [selected, setSelected] = useState<number | null>(null)
@@ -173,26 +173,74 @@ export default function CandidateRoundsPanel({ run, flash, pro, modelReady, revi
           <RoundComparison from={previous?.summary ?? baseline} fromLabel={previous ? turnLabel(previous.turn) : '修订前原稿'}
             to={selectedRound.summary} />
           {report?.turn === selectedRound.turn && report.report && <RoundReport report={report.report} />}
-          <Button
-            size="sm"
-            variant="ghost"
-            className="justify-self-start"
-            loading={downloading}
-            icon={<Download className="size-3.5" />}
-            onClick={async () => {
-              setDownloading(true)
-              try {
-                await downloadFile(api.revisionExportUrl(run.jobId, run.id, `candidate-${selectedRound.turn}`), `candidate_v${selectedRound.turn + 1}.txt`)
-                toast(`已下载${turnLabel(selectedRound.turn)}`, 'success')
-              } catch (err) {
-                toast(messageOf(err, '下载候选稿失败'), 'danger')
-              } finally {
-                setDownloading(false)
-              }
-            }}
-          >
-            下载这版候选稿
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={downloadingKey === 'md'}
+              disabled={downloadingKey !== null && downloadingKey !== 'md'}
+              icon={<Download className="size-3.5" />}
+              onClick={async () => {
+                setDownloadingKey('md')
+                try {
+                  await downloadFile(
+                    api.getCandidateEvaluationExportUrl(run.jobId, run.id, selectedRound.turn, 'md'),
+                    `candidate_v${selectedRound.turn + 1}-评估报告.md`,
+                  )
+                  toast(`已导出${turnLabel(selectedRound.turn)}评估报告 (.md)`, 'success')
+                } catch (err) {
+                  toast(messageOf(err, '导出评估报告失败'), 'danger')
+                } finally {
+                  setDownloadingKey(null)
+                }
+              }}
+            >
+              导出本轮评估 .md
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              loading={downloadingKey === 'json'}
+              disabled={downloadingKey !== null && downloadingKey !== 'json'}
+              icon={<Download className="size-3.5" />}
+              onClick={async () => {
+                setDownloadingKey('json')
+                try {
+                  await downloadFile(
+                    api.getCandidateEvaluationExportUrl(run.jobId, run.id, selectedRound.turn, 'json'),
+                    `candidate_v${selectedRound.turn + 1}-评估报告.json`,
+                  )
+                  toast(`已导出${turnLabel(selectedRound.turn)}评估报告 (.json)`, 'success')
+                } catch (err) {
+                  toast(messageOf(err, '导出评估报告失败'), 'danger')
+                } finally {
+                  setDownloadingKey(null)
+                }
+              }}
+            >
+              导出 .json
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              loading={downloadingKey === 'candidate'}
+              disabled={downloadingKey !== null && downloadingKey !== 'candidate'}
+              icon={<Download className="size-3.5" />}
+              onClick={async () => {
+                setDownloadingKey('candidate')
+                try {
+                  await downloadFile(api.revisionExportUrl(run.jobId, run.id, `candidate-${selectedRound.turn}`), `candidate_v${selectedRound.turn + 1}.txt`)
+                  toast(`已下载${turnLabel(selectedRound.turn)}`, 'success')
+                } catch (err) {
+                  toast(messageOf(err, '下载候选稿失败'), 'danger')
+                } finally {
+                  setDownloadingKey(null)
+                }
+              }}
+            >
+              下载这版候选稿
+            </Button>
+          </div>
         </motion.div>
       )}
     </AnimatePresence>

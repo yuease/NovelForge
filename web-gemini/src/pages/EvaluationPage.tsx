@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { CheckCircle2, Eye, FileSearch, FileUp, ListChecks, Play, Quote, Sparkles, Star, ThumbsDown, ThumbsUp, Wand2 } from 'lucide-react'
+import { CheckCircle2, Download, Eye, FileSearch, FileUp, ListChecks, Play, Quote, Sparkles, Star, ThumbsDown, ThumbsUp, Wand2 } from 'lucide-react'
 import { api, REVISION_DISPATCHED } from '../lib/api'
 import type { ManuscriptImportResult } from '../lib/api'
 import { cn } from '../lib/cn'
+import { downloadFile } from '../lib/download'
 import { COLLAPSE_MOTION, EASE_OUT, TAB_MOTION } from '../lib/motion'
 import { navigate } from '../lib/router'
 import { formatDateTime, formatNumber, messageOf, PRIORITY_META, READINESS_META } from '../lib/format'
@@ -103,6 +104,7 @@ export default function EvaluationPage() {
   const [category, setCategory] = useState('all')
   const [priority, setPriority] = useState<'all' | 'P0' | 'P1' | 'P2'>('all')
   const [busy, setBusy] = useState(false)
+  const [exportingFormat, setExportingFormat] = useState<'md' | 'json' | null>(null)
   const [deAiBusy, setDeAiBusy] = useState<number | 'batch' | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -354,6 +356,20 @@ export default function EvaluationPage() {
           canRewrite={rewriteReady && !catalogLoading && !running && deAiBusy === null}
           deAiBusy={deAiBusy}
           onDeAi={(n) => void deAi([n])}
+          exportingFormat={exportingFormat}
+          onExport={async (fmt) => {
+            if (exportingFormat) return
+            setExportingFormat(fmt)
+            try {
+              const title = activeJob.title || activeJob.bookPlan?.title || '作品'
+              await downloadFile(api.getEvaluationExportUrl(activeJob.id, fmt), `${title}-评估报告.${fmt}`)
+              toast(`已导出 ${fmt.toUpperCase()} 评估报告`, 'success')
+            } catch (err) {
+              toast(messageOf(err, '导出评估报告失败'), 'danger')
+            } finally {
+              setExportingFormat(null)
+            }
+          }}
         />
       )}
 
@@ -381,6 +397,7 @@ export default function EvaluationPage() {
 
 function Report({
   report, issues, totalIssues, category, priority, onCategory, onPriority, canRewrite, deAiBusy, onDeAi,
+  exportingFormat, onExport,
 }: {
   report: BookEvaluationReport
   issues: AiFlavorIssueItem[]
@@ -392,6 +409,8 @@ function Report({
   canRewrite: boolean
   deAiBusy: number | 'batch' | null
   onDeAi: (chapter: number) => void
+  exportingFormat: 'md' | 'json' | null
+  onExport: (format: 'md' | 'json') => Promise<void>
 }) {
   const reducedMotion = useReducedMotion()
   const scores = SIX.map((d) => report.sixDimensions?.[d.key]?.score).filter((s): s is number => typeof s === 'number')
@@ -423,11 +442,35 @@ function Report({
               </ProgressRing>
             )}
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge tone={readiness.tone} dot>{readiness.label}</Badge>
-                {report.models?.pro && <Tag>精读 · {report.models.pro}</Tag>}
-                {report.models?.flash && <Tag>初审 · {report.models.flash}</Tag>}
-                {report.lastDeAiAt && <Tag>上次精修 {formatDateTime(report.lastDeAiAt)}</Tag>}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={readiness.tone} dot>{readiness.label}</Badge>
+                  {report.models?.pro && <Tag>精读 · {report.models.pro}</Tag>}
+                  {report.models?.flash && <Tag>初审 · {report.models.flash}</Tag>}
+                  {report.lastDeAiAt && <Tag>上次精修 {formatDateTime(report.lastDeAiAt)}</Tag>}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={<Download className="size-3.5" />}
+                    loading={exportingFormat === 'md'}
+                    disabled={exportingFormat !== null && exportingFormat !== 'md'}
+                    onClick={() => void onExport('md')}
+                  >
+                    导出报告 .md
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={<Download className="size-3.5" />}
+                    loading={exportingFormat === 'json'}
+                    disabled={exportingFormat !== null && exportingFormat !== 'json'}
+                    onClick={() => void onExport('json')}
+                  >
+                    导出 .json
+                  </Button>
+                </div>
               </div>
               <h2 className="mt-3 font-display text-title font-medium text-ink">主编判断</h2>
               {report.overallSummary && <p className="mt-1 text-body leading-relaxed text-body">{report.overallSummary}</p>}
