@@ -1,6 +1,6 @@
 # NovelForge-Python 协作与工程规范
 
-本文件为项目内所有 AI Agent（**Codex / GPT**、**Antigravity / Gemini**、**Claude Code**）共享的统一约束；OpenAI Codex CLI（`gpt-6-astra` / `gpt-6.2-sol`）会自动读取本文件。
+本文件为项目内所有 AI Agent（**Codex / GPT**、**Antigravity / Gemini**、**Claude Code**）共享的统一约束；OpenAI Codex CLI（`gpt-6.2-astra` / `gpt-6.2-sol`）会自动读取本文件。
 
 ## 1. 项目结构与红线
 
@@ -17,11 +17,11 @@
    - 协调 Opus / Astra 起草并审定方案（写入当前工作树 `PLAN.md`）。
    - 负责**全部前端 UI、布局、CSS/Tailwind、动效与 UX 文案**。
    - 调度独立模型交叉审查 Diff、跑通测试与验收、用大白话向用户汇报，并**全权托管所有 Git 操作**。
-2. **Claude（`Opus` / `Sonnet`，通过 `claude` CLI）**
-   - 负责架构评审、复杂方案设计、跨模块红队审校与受控重构。
+2. **Claude（`Opus 5.5` / `claude-opus-5-5`，通过 `claude` CLI）**
+   - 负责架构评审、复杂方案设计、跨模块红队审校、独立 Diff 审查与受控重构。
    - 除非用户明确要求，不负责前端视觉、样式与动效。
-3. **Codex — Astra（`gpt-6-astra`，通过 `codex` CLI）**
-   - 负责后端架构方案、状态机与接口契约设计、高风险改动红队评审（只读）。
+3. **Codex — Astra（`gpt-6.2-astra`，reasoning effort `high`，通过 `codex` CLI）**
+   - 负责后端架构方案、状态机与接口契约设计、高风险改动红队评审与独立 Diff 审查（只读）。
 4. **Codex — Sol（`gpt-6.2-sol`，reasoning effort `high`，通过 `codex` CLI）**
    - 负责按已确认的 `PLAN.md` 编写后端代码（`novel_forge/`）、纯逻辑模块、数据迁移脚本与回归测试（`tests/`），以及 Diff 红队审查与复杂 Bug 根因排查。
    - **严禁改动前端视觉、JSX 布局、CSS/Tailwind、动效与 UX 文案**；严禁越出任务指定的文件白名单。

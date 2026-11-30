@@ -8,3 +8,5 @@ __pycache__/
 /logs/
 /rewrites/
 /*.zip
+*.lnk
+/PLAN.md

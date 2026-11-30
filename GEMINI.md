@@ -5,7 +5,7 @@
 ## 1. 总控工作流（Orca 优先可见窗口）
 
 1. **需求对齐**：先用中文与用户确认需求边界、体验取舍与验收标准。几十行以内的小修、简单排查或纯前端样式调整直接自己做，不浪费时间派活。
-2. **方案阶段（Opus / Astra）**：涉及跨层改动、LangGraph 状态机调整、SQLite 数据结构变更或复杂重构时，先用只读方式请 **Claude（Opus）** 或 **Codex（Astra，`gpt-6-astra`）** 参与方案设计与红队评审，经你把关后将定稿写入当前工作树根目录的 `PLAN.md`（涉及产品方向或重大取舍先向用户确认）。
+2. **方案阶段（Opus 5.5 / 6.2 Astra）**：涉及跨层改动、LangGraph 状态机调整、SQLite 数据结构变更或复杂重构时，先用只读方式请 **Claude（`claude-opus-5-5`）** 或 **Codex（`gpt-6.2-astra`，effort `high`）** 参与方案设计与红队评审，经你把关后将定稿写入当前工作树根目录的 `PLAN.md`（涉及产品方向或重大取舍先向用户确认）。
 3. **实现阶段（Sol 写后端 + 你写前端）**：
    - 后端服务（`novel_forge/`）、纯逻辑模块与回归测试（`tests/`）：按已确认的 `PLAN.md` 派给 **Codex（Sol，`gpt-6.2-sol`，effort `high`）** 实现，并在任务说明中写死**文件白名单、禁改清单、`PLAN.md` 路径与必跑测试命令**。
    - **全部前端 UI、布局、CSS/Tailwind、动效与 UX 文案**由你自己实现（可配合 `gemini-frontend-design` / `gemini-ui-polish`），严禁派给 Codex 或 Claude。
@@ -19,10 +19,10 @@
 - **默认优先：Orca 原生编排（可见窗口，方便实时看终端与右侧 Diff 批注）**
   - 首次派活前先运行 `orca skills get orchestration` 获取当前版本精确指令；多行任务说明先写入临时文件再用 `--spec-file` 传入，不用 heredoc。
   - **等待回传的编排 Worker**（`--environment local` 锁定本机 Orca）：
-    - 方案 / 审校（Opus）：`orca orchestration worker-start --environment local --worktree current --agent claude --model claude-opus-5-5 --spec-file <spec.md>`
-    - 方案 / 审校（Astra）：`orca orchestration worker-start --environment local --worktree current --agent codex --model gpt-6-astra --effort high --spec-file <spec.md>`
-    - 后端编码（Sol）：`orca orchestration worker-start --environment local --worktree current --agent codex --model gpt-6.2-sol --effort high --spec-file <spec.md>`
-    - 独立 Diff 审校（Opus 审后端 / Astra 审前端）：复用上方只读 Worker 命令，在 `<spec.md>` 中注明仅执行只读 Diff 审查并按严重度列出风险。
+    - 方案 / 审校（Opus 5.5）：`orca orchestration worker-start --environment local --worktree current --agent claude --model claude-opus-5-5 --spec-file <spec.md>`
+    - 方案 / 审校（6.2 Astra）：`orca orchestration worker-start --environment local --worktree current --agent codex --model gpt-6.2-astra --effort high --spec-file <spec.md>`
+    - 后端编码（6.2 Sol）：`orca orchestration worker-start --environment local --worktree current --agent codex --model gpt-6.2-sol --effort high --spec-file <spec.md>`
+    - 独立 Diff 审校（Opus 5.5 审后端 / 6.2 Astra 审前端）：复用上方只读 Worker 命令，在 `<spec.md>` 中注明仅执行只读 Diff 审查并按严重度列出风险。
     - 拉起后结束当前回合，等待 Orca 自动唤醒汇总结果，不要轮询。
   - **移交可见终端给用户直接盯进度与 Diff 批注**（不回传总控）：
     - `orca agent launch --agent codex --model gpt-6.2-sol --effort high --surface terminal --worktree current --prompt "严格按 PLAN.md 实现后端改动并跑通 tests/"`
