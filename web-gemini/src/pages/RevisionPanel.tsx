@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { Archive, BookOpenCheck, Check, ChevronDown, Download, FileCheck2, GitBranch, ListChecks, Pause, PenLine, Play, Search, Settings2 } from 'lucide-react'
-import { api } from '../lib/api'
+import { Archive, BookOpenCheck, Check, ChevronDown, Download, FileCheck2, GitBranch, ListChecks, Pause, PenLine, Play, Search, Settings2, Wrench } from 'lucide-react'
+import { api, EDITOR_DESK_OPEN, REVISION_STATE_CHANGED } from '../lib/api'
+import type { EditorDeskOpenDetail } from '../lib/api'
 import { cn } from '../lib/cn'
 import { downloadFile } from '../lib/download'
 import { messageOf } from '../lib/format'
@@ -292,6 +293,7 @@ export default function RevisionPanel({
     try {
       const response = await api.startRevision(job.id, { editor, verifier, volumeSize, concurrency })
       setRun(response.revision)
+      window.dispatchEvent(new CustomEvent(REVISION_STATE_CHANGED, { detail: job.id }))
     } catch (err) {
       setError(messageOf(err, '启动修订失败'))
     } finally {
@@ -313,6 +315,7 @@ export default function RevisionPanel({
         action === 'resume' ? { editor: editorOverride, verifier: verifierOverride } : undefined)
       const { revision } = await api.changeRevision(job.id, run.id, action, payload)
       setRun(revision)
+      window.dispatchEvent(new CustomEvent(REVISION_STATE_CHANGED, { detail: job.id }))
       if (action === 'apply') { setConfirmApply(false); await onApplied() }
       if (action === 'repair') { setFeedback(''); setTargetChapters(''); setAmendment(null) }
       if (action === 'decide' || action === 'restore') setShowAuthorInput(false)
@@ -372,8 +375,9 @@ export default function RevisionPanel({
           )}
         </div>
       )}
-      {run?.error && <Alert tone={run.status === 'error' ? 'danger' : 'warning'} className="mt-3">{run.error}</Alert>}
-      {run?.status === 'error' && !run.isMock && <p className="mt-2 text-caption text-muted">修订已停在断点，可打开右侧「问总编」手动发起排查与恢复。</p>}
+      {run?.error && run.status !== 'archived' && run.status !== 'applied' && (
+        <Alert tone={run.status === 'error' ? 'danger' : 'warning'} className="mt-3">{run.error}</Alert>
+      )}
       {error && <Alert tone="danger" className="mt-3" onClose={() => setError(null)}>{error}</Alert>}
 
       {showStart && (
@@ -402,6 +406,12 @@ export default function RevisionPanel({
           {running && !run.pauseRequested && <Button variant="tonal" icon={<Pause size={15} />} loading={pending === 'pause'} disabled={pending !== null} onClick={() => void act('pause')}>暂停</Button>}
           {interrupted && (
             <Button variant="primary" icon={<Play size={15} />} loading={pending === 'resume'} disabled={!changeReady || pending !== null} onClick={() => void act('resume')}>从断点继续</Button>
+          )}
+          {run.status === 'error' && !run.isMock && (
+            <Button variant="tonal" icon={<Wrench size={15} />} disabled={pending !== null}
+              onClick={() => window.dispatchEvent(new CustomEvent<EditorDeskOpenDetail>(EDITOR_DESK_OPEN, { detail: { jobId: job.id, focusFailure: true } }))}>
+              让总编排查
+            </Button>
           )}
           {interrupted && !run.isMock && <Button variant="secondary" icon={<Settings2 size={15} />} disabled={pending !== null} onClick={() => setShowModels(true)}>切换模型</Button>}
           {waiting && <Button variant="primary" onClick={() => setShowAuthorInput(true)}>{run.status === 'waiting_author' ? '确认关键口径' : '补充可靠原文'}</Button>}

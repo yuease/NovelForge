@@ -19,7 +19,7 @@
 | 9 | 长篇批跑中途崩掉导致丢章、重写或脏事实 | LangGraph 双层断点 + SQLite `BEGIN IMMEDIATE` 单事务原子提交 | `workflow.py` / `storage.py` / `pipeline.py` |
 | 10 | 初稿依赖事后修订救火（审校失明、桥段撞车、数值/人设漂移、热梗复读与终局压瘪） | 数据驱动四阶段前移治理：修盲 + 329 章校准风格门禁 + 弹性单元滚动章纲 + 随章台账/人物锁与零额外调用单元快检 | `arc_planning.py` / `chapter_style.py` / `long_memory.py` / `verifier.py` / `pipeline.py` |
 | 11 | 评估“强行挑刺”误报 + 修订返修 `RF-*`/`L-*` 跨编号误杀中断 | 评估去凑数分级铁律与同章不跨章合并口径 + 返修校验器兼容本批辅助编号/裸裁决号对齐并输出精准诊断 | `evaluator.py` / `revision_v2.py` / `revision_v2_checks.py` |
-| 12 | 总编室深查百章爆窗 + 故障自动抢跑篡改现场 | 原生 Tool Loop 与模拟 JSON 平滑降级 + 75k 回合内/跨回合双层压缩 + 显式人工诊断与令牌恢复 | `editor_desk.py` / `manuscript_tools.py` / `app.py` |
+| 12 | 总编室深查百章爆窗 + 故障自动抢跑与侧栏旧报错僵死 | 原生 Tool Loop 与模拟 JSON 平滑降级 + 75k 回合内/跨回合双层压缩 + 精确事件 ID 人工诊断、忽略水位与串行状态同步 | `editor_desk.py` / `editor_store.py` / `manuscript_tools.py` / `EditorDesk.tsx` / `RevisionPanel.tsx` |
 | 13 | 本地 ChatGPT 免 Key 接入的凭证安全与流式稳定性 | 回环限定 OAuth/PKCE + Windows DPAPI / POSIX `0600` 原子保险库 + 字节缓冲 Responses 流式与 `providerState` 保真 | `openai_siwc.py` / `siwc_vault.py` / `openai_responses.py` |
 | 14 | 多面板动效割裂、折叠容器裁切下拉与拖拽挤叠 | 统一动效令牌 + 视口感知 `PortalPopover` 解耦裁切 + `340–640px` 1:1 拖拽与 `@container` 容器查询 | `motion.ts` / `Overlay.tsx` / `ModelPicker.tsx` / `EditorDesk.tsx` |
 
@@ -332,15 +332,18 @@
 - **双层上下文压缩（跨回合 + 回合内）**：
   - **跨回合压缩**：早期对话通过 `save_conversation_summary`（或 `compactedContext`）按 `throughId` 增量持久化摘要，保留关键章号、作者决定与未完事项，切换模型后完整承接上下文；
   - **回合内自动压缩**：单次问答中估算消息 Token 超过 `INTRA_TURN_COMPACT_TOKENS = 75_000`（支持 `NOVEL_FORGE_EDITOR_COMPACT_TOKENS` 覆写，最多触发 `MAX_INTRA_TURN_COMPACTIONS = 3` 次）时，`_compact_native_messages()` 自动将早期工具往返压缩成结构化摘要，并以确定性 `_fallback_round_digest()` 兜底，长程深查百章不爆窗。
-- **人工主导故障诊断与显式令牌恢复**：
+- **人工主导故障诊断、显式令牌恢复与端到端状态同步**：
   - 移除 `revisions.on_failure` 后台自动抢跑，限流等运行时异常严格保留现场并等待人工诊断，绝不擅自变更候选版本；
-  - 新增 `POST /api/jobs/{job_id}/editor-desk/recover`，仅在总编完成排查并经作者显式确认恢复令牌后才触发断点恢复。
+  - 新增 `POST /api/jobs/{job_id}/editor-desk/recover`，仅在总编完成排查并经作者显式确认恢复令牌后才触发断点恢复；
+  - 后端 `pending_failure` 与 `editor_store.turn_view` 统一透传并从持久化 `request_id` 恢复精确 `failureEvent`，杜绝同阶段二次中断被旧排查回帖误遮挡；
+  - 前端将总编侧栏中断提示下沉至最新回复下方并与发稿追踪去重合并，提供「让总编排查中断 / 忽略」（按故障事件与时间戳水位持久化），配合串行轮询、会话写入序号栅栏及左侧 `RevisionPanel` 状态广播与「让总编排查」直达入口，消除修订恢复后仍挂旧报错、慢请求覆盖新回帖与跨快照双卡。
 
 ### 核心代码
-- `novel_forge/editor_desk.py`：`EditorDesk`、`_native_tools()`、`_compact_native_messages()`、`_fallback_round_digest()`、`dispatch_recovery()`
+- `novel_forge/editor_desk.py`、`novel_forge/editor_store.py`：`EditorDesk`、`_native_tools()`、`_compact_native_messages()`、`_fallback_round_digest()`、`dispatch_recovery()`、`turn_view()`（持久化 `request_id` 恢复 `failureEvent`）
 - `novel_forge/manuscript_tools.py`：`search_chapters()`、`_single_search()`、`_batch_search()`
 - `novel_forge/app.py`：`editor_recover()`
-- `tests/test_editor_desk.py`：原生工具循环自纠与回合内压缩、不支持原生工具无缝回退、跨模型切换记忆保留、人工断点恢复回归测试
+- `web-gemini/src/pages/EditorDesk.tsx`、`web-gemini/src/pages/RevisionPanel.tsx`、`web-gemini/src/layout/Shell.tsx`：断点中断底栏卡片、忽略水位、串行同步与左侧排查直达联动
+- `tests/test_editor_desk.py`：原生工具循环自纠与回合内压缩、不支持原生工具无缝回退、跨模型切换记忆保留、人工断点恢复、并发晚落库与历史回帖事件 ID 恢复回归测试
 
 ---
 

@@ -52,20 +52,28 @@ class EditorStore:
 
     @staticmethod
     def turn_view(row):
-        turn, question, answer, created_at = row
-        return {"id": turn, "question": question, "answer": json.loads(answer), "createdAt": created_at}
+        turn, question, answer, created_at = row[:4]
+        request_id = row[4] if len(row) > 4 else None
+        parsed = json.loads(answer)
+        if (isinstance(parsed, dict) and parsed.get("source") == "revision-failure"
+                and not parsed.get("failureEvent") and isinstance(request_id, str)
+                and request_id.startswith("revision-failure:")):
+            parts = request_id.split(":")
+            if len(parts) >= 3 and parts[2]:
+                parsed = {**parsed, "failureEvent": parts[2]}
+        return {"id": turn, "question": question, "answer": parsed, "createdAt": created_at}
 
     def history(self, job_id, before=None, limit=20):
         with closing(self.connect()) as db:
             rows = db.execute("""
-                SELECT id,question,answer,created_at FROM editor_turns
+                SELECT id,question,answer,created_at,request_id FROM editor_turns
                 WHERE job_id = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?
                 """, (job_id, before, before, limit + 1)).fetchall()
         return {"turns": [self.turn_view(row) for row in reversed(rows[:limit])], "hasOlder": len(rows) > limit}
 
     def turn(self, job_id, request_id):
         with closing(self.connect()) as db:
-            row = db.execute("SELECT id,question,answer,created_at FROM editor_turns WHERE job_id = ? AND request_id = ?",
+            row = db.execute("SELECT id,question,answer,created_at,request_id FROM editor_turns WHERE job_id = ? AND request_id = ?",
                              (job_id, request_id)).fetchone()
         return self.turn_view(row) if row else None
 

@@ -53,6 +53,7 @@ export type EditorRecoveryPlan = {
 }
 export type EditorPendingFailure = {
   revisionId: string
+  eventId?: string
   stage: string
   stageLabel: string
   message: string
@@ -68,6 +69,7 @@ export type EditorAnswer = {
   revisionId: string | null
   candidateTurn: number | null
   source?: 'revision-failure'
+  failureEvent?: string
   recoveryStatus?: string
 }
 export type EditorTurn = { id: number; question: string; answer: EditorAnswer; createdAt: string }
@@ -96,6 +98,9 @@ export type ManuscriptImportResult = {
   inferredTitle: string | null
 }
 export const REVISION_DISPATCHED = 'novelforge:revision-dispatched'
+export const REVISION_STATE_CHANGED = 'novelforge:revision-state-changed'
+export const EDITOR_DESK_OPEN = 'novelforge:editor-desk-open'
+export type EditorDeskOpenDetail = { jobId?: string; focusFailure?: boolean }
 const editorPath = (jobId: string) => '/jobs/' + encodeURIComponent(jobId) + '/editor-desk'
 
 export class ApiError extends Error {

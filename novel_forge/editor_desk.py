@@ -890,6 +890,7 @@ class EditorDesk:
         stage = record.get("stage") or ""
         return {
             "revisionId": record["id"],
+            "eventId": record.get("failureEvent") or "legacy",
             "stage": stage,
             "stageLabel": STAGES.get(stage, "修订流程"),
             "message": record.get("error") or "修订发生中断。",
@@ -1008,7 +1009,7 @@ class EditorDesk:
             if advice := answer.pop("recoveryAdvice", None):
                 answer["recoveryPlan"] = self.recovery_proposal(job_id, run_id, failure, slot, stage, advice, request_id)
             await asyncio.to_thread(self.store.save_turn, job_id, request_id, question,
-                                    {**answer, "source": "revision-failure"}, compacted)
+                                    {**answer, "source": "revision-failure", "failureEvent": slot}, compacted)
         await asyncio.to_thread(self.revisions.store.save, run_id, "editor-failure", slot, {**failure, "delivered": True})
 
     async def close(self):

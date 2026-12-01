@@ -22,6 +22,8 @@ import {
   WifiOff,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
+import { EDITOR_DESK_OPEN } from '../lib/api'
+import type { EditorDeskOpenDetail } from '../lib/api'
 import { cn } from '../lib/cn'
 import { formatWords, jobStatusMeta } from '../lib/format'
 import { EASE_EXIT, EASE_OUT, PAGE_MOTION, SPRING_INDICATOR, SPRING_SHEET } from '../lib/motion'
@@ -90,6 +92,7 @@ export function Shell({ page, children }: { page: PageKey; children: ReactNode }
   const [editorRequested, setEditorRequested] = useState(() => localStorage.getItem(EDITOR_KEY) === '1')
   const [editorWidth, setEditorWidth] = useState<number | null>(loadEditorWidth)
   const [editorResizing, setEditorResizing] = useState(false)
+  const [editorFocusFailure, setEditorFocusFailure] = useState<{ jobId: string; tick: number } | null>(null)
   const editorOpen = Boolean(editorRequested && activeJob)
   const pageTitle = PAGE_TITLES[page] ?? '工作台'
 
@@ -103,7 +106,21 @@ export function Shell({ page, children }: { page: PageKey; children: ReactNode }
   }, [mobileOpen])
 
   const toggleCollapse = () => setCollapsed((c) => { localStorage.setItem(COLLAPSE_KEY, c ? '0' : '1'); return !c })
-  const setEditorOpen = (open: boolean) => { setEditorRequested(open); localStorage.setItem(EDITOR_KEY, open ? '1' : '0') }
+  const setEditorOpen = useCallback((open: boolean) => { setEditorRequested(open); localStorage.setItem(EDITOR_KEY, open ? '1' : '0') }, [])
+  const consumeEditorFocusFailure = useCallback(() => setEditorFocusFailure(null), [])
+  useEffect(() => {
+    const onOpenEditor = (event: Event) => {
+      const detail = (event as CustomEvent<EditorDeskOpenDetail | undefined>).detail
+      if (!activeJob) return
+      if (detail?.jobId && detail.jobId !== activeJob.id) return
+      setEditorOpen(true)
+      if (detail?.focusFailure) {
+        setEditorFocusFailure((old) => ({ jobId: activeJob.id, tick: (old?.tick ?? 0) + 1 }))
+      }
+    }
+    window.addEventListener(EDITOR_DESK_OPEN, onOpenEditor)
+    return () => window.removeEventListener(EDITOR_DESK_OPEN, onOpenEditor)
+  }, [activeJob, setEditorOpen])
   const handleEditorWidth = useCallback((next: number | null) => {
     setEditorWidth(next)
     try {
@@ -246,6 +263,8 @@ export function Shell({ page, children }: { page: PageKey; children: ReactNode }
           width={editorWidth}
           onWidthChange={handleEditorWidth}
           onResizingChange={setEditorResizing}
+          focusFailureTick={editorFocusFailure?.jobId === activeJob.id ? editorFocusFailure.tick : 0}
+          onConsumeFocusFailure={consumeEditorFocusFailure}
         />
       )}
     </div>

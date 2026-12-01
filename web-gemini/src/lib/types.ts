@@ -422,6 +422,8 @@ export interface RevisionRun {
   isMock: boolean
   pauseRequested?: boolean
   error?: string | null
+  updatedAt?: string
+  failureEvent?: string | null
   blockers?: Array<{ chapter?: number | null; problem: string }>
 }
 

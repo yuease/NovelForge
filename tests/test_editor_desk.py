@@ -95,12 +95,15 @@ class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
         session_before = self.editor.session("book", None)
         self.assertEqual(session_before["turns"], [])
         self.assertEqual(session_before["pendingFailure"]["stage"], "ledger")
+        first_event_id = session_before["pendingFailure"]["eventId"]
+        self.assertTrue(first_event_id)
 
         self.editor.request_diagnosis("book")
         await self.editor.failure_tasks["book"]
         history = self.editor.session("book", None)["turns"]
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0]["answer"]["source"], "revision-failure")
+        self.assertEqual(history[0]["answer"]["failureEvent"], first_event_id)
         self.assertIsNone(history[0]["answer"]["plan"])
         call = self.worker.requests[0][1]["payload"]
         self.assertEqual(call["model"], "editor-only")
@@ -195,6 +198,69 @@ class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.worker.requests), 1)
         await self.editor.start()
         self.assertFalse(self.editor.failure_tasks)
+
+    async def test_failure_event_id_preserved_on_late_diagnosis_and_legacy_turns(self):
+        self.seed_candidate()
+        diagnosis_started = asyncio.Event()
+        release_diagnosis = asyncio.Event()
+        original_request = self.worker.request
+        replies = iter([
+            {"tools": [{"kind": "read", "version": "original", "chapter": 2}]},
+            {"reply": "第一次同阶段台账失败（E3）。", "citations": ["E2", "E3"], "plan": None},
+        ])
+        self.worker.replies = replies
+
+        async def slow_request(action, **kwargs):
+            if action == "revision-model":
+                diagnosis_started.set()
+                await release_diagnosis.wait()
+            return await original_request(action, **kwargs)
+
+        self.worker.request = slow_request
+
+        async def fail_first(_run):
+            raise RevisionContentError("第一次台账校验失败。")
+
+        self.revision.invoke = fail_first
+        self.revision.schedule("run", stage="ledger", done=0, total=1)
+        await self.revision.tasks["run"]
+        first_failure = self.editor.session("book", None)["pendingFailure"]
+        self.assertIsNotNone(first_failure)
+
+        # Start diagnosing failure A, then trigger failure B on the SAME stage before A finishes saving.
+        self.editor.request_diagnosis("book")
+        await asyncio.wait_for(diagnosis_started.wait(), 5)
+
+        async def fail_second(_run):
+            raise RevisionContentError("第二次同阶段台账校验失败。")
+
+        self.revision.invoke = fail_second
+        self.revision.schedule("run", stage="ledger", done=0, total=1)
+        await self.revision.tasks["run"]
+        second_failure = self.editor.session("book", None)["pendingFailure"]
+        self.assertIsNotNone(second_failure)
+        self.assertNotEqual(second_failure["eventId"], first_failure["eventId"])
+
+        # Release failure A diagnosis after failure B occurred; A's turn saves later yet stays bound to A's eventId.
+        release_diagnosis.set()
+        await self.editor.failure_tasks["book"]
+        first_turn, = self.editor.session("book", None)["turns"]
+        self.assertGreaterEqual(first_turn["createdAt"], second_failure["occurredAt"])
+        self.assertEqual(first_turn["answer"]["failureEvent"], first_failure["eventId"])
+        self.assertNotEqual(first_turn["answer"]["failureEvent"], second_failure["eventId"])
+
+        # Legacy persisted failure turns without answer.failureEvent recover eventId from request_id.
+        legacy_slot = "legacy-slot-001"
+        self.editor.store.save_turn(
+            "other",
+            f"revision-failure:other-run:{legacy_slot}:attempt1",
+            "排查「生成全书台账」中断：\n旧版报错",
+            {"reply": "旧版诊断回帖。", "evidence": [], "plan": None, "revisionId": "other-run",
+             "candidateTurn": None, "source": "revision-failure"},
+            None,
+        )
+        legacy_turn, = self.editor.session("other", None)["turns"]
+        self.assertEqual(legacy_turn["answer"]["failureEvent"], legacy_slot)
 
     def test_invalid_financial_rows_provide_precise_retry_feedback(self):
         book = {row["chapterNumber"]: row for row in self.rows}
