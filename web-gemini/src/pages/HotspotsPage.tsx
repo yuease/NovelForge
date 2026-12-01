@@ -27,8 +27,11 @@ type Platform = (typeof PLATFORMS)[number]['value']
 
 const PLATFORM_META: Record<string, { label: string; tone: Tone }> = {
   tomato: { label: '番茄小说', tone: 'warning' },
+  '番茄小说': { label: '番茄小说', tone: 'warning' },
   hongguo: { label: '红果短剧', tone: 'danger' },
-  douyin: { label: '抖音热梗', tone: 'primary' },
+  '红果短剧': { label: '红果短剧', tone: 'danger' },
+  douyin: { label: '抖音短剧', tone: 'primary' },
+  '抖音短剧': { label: '抖音短剧', tone: 'primary' },
 }
 
 const MEME_STATUS: Record<string, { label: string; tone: Tone }> = {
@@ -408,7 +411,9 @@ function TropeGrid({ tropes, loading, selectedId, onSelect, onApply }: { tropes:
                   )}
                 </div>
                 <h3 className={cn('mt-3 text-title font-medium transition-colors', selected ? 'text-primary' : 'text-ink group-hover:text-primary')}>{t.title}</h3>
-                <p className="mt-1.5 line-clamp-2 text-body text-muted">{t.description}</p>
+                {(t.description || t.samplePremise) && (
+                  <p className="mt-1.5 line-clamp-2 text-body text-muted">{t.description || t.samplePremise}</p>
+                )}
                 {t.hookFormula && <p className="mt-3 rounded-md bg-surface-2 px-3 py-2 text-caption text-body"><span className="font-medium text-primary">钩子 · </span>{t.hookFormula}</p>}
               </button>
               <div className="mt-4 flex items-center justify-between">

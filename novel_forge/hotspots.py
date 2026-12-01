@@ -21,6 +21,14 @@ HOTSPOT_PLATFORMS = [
     "抖音短剧"
 ]
 
+_PLATFORM_ALIASES = {
+    "all": "",
+    "全部": "",
+    "tomato": "番茄小说",
+    "hongguo": "红果短剧",
+    "douyin": "抖音短剧",
+}
+
 DEFAULT_FEED_URL = "https://top.baidu.com/api/board?platform=wise&tab=novel"
 
 FALLBACK_FEED_URL = "https://top.baidu.com/api/board?platform=wise&tab=realtime"
@@ -485,6 +493,94 @@ HOTSPOT_TROPES = [
             "第2章：徐福在殿前诡辩凡火难辨仙丹，周野次日加更古法丹砂重金属析出对比实验，铁证锤死骗局，始皇连夜下令退货查封炼丹房并坐等天幕下期更新。",
             "第3章：第二期《十块钱的现代平价神粮》上线，周野现场蒸熟杂交水稻米饭和拳头大的高产土豆并公布亩产数字，历朝帝王与农官集体破防追问如何求种。"
         ]
+    },
+    {
+        "id": "trope_tomato_ancient_auditor",
+        "title": "抄家流放盐场？我靠复式查账掀翻半个朝堂",
+        "platform": "番茄小说",
+        "genre": "古风大女主",
+        "heatScore": 97,
+        "recommendedPov": "第三人称限知",
+        "tags": [
+            "无CP大女主",
+            "古风查账",
+            "抄家翻案",
+            "权谋商战"
+        ],
+        "hookFormula": "现代法务会计穿成抄家罪臣之女 -> 识破官差火烧库房平账的假灰烬 -> 从官盐损耗反推三万两去向反杀主官 -> 靠复式记账与穿透审计一路查翻江南盐运漕运与皇庄白手套",
+        "pacingTemplate": "pace_suspense_spiral",
+        "samplePremise": "现代四大法务会计沈清辞穿成因父兄贪墨案被抄家流放盐场的罪臣之女。不宅斗、不靠男主救，抄家当天督办官员想一把火烧毁库房平账，她一眼从灰烬缺少锡封融渣和脚力运费里反推出三万两银子的去向，当场反将主官拉下马。此后她从流放盐场一笔对不上的官盐损耗起步，凭借复式记账法与穿透式审计，一层层掀翻江南盐运、漕运到皇庄白手套，全程无恋爱脑，一路杀成执掌天下财权的“铁算盘”大女主。",
+        "goldenThreeChapters": [
+            "第1章：抄家官差突袭府邸并放火焚烧库房平账，沈清辞抓起门边残灰一眼看出缺少银箱锡封融渣，结合脚力运费单据当场反推出三万两银子去向，反将抄家主官拉下马。",
+            "第2章：被押入刑部候审之际，她凭复式借贷平账法重构近三月盐船损耗台账，锁定黑银转运码头，逼得按察使改判她带罪押赴江南盐场核账。",
+            "第3章：抵达盐场首日便遭管事甩来滴水不漏的假总账，沈清辞却直奔灶户领煤票与草席耗损单，一笔算穿三年虚报六万石官盐的黑洞，暗线直指江南盐运使与京城皇庄。"
+        ]
+    },
+    {
+        "id": "trope_tomato_1983_industry",
+        "title": "1983：接手倒闭军工小厂，我靠搓民用品成了工业巨兽",
+        "platform": "番茄小说",
+        "genre": "年代",
+        "heatScore": 97,
+        "recommendedPov": "第三人称限知",
+        "tags": [
+            "八零年代",
+            "军转民",
+            "硬核工业",
+            "外汇逆袭"
+        ],
+        "hookFormula": "材料机电总工重生1983接手倒闭西南三线小军工厂 -> 拦下外商羞辱贱买核心老机床 -> 拿废炮管军标边角料与老八级钳工搓出爆款民用品赚外汇 -> 靠产线订单滚雪球点满精密母机与特种材料",
+        "pacingTemplate": "pace_tomato_fast",
+        "samplePremise": "材料与机电总工陈秉文重生1983年，正赶上三线军转民低谷，接手一座欠薪半年、连锅炉都烧不起的西南偏远军工小厂。厂里没订单，但藏着一堆老八级钳工和压箱底的军标边角料。他不喊空口号，先拦下贱卖老铣床的屈辱合同，拿废炮管边角料和旧车床搓出吊打日本进口货的民用压面机和高耐磨农用水泵，去广交会赚回第一桶外汇；随后沿着清晰的技术树、订单与外汇账本滚雪球，把一个个土掉渣的小厂产线滚成精密母机和特种材料巨兽。",
+        "goldenThreeChapters": [
+            "第1章：欠薪半年的西南三线红星小厂被迫贱卖唯一进口老铣床发遣散费，外商故意压价三成羞辱，刚接任副厂长的陈秉文当场撕掉合同，立下七天搓出高耐磨农用水泵样机的军令状。",
+            "第2章：陈秉文带着两位老八级钳工翻出压箱底的废炮管军标合金边角料，改良淬火热处理工艺与齿轮公差，样机在县农机站满负荷连续运转七十二小时零磨损，彻底震住全场。",
+            "第3章：带着手搓高耐磨农泵与压面机杀进广交会角落展位，现场拆机实测耐磨寿命反超进口货两倍，港商与东南亚客商抢着签下十万美元首单，倒闭小厂一夜盘活。"
+        ]
+    },
+    {
+        "id": "trope_tomato_flood_salvage",
+        "title": "海平面暴涨一千米：我靠打捞沉没都市，建起海上漂浮城",
+        "platform": "番茄小说",
+        "genre": "末世求生",
+        "heatScore": 98,
+        "recommendedPov": "第三人称限知",
+        "tags": [
+            "末世求生",
+            "大洪水",
+            "沉城打捞",
+            "海上浮城"
+        ],
+        "hookFormula": "海平面暴涨千米淹没全球都市 -> 无无限空间躺平从半沉写字楼天台起步 -> 潜入淹没的地铁与医院打捞稀缺设备 -> 拼接货轮与高架桥建起海上漂浮城硬刚海兽潮与17级台风",
+        "pacingTemplate": "pace_tomato_fast",
+        "samplePremise": "全球海底裂谷剧烈喷涌伴随无尽暴雨，海平面阶梯暴涨一千米，城市高楼一层层沉入浑浊深海，变异海兽与蚀骨寄生藻顺暗流涌入淹没的地铁站与医院。海洋工程结构师陆沉没有无限囤货空间，必须直面持续上涨的水位、缺氧深潜与超级台风，从一栋半沉写字楼天台起步：自制潜水钟潜入水下医院、地铁、变电站和船坞打捞净水机组、药品与钢缆，把搁浅货轮、集装箱与半截高架桥一步步拼接成海上漂浮城邦，全程以真实末世天灾、深潜探索、浮城基建与海兽潮对抗为核心冲突。",
+        "goldenThreeChapters": [
+            "第1章：暴雨第四十天水位涨至写字楼二十七层，淡水耗尽且外墙玻璃在浪涌中开裂；陆沉拆空压机焊出简易潜水钟，抢在下一次水位暴涨前首次下潜至二十层淹没诊所与配电间打捞。",
+            "第2章：水下遭遇变异巨型电鳗与坍塌吊顶封路，陆沉凭声呐盲测逃生并抢出船用海水淡化机与两箱密封焊件，借着漂靠大楼幕墙的千吨搁浅驳船搭出第一座漂浮甲板。",
+            "第3章：首场十三级末日黑风潮来袭，周边据点相继被巨浪拍碎，陆沉连夜用钢缆和桁架把三艘浮船锁成三角压浪阵硬抗狂风，顺势截获漂浮集装箱内的工业发电机组，正式开启海上浮城扩张。"
+        ]
+    },
+    {
+        "id": "trope_tomato_zombie_breakout",
+        "title": "丧尸爆发第零小时：不窝楼不囤豪宅，我开改装装甲车杀穿沦陷区",
+        "platform": "番茄小说",
+        "genre": "末世求生",
+        "heatScore": 98,
+        "recommendedPov": "第三人称限知",
+        "tags": [
+            "丧尸末世",
+            "末世求生",
+            "载具改装",
+            "变异尸潮"
+        ],
+        "hookFormula": "高传染畸变尸毒早高峰引爆全城 -> 抛弃困守小区死路抢改装重型装甲车突围 -> 沿高速服务区与疾控中心打通补给线 -> 直面阶梯进化变异尸潮与崩塌秩序杀出活路",
+        "pacingTemplate": "pace_tomato_fast",
+        "samplePremise": "高致命神经寄生尸毒在早高峰瞬间引爆全城，七十二小时内电网瘫痪、核电停堆，丧尸在暴雨与声波刺激下按周阶梯进化出疾走种、装甲巨尸与声波母巢。退役工兵兼重卡技师顾野拒绝窝在豪宅小区里搞室内宫斗，没有无限物资空间躺平，而是带着有限的燃油、弹药与焊接工具，开着加焊撞角与声波诱饵的重型改装装甲车杀穿沦陷区；一路沿高架桥、高速服务区、疾控中心与港口冷库搜刮补给、清剿变异母巢、收拢硬核幸存者壮大移动车队，全程紧扣丧尸进化压迫、资源倒计时与真实末世突围。",
+        "goldenThreeChapters": [
+            "第1章：早高峰地铁口第一批感染者失控撕咬，城市二十分钟陷入连环车祸与火海；顾野冲进物流汽修厂抢出六驱重型牵引车，抢在主干道彻底堵死前焊装钢板撞角与车顶探照灯。",
+            "第2章：全城断网断电的首夜，对声源极度敏感的疾走丧尸潮涌上街头；顾野用高频警报器将加油站外数百丧尸引入施工深坑，惊险抽满两千升柴油并救下困守药库的急诊外科医生。",
+            "第3章：黎明时分高架桥尽头出现撕裂防爆车的初阶变异巨尸，顾野放弃据守厂房的死路，踩死油门顶着尸潮撞破收费站防线，驶向尚有求救信号的滨海港隔离区，正式开启横穿沦陷区的硬核末世求生。"
+        ]
     }
 ]
 
@@ -665,8 +761,9 @@ class HotspotsFeed:
     async def get_hotspots(self, *, platform="", genre="", query=""):
         saved = await self._cache.load()
         tropes, live = HOTSPOT_TROPES, saved["liveItems"]
-        if platform and platform != "全部":
-            tropes = [entry for entry in tropes if entry["platform"] == platform]
+        normalized_platform = _PLATFORM_ALIASES.get(platform.strip().lower(), platform.strip())
+        if normalized_platform:
+            tropes = [entry for entry in tropes if entry["platform"] == normalized_platform]
         if genre and genre != "全部":
             def in_genre(entry):
                 return genre in (entry.get("genre") or "") or any(genre in tag for tag in _array(entry.get("tags")))
@@ -809,8 +906,10 @@ title, premise, coreConflict, protagonistMotivation, goldenThreeChapters(3条数
 
 
 async def generate_concept(*, trope_id="", platform="番茄小说", genre="", keywords="", llm_config=None, store=None, client=None):
+    normalized_platform = _PLATFORM_ALIASES.get((platform or "").strip().lower(), (platform or "").strip())
     trope = next((entry for entry in HOTSPOT_TROPES if entry["id"] == trope_id), None) or next(
-        (entry for entry in HOTSPOT_TROPES if entry["platform"] == platform), HOTSPOT_TROPES[0],
+        (entry for entry in HOTSPOT_TROPES if normalized_platform and entry["platform"] == normalized_platform),
+        HOTSPOT_TROPES[0],
     )
     pacing = next((item for item in PACING_TEMPLATES if item["id"] == trope["pacingTemplate"]), PACING_TEMPLATES[0])
     config = _llm_options(llm_config)
@@ -825,7 +924,8 @@ async def generate_concept(*, trope_id="", platform="番茄小说", genre="", ke
                 reply = await call_llm(
                     **config, store=store, client=client, temperature=0.85,
                     system="你是番茄小说与红果短剧爆款策划总监，请输出合法 JSON，包含 title, premise, genre, pov, goldenThreeChapters(数组,3条)。",
-                    prompt=(f"基于平台【{platform or trope['platform']}】、题材【{genre or trope['genre']}】、爆款套路【{trope['title']}】、"
+                    prompt=(f"基于平台【{normalized_platform or trope['platform']}】、题材【{genre or trope['genre']}】、爆款套路【{trope['title']}】、"
+                            f"核心钩子【{trope['hookFormula']}】、参考设定【{trope['samplePremise']}】、"
                             f"关键词【{keywords or '、'.join(trope['tags'])}】，生成一个全新的高概念爆款故事设定与黄金三章钩子。"),
                 )
                 parsed = None if output_was_truncated(reply.get("finishReason")) else parse_json_from_llm(reply.get("text"))
@@ -840,7 +940,7 @@ async def generate_concept(*, trope_id="", platform="番茄小说", genre="", ke
     return deepcopy({
         "title": f"{trope['title'].split('，')[0]}：{keywords.strip()}" if keywords else trope["title"],
         "genre": genre or trope["genre"], "pov": trope.get("recommendedPov") or "第三人称限知",
-        "platform": platform or trope["platform"], "premise": trope["samplePremise"] + suffix,
+        "platform": normalized_platform or trope["platform"], "premise": trope["samplePremise"] + suffix,
         "goldenThreeChapters": trope["goldenThreeChapters"], "hookFormula": trope["hookFormula"],
         "pacingTemplate": pacing, "sourceTropeId": trope["id"],
     })

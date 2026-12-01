@@ -167,6 +167,48 @@ class HotspotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["sourceTropeId"], selected["id"])
         self.assertEqual(result["pacingTemplate"]["id"], selected["pacingTemplate"])
 
+    async def test_new_hotspot_templates_platform_aliases_and_concept_prompt(self):
+        feed = hotspots.HotspotsFeed(self.directory)
+        tomato = await feed.get_hotspots(platform="tomato")
+        by_id = {item["id"]: item for item in tomato["tropes"]}
+        expected_ids = (
+            "trope_tomato_ancient_auditor",
+            "trope_tomato_1983_industry",
+            "trope_tomato_flood_salvage",
+            "trope_tomato_zombie_breakout",
+        )
+        pacing_ids = {item["id"] for item in hotspots.PACING_TEMPLATES}
+        for tid in expected_ids:
+            self.assertIn(tid, by_id)
+            entry = by_id[tid]
+            self.assertEqual(entry["platform"], "番茄小说")
+            self.assertEqual(len(entry["goldenThreeChapters"]), 3)
+            self.assertIn(entry["pacingTemplate"], pacing_ids)
+            self.assertTrue(entry["samplePremise"])
+            self.assertTrue(entry["hookFormula"])
+        for keyword, tid in (("查账", "trope_tomato_ancient_auditor"), ("1983", "trope_tomato_1983_industry"),
+                             ("大洪水", "trope_tomato_flood_salvage"), ("丧尸", "trope_tomato_zombie_breakout")):
+            matched = await feed.get_hotspots(query=keyword)
+            self.assertIn(tid, [item["id"] for item in matched["tropes"]])
+
+        prompts = []
+
+        def handle(request):
+            prompts.append(json.loads(request.content)["messages"][1]["content"])
+            text = json.dumps({"title": "海上浮城测试", "premise": "沉城打捞梗概", "genre": "末世求生",
+                               "pov": "第三人称限知", "goldenThreeChapters": ["一", "二", "三"]}, ensure_ascii=False)
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+        store = Store(self.directory)
+        store.save_provider_config({"provider": "openai", "baseUrl": LOCAL, "apiKey": "fixture-secret", "model": "fixture"})
+        generated = await hotspots.generate_concept(
+            trope_id="trope_tomato_flood_salvage", platform="tomato",
+            llm_config={"provider": "openai"}, store=store, client=await self.client(handle),
+        )
+        self.assertEqual(generated["sourceTropeId"], "trope_tomato_flood_salvage")
+        self.assertIn("海上漂浮城", prompts[0])
+        self.assertIn("海平面阶梯暴涨", prompts[0])
+
 
 class MemeAdmissionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

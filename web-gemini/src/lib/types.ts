@@ -75,10 +75,12 @@ export interface HotspotTrope {
   platform: string
   genre: string
   heatScore?: number
+  recommendedPov?: POVType
   tags?: string[]
   hookFormula?: string
   pacingTemplate?: string
-  description: string
+  description?: string
+  samplePremise?: string
   goldenThreeChapters?: string[]
   exampleLogline?: string
 }
