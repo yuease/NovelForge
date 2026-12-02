@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { CheckCircle2, Download, Eye, FileSearch, FileUp, ListChecks, Play, Quote, Sparkles, Star, ThumbsDown, ThumbsUp, Wand2 } from 'lucide-react'
@@ -49,9 +49,19 @@ export default function EvaluationPage() {
   const toast = useToast()
   const [importOpen, setImportOpen] = useState(false)
   const [importResult, setImportResult] = useState<ManuscriptImportResult | null>(null)
-  const [confirmBatchPolish, setConfirmBatchPolish] = useState(false)
+  const [batchPolishTarget, setBatchPolishTarget] = useState<{ jobId: string; title: string; token: number } | null>(null)
+  const batchPolishSeqRef = useRef(0)
+  const batchPolishTokenRef = useRef<number | null>(null)
   const [mode, setMode] = useState<Mode>('full')
   const [revisionRefresh, setRevisionRefresh] = useState(0)
+  const closeBatchPolish = () => {
+    batchPolishTokenRef.current = null
+    setBatchPolishTarget(null)
+  }
+  useEffect(() => {
+    batchPolishTokenRef.current = null
+    setBatchPolishTarget(null)
+  }, [activeJob?.id])
   useEffect(() => {
     const refresh = (event: Event) => {
       if ((event as CustomEvent<string>).detail === activeJob?.id) setRevisionRefresh((value) => value + 1)
@@ -103,10 +113,30 @@ export default function EvaluationPage() {
 
   const [category, setCategory] = useState('all')
   const [priority, setPriority] = useState<'all' | 'P0' | 'P1' | 'P2'>('all')
-  const [busy, setBusy] = useState(false)
+  const [evalBusyByJob, setEvalBusyByJob] = useState<Map<string, boolean>>(() => new Map())
   const [exportingFormat, setExportingFormat] = useState<'md' | 'json' | null>(null)
-  const [deAiBusy, setDeAiBusy] = useState<number | 'batch' | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [deAiByJob, setDeAiByJob] = useState<Map<string, number | 'batch'>>(() => new Map())
+  const [errorByJob, setErrorByJob] = useState<Map<string, string>>(() => new Map())
+  const activeJobIdRef = useRef<string | null>(activeJob?.id ?? null)
+  activeJobIdRef.current = activeJob?.id ?? null
+
+  const busy = Boolean(activeJob && evalBusyByJob.get(activeJob.id))
+  const deAiBusy: number | 'batch' | null = activeJob ? (deAiByJob.get(activeJob.id) ?? null) : null
+  const error = activeJob ? (errorByJob.get(activeJob.id) ?? null) : null
+  const setError = (message: string | null, jobId = activeJobIdRef.current) => {
+    if (!jobId) return
+    setErrorByJob((old) => {
+      if (!message) {
+        if (!old.has(jobId)) return old
+        const next = new Map(old)
+        next.delete(jobId)
+        return next
+      }
+      const next = new Map(old)
+      next.set(jobId, message)
+      return next
+    })
+  }
 
   const report = activeJob?.evaluationReport ?? null
   const running = activeJob?.evaluationStatus === 'running'
@@ -131,11 +161,16 @@ export default function EvaluationPage() {
     const runMode = action === 'repair' ? repairMode : mode
     const ready = action === 'repair' ? repairReady : action === 'restart' ? evaluationReady : resumeReady
     if (!activeJob || !runMode || !ready) return
+    const targetJobId = activeJob.id
     const resume = canResume && action === 'start'
-    setBusy(true)
-    setError(null)
+    setEvalBusyByJob((old) => {
+      const next = new Map(old)
+      next.set(targetJobId, true)
+      return next
+    })
+    setError(null, targetJobId)
     try {
-      await api.evaluateJob(activeJob.id, {
+      await api.evaluateJob(targetJobId, {
         mode: runMode,
         provider: runMode === 'pro_only' ? review.provider : flash.provider,
         flashProvider: flash.provider,
@@ -148,33 +183,58 @@ export default function EvaluationPage() {
           resume ? { resumeEvaluation: true } : { batchSize: 10, restartEvaluation: Boolean(checkpoint) }),
         background: true,
       })
-      await loadJobDetails(activeJob.id)
-      toast(action === 'repair' ? '正在补跑失败批次' : resume ? '正在从断点继续评估' : '评估已在后台启动', 'success')
+      if (activeJobIdRef.current === targetJobId) {
+        await loadJobDetails(targetJobId)
+        if (activeJobIdRef.current === targetJobId) {
+          toast(action === 'repair' ? '正在补跑失败批次' : resume ? '正在从断点继续评估' : '评估已在后台启动', 'success')
+        }
+      }
     } catch (err) {
-      setError(messageOf(err, '启动评估失败'))
+      setError(messageOf(err, '启动评估失败'), targetJobId)
     } finally {
-      setBusy(false)
+      setEvalBusyByJob((old) => {
+        if (!old.has(targetJobId)) return old
+        const next = new Map(old)
+        next.delete(targetJobId)
+        return next
+      })
     }
   }
 
-  const deAi = async (chapterNumbers?: number[]) => {
+  const deAi = async (chapterNumbers?: number[], expectedJobId?: string) => {
     if (!activeJob || !rewriteReady) return
-    setDeAiBusy(chapterNumbers?.length === 1 ? chapterNumbers[0] : 'batch')
-    setError(null)
+    if (expectedJobId && activeJob.id !== expectedJobId) return
+    const targetJobId = activeJob.id
+    const target = chapterNumbers?.length === 1 ? chapterNumbers[0] : 'batch'
+    setDeAiByJob((old) => {
+      const next = new Map(old)
+      next.set(targetJobId, target)
+      return next
+    })
+    setError(null, targetJobId)
     try {
-      await api.deAiJob(activeJob.id, {
+      await api.deAiJob(targetJobId, {
         ...(chapterNumbers?.length ? { chapterNumbers } : { priorities: ['P0', 'P1'] }),
         provider: rewrite.provider,
         model: rewrite.model,
         useSavedConnection: usesSaved('rewrite'),
         background: true,
       })
-      await loadJobDetails(activeJob.id)
-      toast(chapterNumbers?.length ? `已启动第 ${chapterNumbers.join('、')} 章原地润色` : '已启动严重/建议问题章节的快速润色', 'success')
+      if (activeJobIdRef.current === targetJobId) {
+        await loadJobDetails(targetJobId)
+        if (activeJobIdRef.current === targetJobId) {
+          toast(chapterNumbers?.length ? `已启动第 ${chapterNumbers.join('、')} 章原地润色` : '已启动严重/建议问题章节的快速润色', 'success')
+        }
+      }
     } catch (err) {
-      setError(messageOf(err, '快速润色启动失败'))
+      setError(messageOf(err, '快速润色启动失败'), targetJobId)
     } finally {
-      setDeAiBusy(null)
+      setDeAiByJob((old) => {
+        if (!old.has(targetJobId)) return old
+        const next = new Map(old)
+        next.delete(targetJobId)
+        return next
+      })
     }
   }
 
@@ -244,7 +304,12 @@ export default function EvaluationPage() {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {allIssues.length > 0 && (
-              <Button variant="tonal" loading={deAiBusy === 'batch'} disabled={!rewriteReady || catalogLoading || running || deAiBusy !== null} icon={<Wand2 className="size-4" />} onClick={() => setConfirmBatchPolish(true)}>
+              <Button variant="tonal" loading={deAiBusy === 'batch'} disabled={!rewriteReady || catalogLoading || running || deAiBusy !== null} icon={<Wand2 className="size-4" />}
+                onClick={() => {
+                  const token = ++batchPolishSeqRef.current
+                  batchPolishTokenRef.current = token
+                  setBatchPolishTarget({ jobId: activeJob.id, title: activeJob.title || activeJob.bookPlan?.title || '未命名作品', token })
+                }}>
                 快速润色（直接改正文）
               </Button>
             )}
@@ -374,14 +439,27 @@ export default function EvaluationPage() {
       )}
 
       <Dialog
-        open={confirmBatchPolish}
-        onClose={() => setConfirmBatchPolish(false)}
-        title="快速润色（直接改写正文）"
-        description="此操作会针对所有「必须修」与「建议改」问题所在的章节，直接在后台原地润色并更新正文。"
+        open={Boolean(batchPolishTarget && batchPolishTarget.jobId === activeJob.id)}
+        onClose={closeBatchPolish}
+        title={`快速润色《${batchPolishTarget?.title || '当前作品'}》（直接改写正文）`}
+        description="此操作会针对当前作品所有「必须修」与「建议改」问题所在的章节，直接在后台原地润色并更新正文。"
         footer={(
           <>
-            <Button variant="ghost" onClick={() => setConfirmBatchPolish(false)}>取消</Button>
-            <Button variant="primary" loading={deAiBusy === 'batch'} onClick={() => { setConfirmBatchPolish(false); void deAi() }}>确认开始润色</Button>
+            <Button variant="ghost" onClick={closeBatchPolish}>取消</Button>
+            <Button
+              variant="primary"
+              loading={deAiBusy === 'batch'}
+              disabled={!batchPolishTarget || batchPolishTarget.jobId !== activeJob.id || batchPolishTokenRef.current !== batchPolishTarget.token}
+              onClick={() => {
+                const target = batchPolishTarget
+                if (!target || batchPolishTokenRef.current !== target.token || target.jobId !== activeJobIdRef.current) return
+                batchPolishTokenRef.current = null
+                setBatchPolishTarget(null)
+                void deAi(undefined, target.jobId)
+              }}
+            >
+              确认开始润色
+            </Button>
           </>
         )}
       >

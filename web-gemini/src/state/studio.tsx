@@ -59,7 +59,7 @@ export interface StudioValue {
   resumeJob: (jobId: string, llmConfig?: Partial<LLMConfig>) => Promise<{ quotaPending?: { retryAt?: string } }>
   pauseJob: (jobId: string) => Promise<void>
   extendJob: (jobId: string, payload: ExtendPayload) => Promise<void>
-  replaceChapter: (chapter: ChapterRecord) => void
+  replaceChapter: (jobId: string, chapter: ChapterRecord) => void
 
   /** Hotspot → Create hand-off. */
   prefill: ConceptPrefill | null
@@ -311,9 +311,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     await loadJobDetails(jobId)
   }, [mergeJob, loadJobDetails])
 
-  const replaceChapter = useCallback((updated: ChapterRecord) => {
+  const replaceChapter = useCallback((jobId: string, updated: ChapterRecord) => {
+    if (selectedId.current !== jobId) return
     setChapters((prev) => prev.map((c) => (c.chapterNumber === updated.chapterNumber ? updated : c)))
-    if (selectedId.current) void loadJobDetails(selectedId.current)
+    void loadJobDetails(jobId)
   }, [loadJobDetails])
 
   const sendConceptToCreate = useCallback((concept: ConceptPrefill) => {

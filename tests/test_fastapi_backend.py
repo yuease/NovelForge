@@ -12,8 +12,12 @@ import uuid
 import zipfile
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
+from fastapi.testclient import TestClient
+
+from novel_forge.app import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -86,6 +90,122 @@ class FastApiBackendTests(unittest.TestCase):
                 self.fail(str(detail["job"]["error"]))
             time.sleep(0.035)
         self.fail(self.log.read_text(encoding="utf-8", errors="replace"))
+
+    def test_duplicate_job_id_preserves_metadata_and_chapters(self):
+        with TestClient(create_app(self.directory)) as client:
+            payload = {"id": "existing", "title": "原作", "autoStart": False}
+            self.assertEqual(client.post("/api/jobs", json=payload).status_code, 201)
+            store = client.app.state.store
+            chapter = store.save_chapter("existing", 1, {"content": "原作正文"})
+            before = store.get_job_record("existing")
+            response = client.post("/api/jobs", json={**payload, "title": "重复作品"})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()["code"], "JOB_ALREADY_EXISTS")
+            self.assertEqual(store.get_job_record("existing"), before)
+            self.assertEqual(store.get_chapter("existing", 1), chapter)
+
+    def test_provider_route_filters_private_controls_and_protects_saved_key(self):
+        with TestClient(create_app(self.directory)) as client:
+            route = "/api/config/providers"
+            original = {"provider": "openai", "baseUrl": "https://first.test/v1", "apiKey": "test-key-one"}
+            self.assertEqual(client.put(route, json=original).status_code, 200)
+            store = client.app.state.store
+            before = store.get_provider_config("openai")
+            other = {"provider": "openai", "baseUrl": "https://other.test/v1"}
+            for key in ({}, {"apiKey": "****"}, {"validateConnection": False}):
+                response = client.put(route, json={**other, **key})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["code"], "KEY_REQUIRED")
+                self.assertNotIn(original["apiKey"], response.text)
+                self.assertEqual(store.get_provider_config("openai"), before)
+            response = client.put(route, json={**other, "clearApiKey": True, "validateConnection": True,
+                                               "expectedConnection": {}, "discoveredModels": ["injected"],
+                                               "manualModels": ["manual"]})
+            self.assertEqual(response.status_code, 200, response.text)
+            updated = store.get_provider_config("openai")
+            self.assertEqual((updated["apiKey"], updated["baseUrl"]), ("", other["baseUrl"]))
+            self.assertEqual((updated["manualModels"], updated["discoveredModels"]), (["manual"], []))
+
+    def test_chapter_save_checks_baseline_before_review_and_rechecks_at_write(self):
+        with TestClient(create_app(self.directory)) as client:
+            store = client.app.state.store
+            job_id = store.create_job()["id"]
+            original = store.save_chapter(job_id, 1, {"content": "旧稿"})
+            route = f"/api/jobs/{job_id}/chapters/1"
+            payload = {"content": "页面草稿", "reverify": True, "recheckDownstream": True}
+
+            async def concurrent_edit(**_kwargs):
+                store.save_chapter(job_id, 1, {"content": "另一页已经保存"})
+                return {"passed": True}
+
+            with (patch("novel_forge.app.verify_chapter", side_effect=concurrent_edit) as verify,
+                  patch("novel_forge.app.recheck_downstream_chapters") as downstream):
+                for baseline in ({"expectedUpdatedAt": "stale"}, {"expectedContent": "已过期"}):
+                    response = client.put(route, json={**payload, **baseline})
+                    self.assertEqual(response.status_code, 409)
+                    self.assertEqual(response.json()["code"], "CHAPTER_CONFLICT")
+                verify.assert_not_awaited()
+                response = client.put(route, json={**payload, "expectedUpdatedAt": original["updatedAt"]})
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json()["code"], "CHAPTER_CONFLICT")
+                self.assertEqual(store.get_chapter(job_id, 1)["content"], "另一页已经保存")
+                verify.assert_awaited_once()
+                downstream.assert_not_awaited()
+
+    def test_stale_chapter_version_conflicts_within_same_millisecond(self):
+        with (TestClient(create_app(self.directory)) as client,
+              patch("novel_forge.storage._now", return_value="2026-01-01T00:00:00.000Z")):
+            store = client.app.state.store
+            job_id = store.create_job()["id"]
+            original = store.save_chapter(job_id, 1, {"content": "原正文", "summary": "原摘要"})
+            route = f"/api/jobs/{job_id}/chapters/1"
+            self.assertEqual(client.get(f"/api/jobs/{job_id}").json()["chapters"][0]["version"], original["version"])
+            self.assertEqual(client.get(route).json()["chapter"]["version"], original["version"])
+            response = client.put(route, json={"expectedVersion": original["version"], "summary": "新摘要"})
+            self.assertEqual(response.status_code, 200, response.text)
+            updated = response.json()["chapter"]
+            self.assertEqual(updated["updatedAt"], original["updatedAt"])
+            self.assertNotEqual(updated["version"], original["version"])
+            response = client.put(route, json={"expectedVersion": original["version"], "content": "迟到的正文"})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()["code"], "CHAPTER_CONFLICT")
+            self.assertEqual(store.get_chapter(job_id, 1), updated)
+
+    def test_legacy_title_only_edit_rejects_stale_title_baseline(self):
+        with TestClient(create_app(self.directory)) as client:
+            store = client.app.state.store
+            job_id = store.create_job()["id"]
+            old = {"chapterNumber": 1, "title": "旧章名", "content": "同一正文"}
+            with store._write() as db:
+                store._write_chapter(db, job_id, old)
+            route = f"/api/jobs/{job_id}/chapters/1"
+            baseline = {"expectedTitle": old["title"], "expectedContent": old["content"]}
+            saved = client.put(route, json={**baseline, "title": "新章名"})
+            self.assertEqual(saved.status_code, 200, saved.text)
+            response = client.put(route, json={**baseline, "title": "过时章名"})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()["code"], "CHAPTER_CONFLICT")
+            self.assertEqual(store.get_chapter(job_id, 1)["title"], "新章名")
+
+    def test_legacy_null_title_chapter_saves_with_normalized_baseline(self):
+        with TestClient(create_app(self.directory)) as client:
+            store = client.app.state.store
+            job_id = store.create_job()["id"]
+            old = {"chapterNumber": 1, "title": None, "content": "旧正文"}
+            with store._write() as db:
+                store._write_chapter(db, job_id, old)
+            current = store.get_chapter(job_id, 1)
+            route = f"/api/jobs/{job_id}/chapters/1"
+            saved = client.put(route, json={
+                "expectedVersion": current["version"],
+                "expectedTitle": "",
+                "expectedContent": "旧正文",
+                "title": "补上的章名",
+                "content": "改后的正文",
+            })
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(store.get_chapter(job_id, 1)["title"], "补上的章名")
+            self.assertEqual(store.get_chapter(job_id, 1)["content"], "改后的正文")
 
     def test_react_api_and_chapter_repair(self):
         self.start_server()

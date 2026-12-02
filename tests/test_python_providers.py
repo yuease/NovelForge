@@ -47,6 +47,42 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def catalog_entry(self, provider):
         return next(entry for entry in (await list_model_catalog(self.store))["providers"] if entry["providerId"] == provider)
 
+    def test_changing_compatible_origin_cannot_reattach_cleared_environment_key(self):
+        provider = "openai-compatible"
+        with patch.dict("os.environ", {"OPENAI_COMPATIBLE_API_KEY": FIXTURE_KEY, "OPENAI_COMPATIBLE_BASE_URL": ""}):
+            self.store.save_provider_config({"provider": provider, "baseUrl": "https://first.test/v1"})
+            self.store.save_provider_config({"provider": provider, "baseUrl": "https://first.test/v2"})
+            self.assertEqual(self.store.get_provider_config(provider)["apiKey"], FIXTURE_KEY)
+            switch = {"provider": provider, "baseUrl": "https://other.test/v1"}
+            with self.assertRaises(ProviderCatalogError) as caught:
+                self.store.save_provider_config(switch)
+            self.assertEqual(caught.exception.code, "KEY_REQUIRED")
+            self.store.save_provider_config({**switch, "clearApiKey": True})
+            self.store.save_provider_config({"provider": provider, "model": "new-model"})
+            self.assertEqual(self.store.get_provider_config(provider)["apiKey"], "")
+            self.store.save_provider_config({**switch, "apiKey": "replacement"})
+            self.assertEqual(self.store.get_provider_config(provider)["apiKey"], "replacement")
+
+    def test_keyless_origin_change_does_not_gain_environment_key_after_restart(self):
+        provider = "openai-compatible"
+        first, second = "https://first.test/v1", "https://second.test/v1"
+        with patch.dict("os.environ", {"OPENAI_COMPATIBLE_API_KEY": "", "OPENAI_COMPATIBLE_BASE_URL": ""}):
+            for url in (first, second):
+                self.store.save_provider_config({"provider": provider, "baseUrl": url})
+        with patch.dict("os.environ", {"OPENAI_COMPATIBLE_API_KEY": FIXTURE_KEY, "OPENAI_COMPATIBLE_BASE_URL": ""}):
+            reopened = Store(self.store.directory)
+            self.assertEqual(reopened.get_provider_config(provider)["apiKey"], "")
+            reopened.save_provider_config({"provider": provider, "model": "local"})
+            self.assertEqual(reopened.get_provider_config(provider)["apiKey"], "")
+            with patch.dict("os.environ", {"OPENAI_COMPATIBLE_BASE_URL": first}):
+                self.assertEqual(reopened.get_provider_config(provider)["apiKey"], "")
+                reopened.save_provider_config({"provider": provider, "baseUrl": "https://first.test:443/v2"})
+                self.assertEqual(reopened.get_provider_config(provider)["apiKey"], FIXTURE_KEY)
+            self.assertEqual(reopened.get_provider_config(provider)["apiKey"], FIXTURE_KEY)
+            with self.assertRaises(ProviderCatalogError) as caught:
+                reopened.save_provider_config({"provider": provider, "baseUrl": second})
+            self.assertEqual(caught.exception.code, "KEY_REQUIRED")
+
     async def test_legacy_compatible_listing_preserves_saved_model_and_does_not_copy_key(self):
         self.store.config_path.write_text(json.dumps({"activeProvider": "qwen", "extension": 42, "providers": {
             "qwen": {"apiKey": FIXTURE_KEY, "baseUrl": "http://fixture.test/local/v1", "model": "legacy-qwen", "future": {"keep": True}},

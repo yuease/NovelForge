@@ -1871,12 +1871,18 @@ class PipelineRuntime:
         if (body != chapter["content"] and not _PLACEHOLDERS.search(body)
                 and (not shrinking or count_chinese_words(body) >= floor)):
             title_fields = await self._rewritten_title(job, chapter, body, committed.values(), auxiliary)
-            committed[number] = await _write(self.store.save_chapter, job["id"], number, {
+            saved = await _write(self.store.save_chapter, job["id"], number, {
                 **chapter, **title_fields, "wordCount": count_chinese_words(body), "content": body,
                 "summary": _summary(outlines.get(number), body),
                 "status": "needs_review" if chapter["status"] == "needs_review" else "repaired",
                 "repairCount": _number(chapter.get("repairCount")) + 1,
-            }, track_author_edit=False)
+            }, expected_chapter=chapter, track_author_edit=False)
+            if saved is None:
+                saved = await asyncio.to_thread(self.store.get_chapter, job["id"], number)
+            if saved is None:
+                committed.pop(number, None)
+            else:
+                committed[number] = saved
 
     async def _audit_surgical_patch(self, job, chapter, outline, facts, findings, config, *, boundary_state,
                                     story_ledger, long_memory, verify_budget):

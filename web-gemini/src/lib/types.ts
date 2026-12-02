@@ -390,7 +390,7 @@ export type RevisionActionPayload =
   | { decisions: Record<string, string> }
   | { chapter: number; field: 'title' | 'content'; text: string; evidence: string }
   | { turn: number }
-  | { force?: boolean }
+  | { candidateTurn: number; candidateHash: string; force?: boolean }
 
 export interface RevisionRun {
   id: string
@@ -403,6 +403,7 @@ export interface RevisionRun {
   reviewScope?: 'full' | 'incremental'
   affectedChapters?: number[]
   candidateTurn?: number
+  candidateHash?: string
   cycleBaseTurn?: number
   candidateHistory?: number[]
   sourceDefects?: Array<{ chapter: number; field: 'title' | 'content' }>
@@ -637,6 +638,7 @@ export interface ChapterRecord {
   repairCount?: number
   issues?: string[]
   updatedAt?: string
+  version?: string
 }
 
 export interface FactEntry {

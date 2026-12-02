@@ -468,7 +468,9 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["validationPending"][0]["chapter"], 4)
             self.assertIn("容错待复核", wf.export("story", self.run, "report")[1])
             with self.assertRaises(WorkerError):
-                await wf.apply("story", self.run, record)
+                await wf.apply("story", self.run, record, {
+                    "candidateTurn": record["candidateTurn"], "candidateHash": result["candidateHash"],
+                })
             self.assertEqual(worker.applied, [])
 
             worker.break_unit = False
@@ -586,6 +588,7 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
                 decisions = json.loads(reader.export("story", self.run, "decisions")[1])
                 self.assertEqual(decisions["data"][1]["decision"], "skip")
                 worker.calls.clear()
+                previous = {key: record[key] for key in ("candidateTurn", "candidateHash")}
                 await reader.action("story", self.run, "repair", {
                     "chapters": [8], "note": "换成终端芯片", "amendment": {"before": OLD_TOOL, "after": NEW_TOOL, "evidence": "作者新口径"},
                 })
@@ -597,7 +600,22 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertLess(sum(role == "verifier" for role, *_ in worker.calls), 5)
                 self.assertIn(OLD_TOOL, reader.load(self.run, "v2-result", 0)["candidate"][7]["content"])
                 self.assertFalse(worker.applied)
-                await reader.action("story", self.run, "apply", {})
+                confirmed = {key: record[key] for key in ("candidateTurn", "candidateHash")}
+                self.assertNotEqual(previous["candidateTurn"], confirmed["candidateTurn"])
+                for payload in (previous, {**confirmed, "candidateHash": previous["candidateHash"]},
+                                {**confirmed, "candidateTurn": previous["candidateTurn"]},
+                                {**confirmed, "candidateTurn": True}, {"candidateHash": confirmed["candidateHash"]},
+                                {"candidateTurn": confirmed["candidateTurn"]}):
+                    with self.subTest(payload=payload), self.assertRaises(WorkerError) as caught:
+                        await reader.action("story", self.run, "apply", payload)
+                    self.assertEqual((caught.exception.status, caught.exception.code), (409, "REVISION_CANDIDATE_CHANGED"))
+                self.assertFalse(worker.applied)
+                await reader.action("story", self.run, "apply", confirmed)
+                await reader.action("story", self.run, "apply", confirmed)
+                with self.assertRaises(WorkerError) as caught:
+                    await reader.action("story", self.run, "apply", previous)
+                self.assertEqual(caught.exception.code, "REVISION_CANDIDATE_CHANGED")
+                self.assertEqual(len(worker.applied), 1)
                 self.assertIn(NEW_TOOL, worker.applied[0]["changes"][-1]["content"])
                 self.assertEqual(wf.store.get(self.run)["status"], "applied")
             finally:
@@ -1135,14 +1153,19 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
             record = await self.settled()
             self.assertEqual(record["status"], "needs_review", record)
             # Without explicit force=True, both needs_review and archived reject apply.
+            confirmed = {key: record[key] for key in ("candidateTurn", "candidateHash")}
             with self.assertRaises(WorkerError):
-                await wf.action("story", self.run, "apply", {})
+                await wf.action("story", self.run, "apply", confirmed)
             archived = await wf.action("story", self.run, "archive", {})
             self.assertEqual(archived["status"], "archived")
             with self.assertRaises(WorkerError):
-                await wf.action("story", self.run, "apply", {})
+                await wf.action("story", self.run, "apply", confirmed)
+            with self.assertRaises(WorkerError) as caught:
+                await wf.action("story", self.run, "apply", {**confirmed, "candidateHash": "stale", "force": True})
+            self.assertEqual(caught.exception.code, "REVISION_CANDIDATE_CHANGED")
+            self.assertFalse(worker.applied)
             # With explicit force=True author override, archived candidate applies cleanly.
-            applied = await wf.action("story", self.run, "apply", {"force": True})
+            applied = await wf.action("story", self.run, "apply", {**confirmed, "force": True})
             self.assertEqual(applied["status"], "applied")
             self.assertEqual(len(worker.applied), 1)
             self.assertIn(NEW, worker.applied[0]["changes"][0]["content"])

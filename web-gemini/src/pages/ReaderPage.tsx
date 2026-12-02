@@ -5,7 +5,7 @@ import {
   ArrowLeft, ArrowRight, BookOpen, CheckCircle2, ChevronDown, Download, Edit3, FileText, Maximize2, Minimize2,
   Save, Search, Type, X,
 } from 'lucide-react'
-import { api } from '../lib/api'
+import { api, ApiError } from '../lib/api'
 import { cn } from '../lib/cn'
 import { downloadFile } from '../lib/download'
 import { COLLAPSE_MOTION, EASE_EXIT, EASE_OUT, SPRING_INDICATOR, TAB_MOTION } from '../lib/motion'
@@ -24,7 +24,7 @@ const FONT_KEY = 'novel_forge_reader_font'
 const chapterHeading = (c: ChapterRecord) => (c.title && /^第\s*\d+\s*章/.test(c.title) ? c.title : `第 ${c.chapterNumber} 章 ${c.title || ''}`.trim())
 
 export default function ReaderPage() {
-  const { activeJob: job, chapters, replaceChapter } = useStudio()
+  const { activeJob: job, chapters, replaceChapter, loadJobDetails } = useStudio()
   const toast = useToast()
   const [selectedNum, setSelectedNum] = useState(1)
   const [query, setQuery] = useState('')
@@ -35,9 +35,23 @@ export default function ReaderPage() {
   const [recheckDownstream, setRecheckDownstream] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [conflictDetected, setConflictDetected] = useState(false)
+  const [conflictLatest, setConflictLatest] = useState<ChapterRecord | null>(null)
+  const [syncingConflict, setSyncingConflict] = useState(false)
   const [fontSize, setFontSize] = useState<FontSize>(() => (localStorage.getItem(FONT_KEY) as FontSize) || 'md')
   const [focus, setFocus] = useState(false)
   const [direction, setDirection] = useState(1)
+  const editSeqRef = useRef(0)
+  const draftRevRef = useRef(0)
+  const editSessionRef = useRef<{
+    id: number
+    jobId: string
+    chapterNumber: number
+    version?: string
+    updatedAt?: string
+    title: string
+    content: string
+  } | null>(null)
 
   useEffect(() => { localStorage.setItem(FONT_KEY, fontSize) }, [fontSize])
 
@@ -48,7 +62,15 @@ export default function ReaderPage() {
   const active = sorted.find((c) => c.chapterNumber === selectedNum) ?? null
   const position = sorted.findIndex((c) => c.chapterNumber === selectedNum)
 
-  useEffect(() => { setEditing(false); setError(null) }, [job?.id, selectedNum])
+  useEffect(() => {
+    editSessionRef.current = null
+    setEditing(false)
+    setSaving(false)
+    setError(null)
+    setConflictDetected(false)
+    setConflictLatest(null)
+    setSyncingConflict(false)
+  }, [job?.id, selectedNum])
   useEffect(() => { setFocus(false) }, [job?.id])
 
   const filtered = useMemo(() => {
@@ -88,31 +110,138 @@ export default function ReaderPage() {
   }, [editing, focus, prev, next])
 
   const startEditing = () => {
-    if (!active) return
+    if (!job || !active) return
+    editSessionRef.current = {
+      id: ++editSeqRef.current,
+      jobId: job.id,
+      chapterNumber: active.chapterNumber,
+      version: active.version,
+      updatedAt: active.updatedAt,
+      title: active.title ?? '',
+      content: active.content ?? '',
+    }
+    draftRevRef.current = 0
     setDraftTitle(active.title ?? '')
     setDraftContent(active.content ?? '')
     setError(null)
+    setConflictDetected(false)
+    setConflictLatest(null)
+    setSyncingConflict(false)
     setEditing(true)
   }
 
+  const cancelEditing = () => {
+    editSessionRef.current = null
+    setEditing(false)
+    setSaving(false)
+    setError(null)
+    setConflictDetected(false)
+    setConflictLatest(null)
+    setSyncingConflict(false)
+  }
+
+  const syncLatestForConflict = async () => {
+    if (!job || !active || syncingConflict) return
+    const session = editSessionRef.current
+    if (!session || session.jobId !== job.id || session.chapterNumber !== active.chapterNumber) return
+    const sessionId = session.id
+    const targetJobId = session.jobId
+    const targetChapter = session.chapterNumber
+    setSyncingConflict(true)
+    try {
+      const detail = await api.getJob(targetJobId)
+      if (editSessionRef.current?.id !== sessionId) return
+      const latest = (detail.chapters ?? []).find((c) => c.chapterNumber === targetChapter) ?? null
+      if (latest) {
+        replaceChapter(targetJobId, latest)
+        setConflictLatest(latest)
+      } else {
+        await loadJobDetails(targetJobId)
+      }
+    } catch (err) {
+      if (editSessionRef.current?.id === sessionId) {
+        setError(messageOf(err, '无法获取最新章节内容，请稍后重试。'))
+      }
+    } finally {
+      if (editSessionRef.current?.id === sessionId || !editSessionRef.current) {
+        setSyncingConflict(false)
+      }
+    }
+  }
+
+  const adoptConflictBaseline = (replaceDraft: boolean) => {
+    if (!conflictLatest || !editSessionRef.current) return
+    editSessionRef.current = {
+      ...editSessionRef.current,
+      version: conflictLatest.version,
+      updatedAt: conflictLatest.updatedAt,
+      title: conflictLatest.title ?? '',
+      content: conflictLatest.content ?? '',
+    }
+    if (replaceDraft) {
+      draftRevRef.current += 1
+      setDraftTitle(conflictLatest.title ?? '')
+      setDraftContent(conflictLatest.content ?? '')
+    }
+    setConflictDetected(false)
+    setConflictLatest(null)
+    setError(null)
+    toast(replaceDraft ? '已载入最新已保存版本' : '已切换为最新基线，现在可以保存你的草稿', 'success')
+  }
+
   const save = async () => {
-    if (!job || !active) return
+    if (!job || !active || saving) return
+    const session = editSessionRef.current
+    if (!session || session.jobId !== job.id || session.chapterNumber !== active.chapterNumber) return
+    const sessionId = session.id
+    const targetJobId = session.jobId
+    const targetChapter = session.chapterNumber
+    const savedDraftRev = draftRevRef.current
     setSaving(true)
     setError(null)
+    setConflictDetected(false)
     try {
-      const res = await api.updateChapter(job.id, active.chapterNumber, {
+      const res = await api.updateChapter(targetJobId, targetChapter, {
         title: draftTitle.trim() || active.title,
         content: draftContent,
         ...(reverify ? { reverify: true } : {}),
         ...(recheckDownstream ? { recheckDownstream: true } : {}),
+        ...(session.version
+          ? { expectedVersion: session.version }
+          : {
+              ...(session.updatedAt !== undefined ? { expectedUpdatedAt: session.updatedAt } : {}),
+              expectedTitle: session.title,
+              expectedContent: session.content,
+            }),
       })
-      replaceChapter(res.chapter)
-      setEditing(false)
-      toast('章节已保存', 'success')
+      replaceChapter(targetJobId, res.chapter)
+      if (editSessionRef.current?.id === sessionId) {
+        setConflictLatest(null)
+        if (draftRevRef.current !== savedDraftRev) {
+          editSessionRef.current = {
+            ...editSessionRef.current,
+            version: res.chapter.version,
+            updatedAt: res.chapter.updatedAt,
+            title: res.chapter.title ?? '',
+            content: res.chapter.content ?? '',
+          }
+          toast('先前版本已保存，编辑框中刚输入的新修改已为你保留', 'success')
+        } else {
+          editSessionRef.current = null
+          setEditing(false)
+          toast('章节已保存', 'success')
+        }
+      }
     } catch (err) {
-      setError(messageOf(err, '保存失败'))
+      if (editSessionRef.current?.id === sessionId) {
+        const isConflict = err instanceof ApiError && (err.status === 409 || err.code === 'CHAPTER_CONFLICT')
+        setConflictDetected(isConflict)
+        setError(messageOf(err, isConflict ? '该章节已被其他页面或任务更新，请先核对最新正文后再决定是否以新版为基线保存，你的草稿已保留。' : '保存失败'))
+      }
     } finally {
-      setSaving(false)
+      if (editSessionRef.current?.id === sessionId || !editSessionRef.current) {
+        setSaving(false)
+      }
     }
   }
 
@@ -202,7 +331,7 @@ export default function ReaderPage() {
                   )}
                   {editing && (
                     <>
-                      <Button size="sm" variant="ghost" icon={<X className="size-4" />} onClick={() => setEditing(false)}>取消</Button>
+                      <Button size="sm" variant="ghost" icon={<X className="size-4" />} onClick={cancelEditing}>取消</Button>
                       <Button size="sm" variant="primary" loading={saving} icon={<Save className="size-4" />} onClick={() => void save()}>保存</Button>
                     </>
                   )}
@@ -213,7 +342,43 @@ export default function ReaderPage() {
                 <AnimatePresence initial={false}>
                   {error && (
                     <motion.div {...COLLAPSE_MOTION} className="overflow-hidden">
-                      <Alert tone="danger" className="mb-6" onClose={() => setError(null)}>{error}</Alert>
+                      <Alert
+                        tone="danger"
+                        className="mb-6"
+                        onClose={() => { setError(null); setConflictDetected(false) }}
+                        action={conflictDetected && job ? (
+                          <Button size="sm" variant="secondary" loading={syncingConflict} onClick={() => void syncLatestForConflict()}>
+                            查看最新正文
+                          </Button>
+                        ) : undefined}
+                      >
+                        {error}
+                      </Alert>
+                    </motion.div>
+                  )}
+                  {editing && conflictLatest && (
+                    <motion.div {...COLLAPSE_MOTION} className="overflow-hidden">
+                      <div className="mb-6 rounded-xl border border-warning/35 bg-warning-soft/50 p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-body font-medium text-ink">最新已保存版本：{chapterHeading(conflictLatest)}</p>
+                            <p className="text-caption text-muted">
+                              共 {formatNumber(conflictLatest.wordCount ?? conflictLatest.content?.length ?? 0)} 字 · 请核对下方最新正文并按需合并到你的草稿
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button size="sm" variant="primary" onClick={() => adoptConflictBaseline(false)}>
+                              已核对，以新版为基线继续保存
+                            </Button>
+                            <Button size="sm" variant="ghost" onClick={() => adoptConflictBaseline(true)}>
+                              放弃草稿并载入新版
+                            </Button>
+                          </div>
+                        </div>
+                        <pre className="mt-3 max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-line bg-surface p-3 font-serif text-caption leading-relaxed text-body">
+                          {conflictLatest.content}
+                        </pre>
+                      </div>
                     </motion.div>
                   )}
                 </AnimatePresence>
@@ -222,14 +387,14 @@ export default function ReaderPage() {
                     <motion.div key="editor-mode" {...TAB_MOTION} className="mx-auto grid max-w-[46rem] gap-4">
                       <input
                         value={draftTitle}
-                        onChange={(e) => setDraftTitle(e.target.value)}
+                        onChange={(e) => { draftRevRef.current += 1; setDraftTitle(e.target.value) }}
                         placeholder="章节标题"
                         className="w-full border-0 border-b border-line bg-transparent pb-2 font-display text-headline text-ink transition-colors focus:border-primary focus:outline-none"
                       />
                       <textarea
                         rows={24}
                         value={draftContent}
-                        onChange={(e) => setDraftContent(e.target.value)}
+                        onChange={(e) => { draftRevRef.current += 1; setDraftContent(e.target.value) }}
                         className={cn('w-full resize-y rounded-md bg-surface-2 p-5 font-serif text-ink transition-shadow focus:outline-none focus:ring-2 focus:ring-primary/30', FONT[fontSize])}
                       />
                       <div className="flex flex-wrap items-center justify-between gap-4">

@@ -317,12 +317,8 @@ class RevisionRuntime:
                               recovery=recovery if recovery.get("stage") == record["stage"] else None)
             elif action == "archive" and record["status"] in ("error", "paused", "ready", "needs_review") and run not in self.tasks:
                 self.store.update(run, "archived")
-            elif (action == "apply" and run not in self.tasks
-                  and (record["status"] in ("ready", "applied")
-                       or (payload.get("force") is True
-                           and record["status"] in ("needs_review", "archived")
-                           and record.get("hasCandidate")))):
-                await self.apply(job_id, run, record, force=payload.get("force") is True)
+            elif action == "apply":
+                await self.apply(job_id, run, record, payload)
             else:
                 raise WorkerError("当前任务状态无法执行此操作。", 409, "REVISION_STATE")
             return self.store.get(run)

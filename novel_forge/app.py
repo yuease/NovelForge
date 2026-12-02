@@ -6,6 +6,7 @@ import os
 import re
 from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
@@ -214,7 +215,8 @@ def create_app(data_dir: Path | None = None, *, client=None):
     @app.put("/api/config/providers")
     async def set_provider_config(request: Request):
         payload = await job_payload(request)
-        await _write(app.state.store.save_provider_config, payload)
+        fields = ("provider", "baseUrl", "apiKey", "clearApiKey", "model", "thinkingMode", "manualModels", "keepActiveProvider")
+        await _write(app.state.store.save_provider_config, {key: payload[key] for key in fields if key in payload})
         return {"ok": True, **await asyncio.to_thread(public_config)}
 
     @app.post("/api/providers/test")
@@ -477,6 +479,12 @@ def create_app(data_dir: Path | None = None, *, client=None):
             return error_response("Chapter not found", 404)
 
         payload = await job_payload(request)
+        conflict_message = "该章节已被其他页面或任务更新，请刷新核对后再保存，你的草稿已保留。"
+        if (("expectedVersion" in payload and payload["expectedVersion"] != existing["version"])
+                or ("expectedUpdatedAt" in payload and payload["expectedUpdatedAt"] != existing.get("updatedAt"))
+                or ("expectedTitle" in payload and (payload["expectedTitle"] or "") != (existing.get("title") or ""))
+                or ("expectedContent" in payload and (payload["expectedContent"] or "") != (existing.get("content") or ""))):
+            raise WorkerError(conflict_message, 409, "CHAPTER_CONFLICT")
         draft = {**existing, **{key: str(payload[key]) for key in ("title", "content", "summary") if key in payload}}
         if "content" in payload:
             draft.pop("wordCount", None)
@@ -504,7 +512,10 @@ def create_app(data_dir: Path | None = None, *, client=None):
             )
             if pending and verification["passed"]:
                 draft["status"] = "verified"
-        saved = await _write(store.save_chapter, job_id, chapter_number, {**draft, "verification": verification})
+        saved = await _write(partial(store.save_chapter, job_id, chapter_number, {**draft, "verification": verification},
+                                     expected_chapter=existing))
+        if saved is None:
+            raise WorkerError(conflict_message, 409, "CHAPTER_CONFLICT")
         downstream = None
         if payload.get("recheckDownstream"):
             chapters, facts = await asyncio.gather(asyncio.to_thread(store.get_chapters, job_id),

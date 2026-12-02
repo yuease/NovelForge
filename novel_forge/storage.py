@@ -94,10 +94,15 @@ def _provider_defaults(provider):
     return metadata.get("baseUrl", ""), model, "disabled"
 
 
-def _env_api_key(provider, base_url):
+def _env_api_key(provider, base_url, saved):
+    if saved.get("useEnvironmentKey") is False:
+        return ""
     metadata = get_provider_definition(provider) or {}
     variable = metadata.get("env")
-    if variable and (provider == "openai-compatible" or same_endpoint_origin(base_url, metadata["baseUrl"])):
+    origin = metadata.get("baseUrl")
+    if provider == "openai-compatible":
+        origin = os.getenv("OPENAI_COMPATIBLE_BASE_URL", "").strip() or saved.get("envKeyOrigin")
+    if variable and same_endpoint_origin(base_url, origin):
         return os.environ.get(variable, "")
     return ""
 
@@ -123,7 +128,7 @@ def _provider_config(store, provider=None):
         "provider": provider, "baseUrl": base_url, "model": saved.get("model") or default_model or (manual[0] if manual else ""),
         "savedModel": saved.get("model") or "", "manualModels": manual, "discoveredModels": discovered,
         "thinkingMode": saved.get("thinkingMode") or thinking,
-        "apiKey": saved.get("apiKey") or _env_api_key(provider, base_url),
+        "apiKey": saved.get("apiKey") or _env_api_key(provider, base_url, saved),
         "explicitlyConfigured": bool(saved.get("baseUrl")),
     }
 
@@ -326,6 +331,21 @@ def _job_record(data, config, now):
     return job
 
 
+def chapter_version(chapter):
+    fields = {field: chapter.get(field) or "" for field in ("title", "content", "summary", "updatedAt")}
+    return hashlib.sha256(_json(fields).encode("utf-8")).hexdigest()
+
+
+def _chapter_view(chapter):
+    return {**chapter, "version": chapter_version(chapter)} if chapter is not None else None
+
+
+def _chapter_payload(chapter):
+    if chapter is not None and "version" in chapter:
+        return {key: value for key, value in chapter.items() if key != "version"}
+    return chapter
+
+
 def _chapter_record(number, data, now):
     content = _first_non_null(data.get("content"), data.get("text"), "")
     return {
@@ -465,10 +485,23 @@ class Store:
             key = patch.get("apiKey")
             key = key.strip() if isinstance(key, str) and not is_masked_api_key(key) else ""
             validate = patch.get("validateConnection")
-            if validate and current["apiKey"] and not key and not same_endpoint_origin(current["baseUrl"], base_url):
+            if (current["apiKey"] and not key and patch.get("clearApiKey") is not True
+                    and not same_endpoint_origin(current["baseUrl"], base_url)):
                 raise ProviderCatalogError("更换服务地址时，请确认该地址对应的 API Key。", 400, "KEY_REQUIRED")
             next_key = "" if patch.get("clearApiKey") is True else key or saved.get("apiKey") or ""
-            effective_key = next_key or _env_api_key(provider, base_url)
+            if provider == "openai-compatible":
+                env_base = os.getenv("OPENAI_COMPATIBLE_BASE_URL", "").strip()
+                initial_binding = not env_base and not saved.get("baseUrl") and saved.get("useEnvironmentKey") is not False
+                if patch.get("clearApiKey") is True or next_key:
+                    saved["useEnvironmentKey"] = False
+                    saved.pop("envKeyOrigin", None)
+                elif not os.getenv("OPENAI_COMPATIBLE_API_KEY"):
+                    saved.pop("envKeyOrigin", None)
+                elif base_url and "baseUrl" in patch and (initial_binding or same_endpoint_origin(base_url, env_base)):
+                    # Without an operator-configured origin only the initial endpoint selection grants access.
+                    saved["envKeyOrigin"] = base_url
+                    saved.pop("useEnvironmentKey", None)
+            effective_key = next_key or _env_api_key(provider, base_url, saved)
             if validate and provider_requires_key(provider) and not effective_key:
                 raise ProviderCatalogError("请填写此供应商的 API Key。", 400, "KEY_REQUIRED")
             updated_at = _now()
@@ -499,7 +532,9 @@ class Store:
             if not isinstance(job, dict) or job.get("id") != path.stem:
                 continue
             job_id = job["id"]
-            db.execute("INSERT OR IGNORE INTO jobs VALUES (?, ?)", (job_id, json.dumps(job)))
+            inserted = db.execute("INSERT OR IGNORE INTO jobs VALUES (?, ?)", (job_id, json.dumps(job)))
+            if not inserted.rowcount:
+                continue
             for chapter_path in sorted((legacy / job_id / "chapters").glob("*.json")):
                 chapter = read_legacy_json(chapter_path)
                 if isinstance(chapter, dict) and isinstance(chapter.get("chapterNumber"), int):
@@ -526,6 +561,13 @@ class Store:
         return json.loads(row[0]) if row is not None else None
 
     @staticmethod
+    def _insert_job(db, job):
+        try:
+            db.execute("INSERT INTO jobs (id, payload) VALUES (?, ?)", (job["id"], _json(job)))
+        except sqlite3.IntegrityError as exc:
+            raise StorageError("该作品 ID 已存在。", 409, "JOB_ALREADY_EXISTS") from exc
+
+    @staticmethod
     def _write_job(db, job):
         db.execute("""INSERT INTO jobs (id, payload) VALUES (?, ?)
                       ON CONFLICT(id) DO UPDATE SET payload=excluded.payload""",
@@ -541,7 +583,7 @@ class Store:
         provider = str(_dict(data.get("llmConfig")).get("provider") or data.get("provider") or "mock").lower()
         job = _job_record(data, self.get_provider_config(provider), _now())
         with self._write() as db:
-            self._write_job(db, job)
+            self._insert_job(db, job)
         return job
 
     def create_imported_manuscript(self, parsed, *, title=""):
@@ -563,7 +605,7 @@ class Store:
             "chapterIndex": {str(row["chapterNumber"]): _chapter_index_entry(row) for row in chapters},
         })
         with self._write() as db:
-            self._write_job(db, job)
+            self._insert_job(db, job)
             for row in chapters:
                 self._write_chapter(db, job["id"], row)
         return job
@@ -585,7 +627,7 @@ class Store:
             db.execute("BEGIN")
             job = self._get_job(db, job_id)
             return {"job": public_job(job) if public else job,
-                    "chapters": self._get_chapters(db, job_id)} if job is not None else None
+                    "chapters": [_chapter_view(row) for row in self._get_chapters(db, job_id)]} if job is not None else None
 
     def claim_audit_repair(self, job_id, chapter):
         with self._write() as db:
@@ -593,7 +635,7 @@ class Store:
             ledger = _dict(job.get("auditRepairs"))
             number = chapter["chapterNumber"]
             key = str(number)
-            if _number(ledger.get(key)) >= 1 or self._get_chapter(db, job_id, number) != chapter:
+            if _number(ledger.get(key)) >= 1 or self._get_chapter(db, job_id, number) != _chapter_payload(chapter):
                 return False
             self._write_job(db, {**job, "auditRepairs": {**ledger, key: 1}, "updatedAt": _now()})
             return True
@@ -635,31 +677,31 @@ class Store:
     def get_chapters(self, job_id, *, start_chapter=None, end_chapter=None):
         with self._connection() as db:
             if start_chapter is None and end_chapter is None:
-                return self._get_chapters(db, job_id)
+                return [_chapter_view(row) for row in self._get_chapters(db, job_id)]
             rows = db.execute(
                 "SELECT payload FROM chapters WHERE job_id=? AND number BETWEEN ? AND ? ORDER BY number",
                 (job_id, start_chapter if start_chapter is not None else 1,
                  end_chapter if end_chapter is not None else 2**63 - 1),
             )
-            return [json.loads(row[0]) for row in rows]
+            return [_chapter_view(json.loads(row[0])) for row in rows]
 
     @staticmethod
     def _get_chapter(db, job_id, number):
         row = db.execute("SELECT payload FROM chapters WHERE job_id = ? AND number = ?", (job_id, number)).fetchone()
-        return json.loads(row[0]) if row else None
+        return _chapter_payload(json.loads(row[0])) if row else None
 
     def get_chapter(self, job_id: str, number: int):
         with self._connection() as db:
-            return self._get_chapter(db, job_id, number)
+            return _chapter_view(self._get_chapter(db, job_id, number))
 
     @staticmethod
     def _write_chapter(db, job_id, chapter):
         db.execute("""INSERT INTO chapters (job_id, number, payload) VALUES (?, ?, ?)
                       ON CONFLICT(job_id, number) DO UPDATE SET payload=excluded.payload""",
-                   (job_id, chapter["chapterNumber"], _json(chapter)))
+                   (job_id, chapter["chapterNumber"], _json(_chapter_payload(chapter))))
 
     def _save_chapter(self, job_id, number, data, facts_delta, long_memory, *, meme_title=None, story_ledger=False,
-                      track_author_edit=False, expected_chapter=None, audit_repair=None):
+                      track_author_edit=False, expected_chapter=None, audit_repair=None, evaluation_patch=None):
         number = _number(number, None)
         if type(number) is not int or number < 1:
             raise ValueError("Chapter number must be a positive integer")
@@ -668,7 +710,7 @@ class Store:
             now = _now()
             chapter = _chapter_record(number, data, now)
             previous = self._get_chapter(db, job_id, number) or {}
-            if expected_chapter is not None and previous != expected_chapter:
+            if expected_chapter is not None and previous != _chapter_payload(expected_chapter):
                 return None, _canonical_facts(job.get("canonicalFacts"))
             current = _canonical_facts(job.get("canonicalFacts"))
             if audit_repair is not None and current != audit_repair["facts"]:
@@ -719,13 +761,16 @@ class Store:
                     facts["arcSummaries"] = sorted([*unaffected, *refreshed], key=lambda row: row["startChapter"])
                 updated["canonicalFacts"] = facts
             self._write_chapter(db, job_id, chapter)
+            if evaluation_patch is not None:
+                updated.update(evaluation_patch(updated))
             self._write_job(db, updated)
-        return chapter, _canonical_facts(updated.get("canonicalFacts"))
+        return _chapter_view(chapter), _canonical_facts(updated.get("canonicalFacts"))
 
     def save_chapter(self, job_id, number, data, *, facts_delta=None, long_memory=False, story_ledger=False,
-                     track_author_edit=True, expected_chapter=None):
+                     track_author_edit=True, expected_chapter=None, evaluation_patch=None):
         chapter, _ = self._save_chapter(job_id, number, data, facts_delta, long_memory, story_ledger=story_ledger,
-                                        track_author_edit=track_author_edit, expected_chapter=expected_chapter)
+                                        track_author_edit=track_author_edit, expected_chapter=expected_chapter,
+                                        evaluation_patch=evaluation_patch)
         return chapter
 
     def save_audit_repair(self, job_id, chapter, updated, *, facts, delta=None, drift_ids=()):
@@ -1011,13 +1056,15 @@ class Store:
 
     def apply_manuscript_revision(self, job_id, revision, is_active=False):
         revision_id = revision.get("revisionId")
+        turn, candidate_hash = revision.get("candidateTurn"), revision.get("candidateHash")
         if not isinstance(revision_id, str) or not revision_id or not isinstance(revision.get("changes"), list):
             raise StorageError("候选稿含有重复、缺失或无效章节。", 400, "REVISION_INVALID_CHAPTER")
         with self._write() as db:
             job = self._get_job(db, job_id)
             if job is None:
                 raise StorageError("找不到作品。", 404, "JOB_NOT_FOUND")
-            if job.get("appliedRevisionId") == revision_id:
+            if (job.get("appliedRevisionId"), job.get("appliedRevisionTurn"), job.get("appliedRevisionHash")) == (
+                    revision_id, turn, candidate_hash):
                 return
             chapters = self._get_chapters(db, job_id)
             active = is_active(job_id) if callable(is_active) else is_active
@@ -1059,6 +1106,7 @@ class Store:
                 self._write_chapter(db, job_id, chapter)
             updated = {
                 **job, "chapterIndex": index, "updatedAt": now, "appliedRevisionId": revision_id,
+                "appliedRevisionTurn": turn, "appliedRevisionHash": candidate_hash,
                 "totalWords": sum(_number(item.get("wordCount")) for item in index.values()),
                 "evaluationStatus": None, "evaluationReport": None, "evaluationCheckpoint": None,
                 "evaluationProgress": "已应用修订稿，可以重新评估。",

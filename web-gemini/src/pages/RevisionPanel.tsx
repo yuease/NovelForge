@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { Archive, BookOpenCheck, Check, ChevronDown, Download, FileCheck2, GitBranch, ListChecks, Pause, PenLine, Play, Search, Settings2, Wrench } from 'lucide-react'
-import { api, EDITOR_DESK_OPEN, REVISION_STATE_CHANGED } from '../lib/api'
+import { api, ApiError, EDITOR_DESK_OPEN, REVISION_STATE_CHANGED } from '../lib/api'
 import type { EditorDeskOpenDetail } from '../lib/api'
 import { cn } from '../lib/cn'
 import { downloadFile } from '../lib/download'
@@ -197,7 +197,25 @@ export default function RevisionPanel({
   const [archiveMenuOpen, setArchiveMenuOpen] = useState(false)
   const archiveMenuRef = useRef<HTMLDivElement>(null)
   const [error, setError] = useState<string | null>(null)
-  const [confirmApply, setConfirmApply] = useState(false)
+  const [applyTarget, setApplyTarget] = useState<{
+    dialogId: number
+    token: number
+    jobId: string
+    runId: string
+    candidateTurn: number
+    candidateHash: string
+    status: RevisionRun['status']
+    blockingCount: number
+    force: boolean
+  } | null>(null)
+  const applySeqRef = useRef(0)
+  const applyDialogIdRef = useRef<number | null>(null)
+  const applyTokenRef = useRef<number | null>(null)
+  const closeApplyDialog = () => {
+    applyDialogIdRef.current = null
+    applyTokenRef.current = null
+    setApplyTarget(null)
+  }
   const [showModels, setShowModels] = useState(false)
   const [volumeSize, setVolumeSize] = useState(20)
   const [concurrency, setConcurrency] = useState(3)
@@ -213,7 +231,12 @@ export default function RevisionPanel({
   const needsAuthorForce = run?.status === 'needs_review' || run?.status === 'archived'
   const canApply = Boolean(
     run && !run.isMock && run.changedCount > 0 && hasCandidate
+    && run.candidateTurn !== undefined && Boolean(run.candidateHash)
     && (run.status === 'ready' || run.status === 'needs_review' || run.status === 'archived')
+  )
+  const applyTargetStale = Boolean(
+    applyTarget && (!run || run.jobId !== applyTarget.jobId || run.id !== applyTarget.runId
+      || run.candidateTurn !== applyTarget.candidateTurn || run.candidateHash !== applyTarget.candidateHash),
   )
   const startBlocked = !loaded ? '正在读取修订状态。'
     : job.evaluationStatus === 'running' ? '等当前评估完成后再修订。'
@@ -233,6 +256,12 @@ export default function RevisionPanel({
     (provider !== 'mock' && model === 'mock-novel-v1' ? '连接默认模型' : model)
   const changeReady = (!editorOverride || modelAvailable(editorOverride)) && (!verifierOverride || modelAvailable(verifierOverride))
   const resumeCatalog = catalog && { ...catalog, providers: catalog.providers.filter(p => p.providerId !== 'mock') }
+
+  useEffect(() => {
+    applyDialogIdRef.current = null
+    applyTokenRef.current = null
+    setApplyTarget(null)
+  }, [job.id])
 
   useEffect(() => {
     let active = true
@@ -301,7 +330,7 @@ export default function RevisionPanel({
     }
   }
 
-  const act = async (action: RevisionAction, input?: RevisionActionPayload) => {
+  const act = async (action: RevisionAction, input?: RevisionActionPayload, expectedApplyDialogId?: number) => {
     if (!run || (action === 'resume' && !changeReady)) return
     setError(null)
     const chapters = targetChapters.trim().split(/[\s,，、]+/).filter(Boolean).map(Number)
@@ -313,14 +342,22 @@ export default function RevisionPanel({
     try {
       const payload = input ?? (action === 'repair' ? { chapters, note: feedback.trim(), amendment: amendment ?? undefined } :
         action === 'resume' ? { editor: editorOverride, verifier: verifierOverride } : undefined)
-      const { revision } = await api.changeRevision(job.id, run.id, action, payload)
+      const targetRunId = action === 'apply' && applyTarget ? applyTarget.runId : run.id
+      const { revision } = await api.changeRevision(job.id, targetRunId, action, payload)
       setRun(revision)
       window.dispatchEvent(new CustomEvent(REVISION_STATE_CHANGED, { detail: job.id }))
-      if (action === 'apply') { setConfirmApply(false); await onApplied() }
+      if (action === 'apply') { applyDialogIdRef.current = null; applyTokenRef.current = null; setApplyTarget(null); await onApplied() }
       if (action === 'repair') { setFeedback(''); setTargetChapters(''); setAmendment(null) }
       if (action === 'decide' || action === 'restore') setShowAuthorInput(false)
     } catch (err) {
       setError(messageOf(err, '修订操作失败'))
+      if (action === 'apply' && err instanceof ApiError && err.status === 409) {
+        void api.getRevision(job.id).then(({ revision }) => setRun(revision)).catch(() => {})
+      } else if (action === 'apply' && expectedApplyDialogId !== undefined && applyDialogIdRef.current === expectedApplyDialogId) {
+        const retryToken = ++applySeqRef.current
+        applyTokenRef.current = retryToken
+        setApplyTarget((old) => (old && old.dialogId === expectedApplyDialogId ? { ...old, token: retryToken } : old))
+      }
     } finally {
       setPending(null)
     }
@@ -479,7 +516,24 @@ export default function RevisionPanel({
           {canApply && (
             <Button
               variant={run.status === 'archived' ? 'secondary' : 'primary'}
-              onClick={() => setConfirmApply(true)}
+              onClick={() => {
+                if (run.candidateTurn === undefined || !run.candidateHash) return
+                setError(null)
+                const dialogId = ++applySeqRef.current
+                applyDialogIdRef.current = dialogId
+                applyTokenRef.current = dialogId
+                setApplyTarget({
+                  dialogId,
+                  token: dialogId,
+                  jobId: job.id,
+                  runId: run.id,
+                  candidateTurn: run.candidateTurn,
+                  candidateHash: run.candidateHash,
+                  status: run.status,
+                  blockingCount: run.blockingCount || run.blockers?.length || 0,
+                  force: needsAuthorForce,
+                })
+              }}
               disabled={pending !== null}
             >
               {run.status === 'archived' ? '恢复并写回正文' : run.status === 'needs_review' ? '仍写回正文' : '写回正文'}
@@ -588,17 +642,42 @@ export default function RevisionPanel({
           </div>
         )}
       </Drawer>
-      <Dialog open={confirmApply} onClose={() => setConfirmApply(false)}
-        title={run?.status === 'archived' ? '恢复已归档候选稿并写回正文' : '将候选稿写回正文'}
-        description="写回后需要重新评估。原稿与本轮使用的评估可从修订记录区域下载。"
-        footer={<><Button variant="ghost" onClick={() => setConfirmApply(false)}>取消</Button><Button variant="primary" loading={pending === 'apply'} onClick={() => void act('apply', needsAuthorForce ? { force: true } : undefined)}>确认写回</Button></>}>
-        {error && <Alert tone="danger">{error}</Alert>}
-        {run?.status === 'needs_review' && (
-          <Alert tone="warning" className="mb-3" title="本轮尚有待核实提醒">
-            审校仍保留了 {run.blockingCount || run.blockers?.length || 0} 条待核实项（常见于跨章复核提醒）。如果你或总编已确认改后正文符合预期，可直接由你拍板写回正文。
+      <Dialog open={Boolean(applyTarget && applyTarget.jobId === job.id)} onClose={closeApplyDialog}
+        title={applyTarget?.status === 'archived' ? '恢复已归档候选稿并写回正文' : '将候选稿写回正文'}
+        description={applyTarget ? `即将写回第 ${applyTarget.candidateTurn + 1} 版候选稿。写回后需要重新评估，原稿与本轮使用的评估可从修订记录区域下载。` : '写回后需要重新评估。'}
+        footer={(
+          <>
+            <Button variant="ghost" onClick={closeApplyDialog}>取消</Button>
+            <Button
+              variant="primary"
+              loading={pending === 'apply'}
+              disabled={!applyTarget || applyTargetStale || applyTarget.jobId !== job.id || pending !== null || applyTokenRef.current !== applyTarget.token}
+              onClick={() => {
+                if (!applyTarget || applyTargetStale || applyTarget.jobId !== job.id || pending !== null || applyTokenRef.current !== applyTarget.token) return
+                applyTokenRef.current = null
+                void act('apply', {
+                  candidateTurn: applyTarget.candidateTurn,
+                  candidateHash: applyTarget.candidateHash,
+                  ...(applyTarget.force ? { force: true } : {}),
+                }, applyTarget.dialogId)
+              }}
+            >
+              确认写回
+            </Button>
+          </>
+        )}>
+        {error && <Alert tone="danger" className="mb-3">{error}</Alert>}
+        {applyTargetStale && (
+          <Alert tone="warning" className="mb-3" title="候选稿版本已更新">
+            本轮已产生更新的候选稿{run?.candidateTurn !== undefined ? `（当前为第 ${run.candidateTurn + 1} 版）` : ''}。为避免误写未审阅版本，请关闭弹窗并核对最新版候选稿后再确认写回。
           </Alert>
         )}
-        {run?.status === 'archived' && (
+        {applyTarget?.status === 'needs_review' && (
+          <Alert tone="warning" className="mb-3" title="本轮尚有待核实提醒">
+            审校仍保留了 {applyTarget.blockingCount} 条待核实项（常见于跨章复核提醒）。如果你或总编已确认改后正文符合预期，可直接由你拍板写回正文。
+          </Alert>
+        )}
+        {applyTarget?.status === 'archived' && (
           <Alert tone="warning" className="mb-3" title="恢复此前已结束的修订版">
             本轮修订此前点击了归档结束，尚未写回正文。确认后将把保存的这版候选稿正式写回当前正文，旧原稿仍会保留备份。
           </Alert>

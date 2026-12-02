@@ -4,6 +4,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
@@ -239,7 +240,8 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         result = await evaluator.evaluate_book(self.store, job_id)
         self.assertIn("Mock", result["evaluationReport"]["overallSummary"])
         before = "不仅如此，" + _CHAPTER * 15
-        self.store.save_chapter(job_id, 2, {"title": "第2章 另一处", "content": before, "status": "needs_review"})
+        self.store.save_chapter(job_id, 2, {"title": "第2章 另一处", "content": before, "status": "needs_review"},
+                                track_author_edit=False)
         report = result["evaluationReport"]
         self.store.update_job(job_id, {"evaluationReport": {**report, "aiFlavorIssues": [{
             "id": "p1", "chapterNumber": 2, "priority": "P1", "category": "formulaic_reaction", "quote": "不仅如此，", "resolved": False,
@@ -247,6 +249,7 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         rewrite = await evaluator.de_ai_rewrite_chapters(self.store, job_id)
         self.assertEqual(rewrite["updatedChapters"][0]["chapterNumber"], 2)
         self.assertTrue(rewrite["evaluationReport"]["aiFlavorIssues"][0]["resolved"])
+        self.assertNotIn("authorEdited", self.store.get_chapter(job_id, 2))
         self.assertEqual(self.store.get_chapter(job_id, 2)["status"], "needs_review")
         self.assertNotIn("不仅如此", self.store.get_chapter(job_id, 2)["content"])
         self.assertEqual(self.store.get_canonical_facts(job_id)["factHistory"], [])
@@ -258,6 +261,34 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
             await evaluator.de_ai_rewrite_chapters(self.store, job_id, chapter_numbers=[2], provider="openai", client=short)
         self.assertEqual(caught.exception.code, "DE_AI_TOO_SHORT")
         self.assertEqual(self.store.get_chapter(job_id, 2), clean_before)
+
+    async def test_surgical_rewrite_conflict_at_save_keeps_author_edit_and_open_issue(self):
+        job_id = self.book(1, provider="mock")
+        report = {"aiFlavorIssues": [{"id": "i1", "chapterNumber": 1, "priority": "P1", "resolved": False}]}
+        self.store.update_job(job_id, {"evaluationReport": report})
+        save = self.store.save_chapter
+
+        def interleaved_save(*args, **kwargs):
+            save(job_id, 1, {"content": "作者刚保存的正文"})
+            return save(*args, **kwargs)
+
+        with patch.object(self.store, "save_chapter", side_effect=interleaved_save):
+            with self.assertRaises(evaluator.EvaluationError) as caught:
+                await evaluator.de_ai_rewrite_chapters(self.store, job_id)
+        self.assertEqual(caught.exception.code, "DE_AI_SOURCE_CHANGED")
+        self.assertEqual(self.store.get_chapter(job_id, 1)["content"], "作者刚保存的正文")
+        self.assertEqual(self.store.get_job_record(job_id)["evaluationReport"], report)
+
+    async def test_surgical_rewrite_and_report_resolution_roll_back_together(self):
+        job_id = self.book(1, provider="mock")
+        before = self.store.save_chapter(job_id, 1, {"content": "不仅如此，" + _CHAPTER * 12})
+        report = {"aiFlavorIssues": [{"id": "i1", "chapterNumber": 1, "priority": "P1", "resolved": False}]}
+        self.store.update_job(job_id, {"evaluationReport": report})
+        with patch.object(evaluator, "_mark_resolved", side_effect=RuntimeError("report write failed")):
+            with self.assertRaisesRegex(RuntimeError, "report write failed"):
+                await evaluator.de_ai_rewrite_chapters(self.store, job_id)
+        self.assertEqual(self.store.get_chapter(job_id, 1), before)
+        self.assertEqual(self.store.get_job_record(job_id)["evaluationReport"], report)
 
     async def test_surgical_partial_failure_preserves_prior_completed_issue_resolution(self):
         job_id = self.book(2)

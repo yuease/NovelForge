@@ -9,6 +9,7 @@ import re
 import threading
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import partial
 from string import Template
 
 from .llm import DEFAULT_MAX_TOKENS, LLMError, call_llm, next_output_budget, output_was_truncated
@@ -1098,19 +1099,17 @@ async def de_ai_rewrite_chapters(store, job_id, *, chapter_numbers=None, priorit
                           and (not selected_categories or issue.get("category") in selected_categories)]
         change = await surgical_de_ai_chapter(chapter, issues=chapter_issues, pov=job.get("pov"),
                                               style_guide=job.get("styleGuide"), llm_config=config, store=store, client=client)
-        current = await asyncio.to_thread(store.get_chapter, job_id, chapter_number)
-        if current != chapter:
-            raise EvaluationError(f"第 {chapter_number} 章在精修期间已更新，已保留当前正文。", "DE_AI_SOURCE_CHANGED")
-        saved = await _db_write(store.save_chapter, job_id, chapter_number, {
+        addressed = [_issue_identity(issue) for issue in chapter_issues]
+        evaluation_patch = partial(_mark_resolved, original_report=report, addressed=addressed) if report else None
+        saved = await _db_write(partial(store.save_chapter, job_id, chapter_number, {
             **chapter, "content": change["content"], "wordCount": change["afterWords"],
             "status": "needs_review" if chapter.get("status") == "needs_review" else "repaired",
             "repairCount": (chapter.get("repairCount") or 0) + 1,
-        })
+        }, expected_chapter=chapter, track_author_edit=False, evaluation_patch=evaluation_patch))
+        if saved is None:
+            raise EvaluationError(f"第 {chapter_number} 章在精修期间已更新，已保留当前正文。", "DE_AI_SOURCE_CHANGED")
         updated.append({"chapterNumber": chapter_number, "title": saved["title"], "beforeWords": change["beforeWords"],
                         "afterWords": change["afterWords"], "addressedIssues": len(chapter_issues)})
-        if report:
-            addressed = [_issue_identity(issue) for issue in chapter_issues]
-            await _db_write(store.update_job, job_id, lambda latest: _mark_resolved(latest, report, addressed))
         if provider != "mock":
             await asyncio.sleep(0.300)
     all_chapters = await asyncio.to_thread(store.get_chapters, job_id)

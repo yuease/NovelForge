@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from novel_forge.storage import (
-    StorageError, Store, arc_context_version, count_chinese_words, manuscript_fingerprint,
+    StorageError, Store, arc_context_version, chapter_version, count_chinese_words, manuscript_fingerprint,
     revision_manuscript_state, volume_source_hash,
 )
 
@@ -300,6 +300,31 @@ class PythonStorageTests(unittest.TestCase):
         self.store.apply_manuscript_revision(job_id, candidate)
         self.assertEqual(self.store.get_job_record(job_id), applied)
 
+    def test_imported_manuscript_id_collision_keeps_original_manuscript(self):
+        parsed = {"inferredTitle": "导入的作品", "totalWords": 4, "chapters": [{"chapterNumber": 1, "content": "导入正文"}]}
+        with (patch("novel_forge.storage._now", return_value="2026-01-01T00:00:00.000Z"),
+              patch("novel_forge.storage.secrets.token_hex", return_value="aaaaaa")):
+            job = self.store.create_job({"title": "已有作品"})
+            self.store.save_chapter(job["id"], 1, {"content": SOURCE})
+            before = self.store.job_detail(job["id"])
+            with self.assertRaises(StorageError) as caught:
+                self.store.create_imported_manuscript(parsed)
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, "JOB_ALREADY_EXISTS"))
+        self.assertEqual(self.store.job_detail(job["id"]), before)
+
+    def test_legacy_import_skips_chapters_of_existing_job(self):
+        job_id = self.store.create_job({"id": "existing"})["id"]
+        self.store.save_chapter(job_id, 1, {"content": SOURCE})
+        before = self.store.job_detail(job_id)
+        legacy = self.store.directory / "jobs"
+        directory = legacy / job_id / "chapters"
+        directory.mkdir(parents=True)
+        (legacy / "existing.json").write_text(json.dumps({"id": job_id, "title": "其他作品"}), encoding="utf-8")
+        (directory / "2.json").write_text(json.dumps({"chapterNumber": 2, "content": "别书的第二章"}), encoding="utf-8")
+        with self.store._write() as db:
+            db.execute("DELETE FROM metadata WHERE key='legacy_imported'")
+        self.assertEqual(Store(self.store.directory).job_detail(job_id), before)
+
     def test_legacy_json_import_preserves_camel_case_and_runs_once(self):
         legacy = self.store.directory / "legacy"
         directory = legacy / "jobs" / "existing" / "chapters"
@@ -312,7 +337,7 @@ class PythonStorageTests(unittest.TestCase):
         (directory / "1.json").write_text(json.dumps(chapter), encoding="utf-8")
         store = Store(legacy)
         self.assertEqual(store.get_job_record("existing"), job)
-        self.assertEqual(store.get_chapter("existing", 1), chapter)
+        self.assertEqual(store.get_chapter("existing", 1), {**chapter, "version": chapter_version(chapter)})
         self.assertEqual(store.get_job("existing")["llmConfig"]["apiKey"], "sk-p****gacy")
         job_file.write_text(json.dumps({**job, "title": "重复旧档"}), encoding="utf-8")
         self.assertEqual(Store(legacy).get_job_record("existing"), job)
@@ -330,7 +355,7 @@ class PythonStorageTests(unittest.TestCase):
         rows = reopened.get_chapters(legacy_id)
         self.assertEqual(reopened.get_job_record(legacy_id)["title"], fixture["title"])
         self.assertEqual(reopened.get_job_record(legacy_id)["completedChapters"], 2)
-        self.assertEqual(rows, fixture["chapters"])
+        self.assertEqual(rows, [{**row, "version": chapter_version(row)} for row in fixture["chapters"]])
         self.assertEqual(rows[1]["status"], "needs_review")
         self.assertEqual(manuscript_fingerprint(rows[:1]), fixture["fingerprint"])
         self.assertEqual(volume_source_hash(rows[:1]), fixture["archiveHash"])

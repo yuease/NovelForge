@@ -49,7 +49,18 @@ class RevisionStore:
     def get(self, run_id):
         with closing(self.connect()) as db:
             row = db.execute("SELECT job_id,status,metadata FROM revision_runs WHERE id=?", (run_id,)).fetchone()
-        return {"id": run_id, "jobId": row[0], "status": row[1], **json.loads(row[2])} if row else None
+            if row is None:
+                return None
+            metadata = json.loads(row[2])
+            turn = metadata.get("candidateTurn")
+            if metadata.get("workflowVersion") == 2 and turn is not None and not metadata.get("candidateHash"):
+                result = db.execute(
+                    """SELECT json_extract(payload, '$.candidateHash') FROM revision_units
+                       WHERE run_id=? AND kind='v2-result' AND slot=?""", (run_id, str(turn)),
+                ).fetchone()
+                if result:
+                    metadata["candidateHash"] = result[0]
+        return {"id": run_id, "jobId": row[0], "status": row[1], **metadata}
 
     def latest(self, job_id):
         with closing(self.connect()) as db:

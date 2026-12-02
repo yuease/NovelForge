@@ -1031,7 +1031,8 @@ class RevisionWorkflowV2(RevisionRuntime):
                     hasCandidate=True, blockingCount=len(blockers), blockers=blockers[:8],
                     remainingIssueCounts=counts,
                     candidateHistory=sorted({*record.get("candidateHistory", []), work["turn"]}),
-                    changedCount=sum(candidate[n] != original[n] for n in original), candidateTurn=work["turn"])
+                    changedCount=sum(candidate[n] != original[n] for n in original),
+                    candidateTurn=work["turn"], candidateHash=output["candidateHash"])
 
     def _resolve_targeted_models(self, previous, job, preferred_model):
         def usable(raw):
@@ -1223,13 +1224,22 @@ class RevisionWorkflowV2(RevisionRuntime):
             raise WorkerError("当前状态无法执行此操作。", 409, "REVISION_STATE")
         return True
 
-    async def apply(self, job_id, run, record, *, force=False):
-        if record["status"] == "applied":
-            return
+    async def apply(self, job_id, run, record, payload):
         turn = record.get("candidateTurn")
         result = self.load(run, "v2-result", turn) if turn is not None else None
-        if not result:
-            raise WorkerError("候选稿不存在，无法写回正文。", 409, "REVISION_UNVERIFIED")
+        confirmed_turn, confirmed_hash = payload.get("candidateTurn"), payload.get("candidateHash")
+        if (type(confirmed_turn) is not int or confirmed_turn != turn
+                or not isinstance(confirmed_hash, str) or not confirmed_hash.strip()
+                or not result or confirmed_hash != result.get("candidateHash")
+                or confirmed_hash != record.get("candidateHash")):
+            raise WorkerError("候选稿已更新，请先核对最新候选版本后再确认写回。", 409, "REVISION_CANDIDATE_CHANGED")
+        status = record["status"]
+        if status == "applied":
+            return
+        force = payload.get("force") is True
+        force_allowed = force and status in ("needs_review", "archived") and record.get("hasCandidate")
+        if run in self.tasks or (status != "ready" and not force_allowed):
+            raise WorkerError("当前任务状态无法执行此操作。", 409, "REVISION_STATE")
         candidate = result["candidate"]
         blocked_unforced = (not force) and bool(result["blocking"] or result.get("validationPending"))
         if (blocked_unforced or record["isMock"] or not record["changedCount"]
@@ -1241,6 +1251,7 @@ class RevisionWorkflowV2(RevisionRuntime):
         original = {row["chapterNumber"]: row for row in self.store.snapshot(run)["chapters"]}
         await self.worker.request("revision-apply", jobId=job_id, payload={
             "revisionId": run, "sourceVersion": record["sourceVersion"],
+            "candidateTurn": turn, "candidateHash": result["candidateHash"],
             "changes": [row for row in candidate if row != original[row["chapterNumber"]]],
         })
         self.store.update(run, "applied")

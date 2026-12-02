@@ -105,10 +105,12 @@ const editorPath = (jobId: string) => '/jobs/' + encodeURIComponent(jobId) + '/e
 
 export class ApiError extends Error {
   readonly code?: string
+  readonly status?: number
 
-  constructor(message: string, code?: string) {
+  constructor(message: string, code?: string, status?: number) {
     super(message)
     this.code = code
+    this.status = status
   }
 }
 
@@ -132,7 +134,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       const text = await res.text().catch(() => '')
       if (text) errMsg = text
     }
-    throw new ApiError(errMsg, code)
+    throw new ApiError(errMsg, code, res.status)
   }
   return res.json() as Promise<T>
 }
@@ -315,7 +317,16 @@ export const api = {
   async updateChapter(
     jobId: string,
     chapterNumber: number,
-    payload: { title?: string; content: string; reverify?: boolean; recheckDownstream?: boolean }
+    payload: {
+      title?: string
+      content: string
+      reverify?: boolean
+      recheckDownstream?: boolean
+      expectedVersion?: string
+      expectedUpdatedAt?: string | null
+      expectedTitle?: string
+      expectedContent?: string
+    }
   ): Promise<{ chapter: ChapterRecord; verification?: unknown; downstreamAudit?: unknown }> {
     return request(`/jobs/${encodeURIComponent(jobId)}/chapters/${chapterNumber}`, {
       method: 'PUT',

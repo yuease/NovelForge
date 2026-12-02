@@ -60,6 +60,59 @@ def seed(store, revision, job_id, *, complete, status="completed", total=1, llm_
     return run
 
 
+class RevisionApplyReceiptTests(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.client = self.enterContext(TestClient(create_app(directory), raise_server_exceptions=False))
+        self.database = self.client.app.state.store
+        self.archive = self.client.app.state.revisions.store
+        self.job = self.database.create_job({"status": "completed", "totalChapters": 1})["id"]
+        self.original = {"chapterNumber": 1, "title": "原题", "content": "原文"}
+        self.database.save_chapter(self.job, 1, self.original)
+        self.source = fingerprint([self.original])
+        self.run = "candidate-receipt"
+        self.base = f"/api/jobs/{self.job}/revisions"
+        self.route = f"{self.base}/{self.run}/apply"
+        self.archive.create(self.run, self.job, {"chapters": [self.original]}, {
+            "workflowVersion": 2, "isMock": False, "hasCandidate": True, "changedCount": 1,
+            "sourceVersion": self.source, "ledgerVersion": 1,
+        })
+
+    def publish(self, turn, content, *, legacy=False):
+        candidate = [{**self.original, "content": content}]
+        candidate_hash = fingerprint(candidate)
+        result = {"candidate": candidate, "candidateHash": candidate_hash, "sourceVersion": self.source,
+                  "ledgerVersion": 1, "blocking": []}
+        self.archive.commit_revision(self.run, products=[("v2-result", turn, result), ("v2-draft", "all", candidate)],
+                                     status="ready", candidateTurn=turn, **({} if legacy else {"candidateHash": candidate_hash}))
+        return {"candidateTurn": turn, "candidateHash": candidate_hash}
+
+    def test_non_mock_legacy_candidate_can_apply_with_backfilled_hash(self):
+        confirmed = self.publish(0, "旧记录中的真实候选正文", legacy=True)
+        revision = self.client.get(self.base).json()["revision"]
+        self.assertEqual({key: revision[key] for key in confirmed}, confirmed)
+        applied = self.client.post(self.route, json=confirmed)
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["revision"]["status"], "applied")
+        self.assertEqual(self.database.get_chapter(self.job, 1)["content"], "旧记录中的真实候选正文")
+
+    def test_new_candidate_turn_applies_after_revision_status_write_fails(self):
+        first = self.publish(0, "第一版候选")
+        with patch.object(self.archive, "update", side_effect=OSError("fixture status write failed")):
+            response = self.client.post(self.route, json=first)
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(self.database.get_chapter(self.job, 1)["content"], "第一版候选")
+        self.assertEqual(self.archive.get(self.run)["status"], "ready")
+        self.database.save_chapter(self.job, 1, self.original)
+        second = self.publish(1, "恢复原文后的第二版候选")
+        applied = self.client.post(self.route, json=second)
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(self.database.get_chapter(self.job, 1)["content"], "恢复原文后的第二版候选")
+        job = self.database.get_job_record(self.job)
+        self.assertEqual((job["appliedRevisionId"], job["appliedRevisionTurn"], job["appliedRevisionHash"]),
+                         (self.run, second["candidateTurn"], second["candidateHash"]))
+
+
 class RevisionArchiveTest(unittest.TestCase):
     def test_pause_cancels_provider_http_request(self):
         received, disconnected = threading.Event(), threading.Event()
@@ -122,6 +175,17 @@ class RevisionArchiveTest(unittest.TestCase):
                         break
                     time.sleep(0.06)
                 self.assertEqual(revision["status"], "ready", revision)
+                run = revision["id"]
+                turn = revision["candidateTurn"]
+                self.assertEqual(revision["candidateHash"], archive.load(run, "v2-result", str(turn))["candidateHash"])
+                # Existing databases may only carry the hash in the published result.
+                with closing(archive.connect()) as db, db:
+                    db.execute("UPDATE revision_runs SET metadata=json_remove(metadata, '$.candidateHash') WHERE id=?", (run,))
+                restored = client.get(base + "/revisions").json()["revision"]
+                self.assertEqual(restored["candidateHash"], revision["candidateHash"])
+                response = client.post(f"{base}/revisions/{run}/apply", json={"candidateTurn": turn})
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json()["code"], "REVISION_CANDIDATE_CHANGED")
                 old = client.get(base).json()
                 chapter = old["chapters"][0]
                 client.portal.call(partial(client.app.state.worker.request, "revision-apply", jobId="full", payload={

@@ -671,6 +671,19 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(adjust.call_args.args[4], 850)
             self.assertEqual(self.store.get_chapter(job_id, 12)["wordCount"], 1800)
 
+    async def test_calibration_refreshes_committed_chapter_after_concurrent_author_edit(self):
+        job_id = self.book(1)
+        committed = {1: self.store.save_chapter(job_id, 1, {"title": "旧标题", "content": "短稿"})}
+
+        async def adjust(*_args):
+            self.store.save_chapter(job_id, 1, {"title": "作者标题", "content": "作者并发改稿"})
+            return "模型扩写的正文"
+
+        with patch.object(self.runtime, "_adjust_words", side_effect=adjust):
+            await self.runtime._calibrate(self.saved_job(job_id), {}, committed, 2, (900, 1180), {})
+        self.assertEqual(committed[1], self.store.get_chapter(job_id, 1))
+        self.assertEqual((committed[1]["title"], committed[1]["content"]), ("作者标题", "作者并发改稿"))
+
     async def test_exhausted_audit_blocks_finish_and_keeps_document(self):
         async def respond(label, _number, _system, _prompt):
             if label == "full_audit":
