@@ -190,6 +190,7 @@
           {
             "name": "林默",
             "seen": true,
+            "quote": "潮门规则AB。",
             "currentGoal": "找回船灯",
             "relationships": {
               "苏红": "愿意结盟"
@@ -200,6 +201,7 @@
           {
             "id": "constraints-4-1",
             "isNew": true,
+            "quote": "潮门规则AB。",
             "text": "潮门规则",
             "characters": [
               "林默"
@@ -208,6 +210,7 @@
           {
             "id": "constraints-4-3",
             "isNew": true,
+            "quote": "🔑🔒",
             "text": "Emoji 也是原文"
           }
         ],
@@ -215,6 +218,7 @@
           {
             "id": "commitments-4-1",
             "isNew": true,
+            "quote": "林默说天亮就回来",
             "text": "天亮前回来",
             "deadline": "次日天亮"
           }
@@ -223,6 +227,7 @@
           {
             "id": "subplots-4-1",
             "isNew": true,
+            "quote": "林默说天亮就回来",
             "text": "调查失落的座钟"
           }
         ]
@@ -233,6 +238,7 @@
           {
             "name": "林默",
             "seen": false,
+            "quote": "潮门规则AB。",
             "currentGoal": null,
             "stance": "改为观望",
             "relationships": {
@@ -244,12 +250,14 @@
           {
             "id": "commitments-4-1",
             "isNew": false,
+            "quote": "潮门规则AB。",
             "status": "fulfilled",
             "deadline": null
           },
           {
             "id": "unknown-id",
             "isNew": false,
+            "quote": "潮门规则AB。",
             "text": "没有前序记录"
           }
         ],
@@ -257,6 +265,7 @@
           {
             "id": "subplots-4-1",
             "isNew": false,
+            "quote": "潮门规则AB。",
             "status": "resolved"
           }
         ]

@@ -18,7 +18,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from novel_forge.__main__ import RedactingAccessFilter
 from novel_forge.app import create_app
 from novel_forge.editor_desk import EditorDesk
-from novel_forge.llm import LLMError, call_llm, reset_provider_circuit_state
+from novel_forge.llm import LLMError, call_llm, reset_provider_circuit_state, reset_quota_blocks
+from novel_forge import openai_responses
 from novel_forge.openai_siwc import COOKIE, DISCOVERY, ENDPOINTS, ISSUER, PREFIX, RESOURCE, SCOPES
 from novel_forge.revision_checks import fingerprint
 from novel_forge.workflow import WorkerError
@@ -82,6 +83,8 @@ class SiwcTests(unittest.IsolatedAsyncioTestCase):
         }))
         reset_provider_circuit_state()
         self.addCleanup(reset_provider_circuit_state)
+        reset_quota_blocks()
+        self.addCleanup(reset_quota_blocks)
         self.received = []
         self.streams = []
         self.access = "first-access-token"
@@ -359,6 +362,7 @@ class SiwcTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.code, expected)
             self.assertEqual(len(self.streams), count + 1)
             self.assertTrue(self.streams[-1].closed)
+            reset_quota_blocks()
         self.stream_contents = completed("省略响应头也能正常接收。")
         self.stream_content_type = None
         ok = await call_llm(provider="openai-siwc", model=MODEL, store=self.store, siwc_context="chief-editor")
@@ -388,6 +392,172 @@ class SiwcTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await request
         self.assertTrue(self.stream_contents.closed)
+
+    async def test_accepted_stream_timeout_prevents_replay(self):
+        await self.connect()
+
+        class StalledStream(SegmentedStream):
+            async def __aiter__(self):
+                yield self.contents
+                await asyncio.Event().wait()
+
+        self.stream_contents = StalledStream(events({"type": "response.output_text.delta", "delta": "半截"}))
+        with self.assertRaises(LLMError) as caught:
+            await call_llm(provider="openai-siwc", model=MODEL, store=self.store, siwc_context="chief-editor",
+                           retries=1, timeout_ms=1000)
+        self.assertEqual(caught.exception.code, "TIMEOUT")
+        self.assertTrue(caught.exception.no_replay)
+        self.assertFalse(caught.exception.retryable)
+        self.assertEqual(len(self.streams), 1)
+        self.assertTrue(self.stream_contents.closed)
+
+    async def test_timeout_before_response_headers_allows_retry(self):
+        await self.connect()
+        requests = []
+
+        async def upstream(request):
+            requests.append(request)
+            if len(requests) == 1:
+                await asyncio.Event().wait()
+            return await self.upstream_request(request)
+
+        client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(upstream)))
+        with patch.object(self.service, "client", client), patch("novel_forge.llm._backoff", return_value=0):
+            result = await call_llm(provider="openai-siwc", model=MODEL, store=self.store, siwc_context="chief-editor",
+                                    retries=1, timeout_ms=1000)
+        self.assertEqual(result["text"], "收到。")
+        self.assertEqual(len(requests), 2)
+
+    async def test_close_failure_preserves_stream_cancellation(self):
+        await self.connect()
+        for mode in ("attempt_timeout", "outer_timeout", "task_cancel"):
+            for close_error in (TimeoutError, httpx.ReadTimeout):
+                with self.subTest(mode=mode, close_error=close_error):
+                    reading = asyncio.Event()
+
+                    class Stalled(SegmentedStream):
+                        async def __aiter__(self):
+                            reading.set()
+                            yield self.contents
+                            await asyncio.Event().wait()
+
+                        async def aclose(self):
+                            self.closed = True
+                            raise close_error("close")
+
+                    self.stream_contents = Stalled(events({"type": "response.output_text.delta", "delta": "partial"}))
+                    count = len(self.streams)
+                    request = asyncio.create_task(call_llm(
+                        provider="openai-siwc", model=MODEL, store=self.store, siwc_context="chief-editor",
+                        timeout_ms=1000 if mode == "attempt_timeout" else 10000, retries=1,
+                    ))
+                    await asyncio.wait_for(reading.wait(), 3)
+                    if mode == "attempt_timeout":
+                        with self.assertRaises(LLMError) as caught:
+                            await request
+                        self.assertEqual(caught.exception.code, "TIMEOUT")
+                        self.assertFalse(caught.exception.retryable)
+                        self.assertTrue(caught.exception.no_replay)
+                    elif mode == "outer_timeout":
+                        with self.assertRaises(TimeoutError) as caught:
+                            async with asyncio.timeout(0):
+                                await request
+                        self.assertTrue(caught.exception.__cause__.no_replay)
+                    else:
+                        request.cancel()
+                        with self.assertRaises(asyncio.CancelledError) as caught:
+                            await request
+                        self.assertTrue(caught.exception.no_replay)
+                    self.assertEqual(len(self.streams), count + 1)
+                    self.assertTrue(self.stream_contents.closed)
+                    self.assertFalse(self.service._streams)
+
+    async def test_close_failure_after_completed_stream_prevents_replay(self):
+        await self.connect()
+        for close_error, expected in ((TimeoutError, "TIMEOUT"), (httpx.ReadTimeout, "TIMEOUT"),
+                                      (OSError, "NETWORK_ERROR")):
+            with self.subTest(close_error=close_error):
+                class BadClose(SegmentedStream):
+                    async def aclose(self):
+                        raise close_error("close")
+
+                self.stream_contents = BadClose(completed("正文"))
+                count = len(self.streams)
+                with self.assertRaises(LLMError) as caught:
+                    await call_llm(provider="openai-siwc", model=MODEL, store=self.store,
+                                   siwc_context="chief-editor", retries=1)
+                self.assertEqual(caught.exception.code, expected)
+                self.assertTrue(caught.exception.no_replay)
+                self.assertFalse(caught.exception.retryable)
+                self.assertEqual(len(self.streams), count + 1)
+
+    async def test_line_limit_counts_bare_cr_but_excludes_crlf(self):
+        class Chunks(httpx.AsyncByteStream):
+            def __init__(self, chunks):
+                self.chunks = chunks
+
+            async def __aiter__(self):
+                for chunk in self.chunks:
+                    yield chunk
+
+        line = b"data: {}"
+        with patch.object(openai_responses, "_LINE_LIMIT", len(line)):
+            for chunks, expected in (
+                ([line + b"\n\n"], [{}]), ([line + b"\r\n\r\n"], [{}]),
+                ([line, b"\r", b"\n\r", b"\n"], [{}]),
+                ([b"data:\r{}", b"\r", b"\n\n"], [{}]),
+                ([line, b"\r"], None), ([line, b"\r", b"x"], None),
+                ([line + b"\r", b"\r\n\n"], None), ([b"x" * 7 + b"\r"], []),
+            ):
+                with self.subTest(chunks=chunks):
+                    response = httpx.Response(200, stream=Chunks(chunks))
+                    self.addAsyncCleanup(response.aclose)
+                    if expected is None:
+                        with self.assertRaises(openai_responses.SiwcError) as caught:
+                            _ = [event async for event in openai_responses._events(response)]
+                        self.assertEqual(caught.exception.code, "SIWC_STREAM_LIMIT")
+                    else:
+                        self.assertEqual([event async for event in openai_responses._events(response)], expected)
+
+    async def test_sse_line_limit_and_fragmented_multiline_event(self):
+        # The parser must count bytes across chunks and reset its limit on each newline.
+        line = b'data: {"value":'
+        value = 'data: "' + '文' * 15 + '"}'
+        limit = len(value.encode())
+        contents = line + b"\r\n" + value.encode() + b"\n\ndata: [DONE]\n\n"
+        with patch.object(openai_responses, "_LINE_LIMIT", limit):
+            response = httpx.Response(200, stream=SegmentedStream(contents))
+            self.addAsyncCleanup(response.aclose)
+            self.assertEqual([item async for item in openai_responses._events(response)], [{"value": "文" * 15}])
+            for data in (b"x" * (limit + 1), b"x" * (limit + 1) + b"\n\n"):
+                with self.subTest(terminated=data.endswith(b"\n")):
+                    response = httpx.Response(200, stream=SegmentedStream(data))
+                    self.addAsyncCleanup(response.aclose)
+                    with self.assertRaises(openai_responses.SiwcError) as caught:
+                        _ = [item async for item in openai_responses._events(response)]
+                    self.assertEqual(caught.exception.code, "SIWC_STREAM_LIMIT")
+
+    async def test_reasoning_rejection_retries_once_without_optional_fields(self):
+        await self.connect()
+        self.allow_native_tools = True
+        bodies = []
+
+        def respond(body):
+            bodies.append(body)
+            if "reasoning" in body:
+                return httpx.Response(400, json={"error": {"code": "subscription_sharing_unsupported_capability"}})
+            return completed("完成")
+
+        self.stream_contents = respond
+        config = {"provider": "openai-siwc", "model": MODEL, "stageThinking": {"full_audit": "high"}}
+        pipeline = self.app.state.pipeline
+        with patch.dict(os.environ, {"NOVEL_FORGE_OPENAI_SIWC_ALL_STAGES": "1"}), patch.object(pipeline, "_record_usage"):
+            result = await pipeline._llm("test-job", "full_audit", config, {"prompt": "核对全书"}, 0)
+        self.assertEqual(result["text"], "完成")
+        initial, fallback = bodies
+        self.assertEqual(initial["reasoning"], {"effort": "high"})
+        self.assertEqual(initial["include"], ["reasoning.encrypted_content"])
+        self.assertEqual(fallback, {k: v for k, v in initial.items() if k not in ("reasoning", "include", "prompt_cache_key")})
 
     async def test_chief_editor_runs_real_evidence_tools_with_mock_responses(self):
         await self.connect()

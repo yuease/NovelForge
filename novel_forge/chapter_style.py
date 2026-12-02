@@ -6,7 +6,7 @@ from itertools import combinations
 
 from .chapter_title import title_body_conflicts
 from .ledger_checks import parse_amount
-from .storage import count_chinese_words
+from .storage import count_chinese_words, normalize_secret_lists
 from .text_evidence import locate_quote as _locate_quote, normalize_quote as _normalize_quote
 
 
@@ -404,6 +404,57 @@ def _chapter_value(value, missing=None):
         return missing
 
 
+_NAME_BOUNDARIES = ("随后", "随即", "接着", "于是", "此时", "这时", "当下", "旋即", "转瞬", "立刻", "马上",
+                    "当即", "忽然", "突然", "只听", "转身", "回身",
+                    "但", "而", "却", "连", "就连", "唯独", "只有")
+_WITNESS_BOUNDARIES = ("亲眼看", "看见", "看到", "看着", "眼看", "瞧见", "望见", "目睹", "只见", "便见", "见")
+_WITNESS_BENIGN_NEG = re.compile(
+    r"不禁|不料|不觉|不由(?:得|自主)?|不曾想|没想到|想不到|顾不得|管不了|忍不住|按捺不住|情不自禁|"
+    r"毫无疑问|不假思索|不容分说|迫不及待|不紧不慢|不慌不忙|不动声色|不知不觉|不约而同|不声不响|"
+    r"一言不发|一语不发|一声不吭|一动不动|目不转睛|目不斜视|面不改色|面无表情|头也不回|漫不经心|"
+    r"默不作声|心无旁骛|旁若无人|毫不犹豫|不露声色|不眨眼|不言不语|不卑不亢|不疾不徐|不以为意|不以为然|"
+    r"不远处|不久|不一会儿|不多时|不仅|不但|不只|不止|不光|不单|无意间|无意中|没事|无妨|无关|无所谓|"
+    r"不时|不断|不停|不住|"
+    r"(?:(?<![我你他她它并从绝决还也都很太真总竟仍只就却倒])[\u4e00-\u9fff]{2}[不无]"
+    r"(?!(?:能|会|敢|肯|愿|想|要|得|及|曾|再|可|法|从|知|见|看))[\u4e00-\u9fff]地)"
+)
+_WITNESS_NEGATION = re.compile(
+    r"(?:并没有|没来得及|来不及|尚未|还未|从未|未曾|并未|并没|没有|没|未|不曾|不再|再没|再不|绝不|决不|并不|并无|无从|无法|不能|难以|不)"
+)
+_WITNESS_FLIP = re.compile(
+    r"(?:反而|反倒|倒是|偏偏|却|还是|竟然|竟|已经|早已)"
+    r"|(?:就|(?<!顺)(?<!方)(?<!随)(?<!即)(?<!轻)便|(?<!刚)(?<!方)才)"
+    r"(?:(?:已经|已|又|也|都|直接|亲眼|亲自|当面|立刻|马上|再次|"
+    r"清楚|清晰|真切|仔细|认真|分明|明显|准确|隐约|远远)(?:地|得)?|\s)*$"
+)
+_WITNESS_ACCOMPANYING = re.compile(
+    r"^(?:说话|作声|出声|吭声|抬头|低头|眨眼|回头|停步|停下|动弹|动|起身|坐下|带伞)(?:地|着|\s)*$"
+)
+
+
+def _negated_witness_clause(clause_prefix):
+    cleaned = _WITNESS_BENIGN_NEG.sub("", clause_prefix)
+    negations = list(_WITNESS_NEGATION.finditer(cleaned))
+    if not negations:
+        return False
+    between = cleaned[negations[-1].end():].strip()
+    if _WITNESS_FLIP.search(between) or _WITNESS_ACCOMPANYING.fullmatch(between):
+        return False
+    return True
+
+
+def _independent_name(text, start, other_prefixes):
+    if text.endswith(other_prefixes, 0, start):
+        return False
+    if start == 0 or not re.match(r"\w", text[start - 1]) or text.endswith(_NAME_BOUNDARIES, 0, start):
+        return True
+    matched = max((word for word in _WITNESS_BOUNDARIES if text.endswith(word, 0, start)), key=len, default="")
+    if not matched:
+        return False
+    clause_prefix = re.split(r"[，,。！？!?；;\n]", text[:start - len(matched)])[-1]
+    return not _negated_witness_clause(clause_prefix)
+
+
 def run_deterministic_checks(*, chapter_number, chapter_text="", canonical_facts=None,
                              pov="第三人称限知", min_words=300, max_words=10000, title=None, book_plan=None):
     text = str(chapter_text or "")
@@ -426,30 +477,40 @@ def run_deterministic_checks(*, chapter_number, chapter_text="", canonical_facts
     elif max_words > 0 and word_count > max_words:
         add("word_count", f"第{chapter_number}章字数超出上限（当前 {word_count} 字，上限 {max_words} 字）", "warning")
 
-    for injury in facts.get("injuries") or []:
-        if not isinstance(injury, dict) or injury.get("active") is False:
+    injuries = [row for row in facts.get("injuries") or [] if isinstance(row, dict)]
+    cast = {name for name in facts.get("characters") or {} if isinstance(name, str)}
+    cast.update(row["name"] for row in (book_plan or {}).get("mainCharacters") or []
+                if isinstance(row, dict) and isinstance(row.get("name"), str))
+    cast.update(row["character"] for row in injuries if isinstance(row.get("character"), str))
+    for injury in injuries:
+        if injury.get("active") is False:
             continue
         source = _chapter_value(injury.get("sourceChapter"), 0 if "sourceChapter" in injury else None)
         desc = str(injury.get("description") or "")
         if source is None or not source < chapter_number:
             continue
         limb = re.search(r"左臂|右臂|左手|右手|左腿|右腿|双腿|胸口", desc)
-        if limb and re.search(rf"完好无损的{limb[0]}|毫发无伤的{limb[0]}", text):
-            name = injury.get("character", "undefined")
+        name = injury.get("character")
+        if not limb or not isinstance(name, str) or not name.strip():
+            continue
+        healthy = r"(?:完好无损|毫发无伤)"
+        action = r"(?:的|用|正用|伸出|抬起|举起|挥动|活动|挥了挥|抬了抬)?(?:自己(?:的)?)?"
+        predicate = rf"的{limb[0]}(?:仍然|依旧|仍旧|依然|看起来|看上去|竟然|仍)?{healthy}"
+        pattern = rf"{re.escape(name)}(?:{action}{healthy}的{limb[0]}|{predicate})"
+        prefixes = tuple(other[:-len(name)] for other in cast if other != name and other.endswith(name))
+        if any(_independent_name(text, match.start(), prefixes) for match in re.finditer(pattern, text)):
             add("injury_contradiction", f"第{chapter_number}章伤势矛盾：{name}在第{injury.get('sourceChapter')}章记录“{desc}”尚未痊愈，本章却出现“完好无损的{limb[0]}”",
                 sourceChapter=source, character=name)
 
     for entry in facts.get("secrets") or []:
-        if not isinstance(entry, dict) or not entry.get("secret"):
+        if not isinstance(entry, dict) or not isinstance(entry.get("secret"), str) or not entry["secret"].strip():
             continue
         source = _chapter_value(entry.get("sourceChapter"), 0 if "sourceChapter" in entry else None)
         if source is not None and source >= chapter_number:
             continue
         secret = entry["secret"]
         clue = secret.encode("utf-16-le", "surrogatepass")[:12].decode("utf-16-le", errors="ignore")
-        for name in entry.get("excludedCharacters") or []:
-            if not name:
-                continue
+        for name in normalize_secret_lists(entry).get("excludedCharacters", []):
             pattern = rf"{re.escape(name)}[^。！？\n]{{0,20}}(?:早已知道|早知|道破了|揭穿了)[^。！？\n]{{0,25}}{re.escape(clue)}"
             if re.search(pattern, text):
                 mark = entry.get("sourceChapter", "undefined")

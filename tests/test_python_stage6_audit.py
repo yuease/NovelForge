@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -12,7 +13,7 @@ from fastapi.testclient import TestClient
 from novel_forge.app import create_app
 from novel_forge.audit_judge import adjudicate_audit, ground_blockers, select_audit_repairs
 from novel_forge.book_diagnostics import collect_book_diagnostics
-from novel_forge.llm import estimate_tokens
+from novel_forge.llm import LLMError, estimate_tokens
 from novel_forge.pipeline import PipelineRuntime
 from novel_forge.prompt_budget import DEFAULT_AUDIT_INPUT_BUDGET, read_audit_input_budget
 from novel_forge.prompts import build_full_book_audit_prompt
@@ -170,6 +171,177 @@ class BookDiagnosticsTests(unittest.TestCase):
 
 
 class AuditPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_target_survives_other_commit_and_respects_manual_edit(self):
+        for edit in (False, True):
+            with self.subTest(manual_edit=edit):
+                line = "她推开仓门，沿墙查看旧账册。"
+                rows = [chapter(n, line) for n in (1, 2)]
+                job = self.seed(rows)
+                findings = [{"chapterNumber": n, "message": "方向有误", "quote": line} for n in (1, 2)]
+                first = model_reply({**PASS, "passed": False, "blockingIssues": findings})
+                def correction(n):
+                    return model_reply({"patches": [{"driftId": f"audit-{n}-1", "confirmed": True,
+                                                      "find": line, "replace": line.replace("沿墙", "向北")}]})
+
+                with patch.object(self.runtime, "_llm", return_value=first), patch.object(
+                    self.runtime, "_request_drift_patch", side_effect=[correction(2), asyncio.CancelledError()]
+                ), self.assertRaises(asyncio.CancelledError):
+                    await self.runtime._audit(job, {}, {}, {}, False)
+                saved = self.store.get_job_record(job["id"])
+                self.assertEqual([row["state"] for row in saved["auditCache"]["targets"]], ["committed", "pending"])
+                self.assertIn("向北", self.store.get_chapter(job["id"], 2)["content"])
+                if edit:
+                    self.store.save_chapter(job["id"], 1, chapter(1, "人工已经改写。"))
+                resumed = PipelineRuntime(Store(self.directory))
+                with patch.object(resumed, "_llm", return_value=model_reply(PASS)) as judge, patch.object(
+                    resumed, "_request_drift_patch", return_value=correction(1)
+                ) as repair:
+                    result = await resumed._audit(job, {}, {}, {}, False)
+                self.assertTrue(result["passed"])
+                self.assertEqual(repair.await_count, 0 if edit else 1)
+                judge.assert_awaited_once()
+                self.assertIn("人工已经改写" if edit else "向北", self.store.get_chapter(job["id"], 1)["content"])
+
+    async def test_audit_extraction_and_commit_conflicts_leave_target_pending(self):
+        for failure, code in (("invalid", "FACT_EXTRACTION_INVALID"), ("truncated", "FACT_EXTRACTION_INVALID"),
+                              ("provider_truncated", "FACT_EXTRACTION_INVALID"), ("conflict", "AUDIT_SOURCE_CHANGED")):
+            job = self.seed([chapter(1, VALUE_LINE)], facts={"driftLedger": [drift(1, "value", VALUE_LINE)],
+                            "factHistory": [{"chapter": 1, "delta": {"items": {"银币": {"quote": VALUE_LINE}}}}]})
+            correction = {"patches": [{"driftId": "value-1", "confirmed": True, "find": VALUE_LINE,
+                                        "replace": VALUE_LINE.replace("九十", "八十")}]}
+            extract = {"text": "{"} if failure == "invalid" else {"text": "{}", "finishReason": "length"
+                                                                  if failure == "truncated" else "stop"}
+            if failure == "provider_truncated":
+                extract = LLMError("truncated", code="OUTPUT_TRUNCATED", status=502)
+            with self.subTest(failure=failure), patch.object(self.runtime, "_llm", side_effect=[model_reply(PASS), extract]), patch.object(
+                self.runtime, "_request_drift_patch", return_value=model_reply(correction)
+            ), patch.object(self.store, "save_audit_repair", return_value=None) as commit, patch.object(
+                self.store, "record_audit_repair", wraps=self.store.record_audit_repair
+            ) as unchanged, self.assertRaises(LLMError) as raised:
+                await self.runtime._audit(job, {}, {}, {}, False)
+            self.assertEqual(raised.exception.code, code)
+            unchanged.assert_not_called()
+            self.assertEqual(commit.call_count, int(failure == "conflict"))
+            saved = self.store.get_job_record(job["id"])
+            self.assertFalse(saved.get("auditRepairs"))
+            self.assertEqual(saved["auditCache"]["targets"][0]["state"], "pending")
+
+    async def test_legacy_audit_reservation_does_not_consume_repair(self):
+        job = self.seed([chapter(1, META_LINE)])
+        self.store.update_job(job["id"], {"auditCache": {"report": PASS}, "auditRepairs": {"1": 1}})
+        with patch.object(self.runtime, "_llm", return_value=model_reply(PASS)), patch.object(
+            self.runtime, "_request_drift_patch", return_value=model_reply({"patches": []})
+        ) as repair:
+            await self.runtime._audit(job, {}, {}, {}, False)
+        repair.assert_awaited_once()
+
+    async def test_malformed_blockers_never_create_final_cache(self):
+        malformed = [{"blockingIssues": rows} for rows in ([{}], [{"chapterNumber": 1, "message": " ", "quote": ""}], [])]
+        for key, values in (("chapterNumber", ({}, [], True, 0, -1, "1")),
+                            ("evidence", ({}, [False])), ("category", ([],)), ("severity", (False,)),
+                            ("quote", ({},)), ("description", ([],)), ("issue", (True,)), ("suggestion", (None,))):
+            malformed.extend({"blockingIssues": [{"chapterNumber": 1, "message": "明确的说明", key: value}]} for value in values)
+        malformed.extend({"issueChapters": [n]} for n in ("1", True, 0, -2, {}))
+        malformed.extend(({"blockingIssues": [{"chapterNumber": 1, "message": {}, "quote": "明确的引文"}]},
+                          {"summary": "明确的说明", "evidence": {}},
+                          {"summary": "明确的说明", "recommendations": [False]}))
+        for invalid in malformed:
+            job = self.seed([chapter(1)])
+            with self.subTest(blockers=invalid), patch.object(self.runtime, "_llm", side_effect=[
+                model_reply({"passed": False, **invalid}), model_reply(PASS)
+            ]) as judge:
+                with self.assertRaises(LLMError) as raised:
+                    await self.runtime._audit(job, {}, {}, {}, False)
+                self.assertEqual(raised.exception.code, "AUDIT_RESPONSE_INVALID")
+                self.assertFalse(self.store.get_job_record(job["id"]).get("auditCache"))
+                result = await self.runtime._audit(job, {}, {"model": "replacement"}, {}, False)
+                self.assertTrue(result["passed"])
+                self.assertEqual(judge.await_count, 2)
+
+    async def test_blocker_without_chapter_rejected_before_adjudication(self):
+        job = self.seed([chapter(1)])
+        reply = model_reply({"passed": False, "blockingIssues": [{"message": "明确的说明"}]})
+        with patch.object(self.runtime, "_llm", return_value=reply), patch(
+            "novel_forge.pipeline.adjudicate_audit", wraps=adjudicate_audit
+        ) as adjudicate, self.assertRaises(LLMError) as raised:
+            await self.runtime._audit(job, {}, {}, {}, False)
+        self.assertEqual(raised.exception.code, "AUDIT_RESPONSE_INVALID")
+        adjudicate.assert_not_called()
+        self.assertFalse(self.store.get_job_record(job["id"]).get("auditCache"))
+
+    async def test_malformed_patch_keeps_audit_target_pending(self):
+        valid = {"driftId": "value-1", "confirmed": True, "find": VALUE_LINE,
+                 "replace": VALUE_LINE.replace("九十", "八十")}
+        for patches in ({}, [{}], [valid, {}], [{**valid, "replace": 1}], [{**valid, "find": ""}],
+                        [{**valid, "confirmed": 1}], [{**valid, "driftId": "other"}]):
+            job = self.seed([chapter(1, VALUE_LINE)], facts={"driftLedger": [drift(1, "value", VALUE_LINE)]})
+            with self.subTest(patches=patches), patch.object(self.runtime, "_llm", return_value=model_reply(PASS)), patch.object(
+                self.runtime, "_request_drift_patch", return_value=model_reply({"patches": patches})
+            ), self.assertRaises(LLMError) as raised:
+                await self.runtime._audit(job, {}, {}, {}, False)
+            self.assertEqual(raised.exception.code, "AUDIT_RESPONSE_INVALID")
+            self.assertTrue(raised.exception.retryable)
+            saved = self.store.get_job_record(job["id"])
+            self.assertFalse(saved.get("auditRepairs"))
+            self.assertEqual(saved["auditCache"]["targets"][0]["state"], "pending")
+
+    async def test_cancelled_repair_resumes_remaining_chapters_using_cached_report(self):
+        job = self.seed([chapter(1, META_LINE), chapter(2, META_LINE)])
+        config = job["llmConfig"]
+        with patch.object(self.runtime, "_llm", return_value=model_reply(PASS)) as audit, patch.object(
+            self.runtime, "_request_drift_patch", side_effect=[model_reply({"patches": []}), asyncio.CancelledError()]
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.runtime._audit(job, {}, config, config, False)
+            self.assertEqual(self.store.get_job_record(job["id"])["auditRepairs"], {"2": 1})
+            resumed = PipelineRuntime(Store(self.directory))
+            with patch.object(resumed, "_llm", side_effect=AssertionError("cached report expected")), patch.object(
+                resumed, "_request_drift_patch", return_value=model_reply({"patches": []})
+            ) as repair:
+                report = await resumed._audit(job, {}, config, config, False)
+            self.assertFalse(report["passed"])
+            repair.assert_awaited_once()
+            self.assertIn("第1章", repair.await_args.args[2]["prompt"])
+            audit.assert_awaited_once()
+        self.assertEqual(self.store.get_job_record(job["id"])["auditCache"]["state"], "final")
+
+    async def test_invalid_or_truncated_audit_can_resume_with_new_model(self):
+        for reply in ({"text": "{"}, model_reply({"score": 99}), model_reply({"passed": False}),
+                      model_reply({**PASS, "blockingIssues": [42]}), {**model_reply(PASS), "finishReason": "length"}):
+            job = self.seed([chapter(1)])
+            with self.subTest(reply=reply), patch.object(self.runtime, "_llm", side_effect=[reply, model_reply(PASS)]) as model:
+                await self.runtime.start_job(job["id"])
+                failed = await self.runtime.wait_for_job(job["id"])
+                self.assertEqual((failed["status"], failed["error"]["code"]), ("interrupted", "AUDIT_RESPONSE_INVALID"))
+                self.assertFalse(self.store.get_job_record(job["id"]).get("auditCache"))
+                await self.runtime.resume_job(job["id"], llm_config={"provider": "mock", "model": "replacement"})
+                done = await self.runtime.wait_for_job(job["id"])
+                self.assertEqual(done["status"], "completed", done.get("error"))
+                self.assertEqual(model.await_args.args[2]["model"], "replacement")
+
+    async def test_live_audit_requires_quotes_even_without_protocol_version(self):
+        job = self.seed([chapter(1)])
+        raw = {**PASS, "blockingIssues": [{"chapterNumber": 1, "message": "未提供证据"}]}
+        with patch.object(self.runtime, "_llm", return_value=model_reply(raw)):
+            report = await self.runtime._audit(job, {}, {}, {}, False)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["blockingIssues"], [])
+        self.assertIn("ungrounded", [row["code"] for row in report["localDiagnostics"]["advisories"]])
+
+    async def test_finish_rechecks_audit_hash_after_gate(self):
+        job = self.seed([chapter(1)])
+        with patch.object(self.runtime, "_llm", return_value=model_reply(PASS)):
+            report = await self.runtime._audit(job, {}, {}, {}, False)
+        gate = await self.runtime._completion_gate(job, report, (0, 1000))
+        self.assertTrue(gate["passed"])
+        self.store.save_chapter(job["id"], 1, chapter(1, "编辑在终审后改写了结局。"))
+        await self.runtime._finish(job, {}, report, gate)
+        changed = self.store.get_job_record(job["id"])
+        self.assertEqual((changed["status"], changed["checkpoint"]["stage"]), ("interrupted", "full_audit"))
+        self.assertEqual(changed["error"]["code"], "AUDIT_SOURCE_CHANGED")
+        self.assertIsNone(changed["auditGate"])
+
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

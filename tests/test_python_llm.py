@@ -10,6 +10,7 @@ from unittest.mock import patch
 import httpx
 
 from novel_forge import llm
+from novel_forge.providers import sync_provider_models
 from novel_forge.storage import Store
 
 
@@ -212,7 +213,8 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             budget = body["generationConfig"]["maxOutputTokens"]
             calls.append(budget)
             if request.url.host == "localhost":
-                self.assertEqual(request.url.params["key"], "fake+key/?")
+                self.assertNotIn("key", request.url.params)
+                self.assertEqual(request.headers["x-goog-api-key"], "fake+key/?")
             return google("可见正文" if budget > 8192 else "", "STOP" if budget > 8192 else "MAX_TOKENS")
 
         client = await self.client(handle)
@@ -231,6 +233,84 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["text"], "")
             result = await llm.call_llm(provider="vertex", base_url=LOCAL, max_tokens=16384, retries=0, client=client)
             self.assertEqual(result["text"], "可见正文")
+
+    async def test_gemini_catalog_and_generation_authenticate_via_header(self):
+        store = Store(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        secret = "example+key/?"
+        store.save_provider_config({"provider": "gemini", "apiKey": secret, "baseUrl": LOCAL})
+        methods = []
+
+        def handle(request):
+            methods.append(request.method)
+            self.assertNotIn("key", request.url.params)
+            self.assertEqual(request.headers["x-goog-api-key"], secret)
+            if request.method == "GET":
+                return httpx.Response(200, json={"models": [
+                    {"name": "models/gemini-writer", "supportedGenerationMethods": ["generateContent"]},
+                ]})
+            return google()
+
+        client = await self.client(handle)
+        await sync_provider_models(store, "gemini", client=client)
+        await llm.call_llm(provider="gemini", model="gemini-writer", store=store, client=client, retries=0)
+        self.assertEqual(methods, ["GET", "POST"])
+
+    async def test_gemini_rejects_secret_bearing_base_url_before_http(self):
+        secret = "hidden-url-credential"
+        client = await self.client(lambda request: self.fail("Unexpected Gemini HTTP request"))
+        for address, public in (
+            (LOCAL + "/api?key=" + secret, LOCAL + "/api"), (LOCAL + "/api#" + secret, LOCAL + "/api"),
+            (LOCAL.replace("://", f"://user:{secret}@") + "/api", LOCAL + "/api"),
+            ("ftp://example.test/api?key=" + secret, ""), ("http://example.test:bad/api?key=" + secret, ""),
+        ):
+            with self.subTest(address=public), self.assertNoLogs("httpx", level="INFO"):
+                options = dict(provider="gemini", model="writer", api_key="header-key", base_url=address, client=client)
+                with self.assertRaises(llm.LLMError) as caught:
+                    await llm.call_llm(**options, retries=1)
+                self.assertEqual(caught.exception.code, "CONFIG_REQUIRED")
+                self.assertNotIn(secret, str(caught.exception))
+                probe = await llm.test_connection(**options)
+                self.assertFalse(probe["ok"])
+                self.assertEqual(probe["baseUrl"], public)
+                self.assertNotIn(secret, str(probe))
+
+    async def test_gemini_vertex_pair_seven_same_name_responses_by_upstream_id(self):
+        for provider in ("gemini", "vertex"):
+            for ids in ([f"real-{i}" for i in range(7)], [None] * 7,
+                        [None, "gemini_call_0", "real-2", None, None, None, "real-6"]):
+                with self.subTest(provider=provider, ids=ids):
+                    parts = []
+                    for i, call_id in enumerate(ids):
+                        call = {"name": "search", "args": {"index": i}}
+                        if call_id:
+                            call["id"] = call_id
+                        parts.append({"functionCall": call})
+                    bodies = []
+
+                    def handle(request):
+                        bodies.append(json.loads(request.content))
+                        if len(bodies) == 1:
+                            return httpx.Response(200, json={"candidates": [{"content": {"parts": parts}}]})
+                        return google()
+
+                    options = dict(provider=provider, base_url=LOCAL, model="writer", api_key="k",
+                                   tools=[{"name": "search"}], client=await self.client(handle), retries=0)
+                    messages = [{"role": "user", "content": "搜索"}]
+                    turn = await llm.call_llm(**options, messages=messages)
+                    self.assertEqual(len({call["id"] for call in turn["toolCalls"]}), 7)
+                    messages.append(turn["assistantMessage"])
+                    expected = []
+                    for i, call in enumerate(turn["toolCalls"]):
+                        result = str(i) if i < 6 else "本轮超限未执行"
+                        messages.append({"role": "tool", "name": "search", "toolCallId": call["id"], "content": result})
+                        response = {"name": "search", "response": {"result": result}}
+                        if ids[i]:
+                            response["id"] = ids[i]
+                        expected.append({"functionResponse": response})
+                    await llm.call_llm(**options, messages=messages)
+                    self.assertEqual(bodies[1]["contents"][-2:], [
+                        {"role": "model", "parts": parts}, {"role": "user", "parts": expected},
+                    ])
 
     async def test_truncation_guard_budget_floor_rejection_and_probe(self):
         tried = []
@@ -415,8 +495,8 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
         client = await self.client(handle)
 
-        async def call(label):
-            return await llm.call_llm(**OPTIONS, retries=0, allow_parallel=True, prompt=label, client=client)
+        async def call(label, **options):
+            return await llm.call_llm(**OPTIONS, retries=0, allow_parallel=True, prompt=label, client=client, **options)
 
         for _ in range(3):
             with self.assertRaises(llm.LLMError) as caught:
@@ -503,6 +583,21 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, ["probe"])
         response.set_result(chat("probe"))
         self.assertEqual((await asyncio.wait_for(probe, 1))["text"], "probe")
+
+    async def test_attempt_deadline_expires_while_probe_continues(self):
+        call, requests, sent = await self.half_open_circuit()
+        probe = asyncio.create_task(call("probe"))
+        _, response = await asyncio.wait_for(requests.get(), 1)
+        try:
+            with self.assertRaises(llm.LLMError) as caught:
+                await asyncio.wait_for(call("waiter", timeout_ms=1000), 3)
+            self.assertEqual(caught.exception.code, "TIMEOUT")
+            self.assertFalse(response.done())
+            self.assertEqual(sent, ["probe"])
+        finally:
+            response.set_result(chat("probe"))
+            await probe
+        self.assertEqual((await call("other-loop"))["text"], "other-loop")
 
     async def test_circuit_probe_wakes_waiter_in_another_event_loop(self):
         call, requests, sent = await self.half_open_circuit()

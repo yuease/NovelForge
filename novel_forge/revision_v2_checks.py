@@ -1,6 +1,7 @@
 """Deterministic validation for revision workflow v2."""
 
 from collections import Counter
+from difflib import SequenceMatcher
 from hashlib import sha256
 import json
 import re
@@ -37,7 +38,8 @@ def ordinary_decision(issue, answers, ledger, affected=(), proposal=None):
         or any(financial_text({"quote": check["text"]}) and
                (not check.get("chapters") or numbers.intersection(check["chapters"])) for check in ledger.get("checks", []))
         or any(entry["chapter"] in numbers for flow in ledger.get("financialFlows", []) for entry in flow["entries"])
-        or any(numbers.intersection(entry.get("chapters", [])) for entry in ledger.get("authorAmendments", []))
+        or any(not entry["chapters"] or numbers.intersection(entry["chapters"])
+               for entry in ledger.get("authorAmendments", []))
     )
 
 
@@ -49,6 +51,112 @@ def protected_ledger(*ledgers):
 def digest(value):
     canonical = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False, sort_keys=True)
     return sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def independent_patch_id(item):
+    if item.get("id"):
+        return item["id"]
+    identity = [item.get(key) for key in ("chapter", "field", "anchor", "proposedText", "instruction")]
+    if "proposedText" not in item:
+        identity.extend([item.get("patchIndex"), item.get("reason")])
+    return "VP-" + digest(identity)[:20]
+
+
+def anchor_spans(before, anchors):
+    """Locate exact, repeated or punctuation-normalized anchors in the edit base."""
+    def spans(anchor):
+        if not anchor:
+            return []
+        hits = [(at, at + len(anchor)) for at in occurrences(before, anchor)]
+        if hits:
+            return hits
+        key, _ = indexed_text(anchor)
+        if sum(char.isalnum() for char in key) >= 6:
+            compact, offsets = indexed_text(before)
+            hits = [(offsets[at], offsets[at + len(key) - 1] + 1) for at in occurrences(compact, key)]
+            if hits:
+                return hits
+        nearby = nearby_excerpt(before, anchor)
+        return [(nearby["offset"], nearby["offset"] + len(nearby["quote"]))] if nearby else []
+
+    starts = spans(anchors[0])
+    if len(anchors) == 1:
+        return starts
+    ends = spans(anchors[-1])
+    if len(starts) == len(ends) == 1 and starts[0][1] <= ends[0][0]:
+        return [(starts[0][0], ends[0][1])]
+    return starts + ends
+
+
+def changed_passage(before, text, quote, anchors, proposed=None):
+    """Require the quoted candidate edit and source anchor to share a diff hunk."""
+    at = text.find(quote)
+    if not quote or at < 0 or text.find(quote, at + 1) >= 0 or normalized(before) == normalized(text):
+        return False
+    stop = at + len(quote)
+    if proposed:
+        if proposed in quote:
+            # The target replacement itself must witness the change, even in a long quote.
+            if quote.count(proposed) != 1:
+                return False
+            at += quote.index(proposed)
+            stop = at + len(proposed)
+        elif len(quote) < 6 or quote not in proposed or not any(
+                pos <= at and stop <= pos + len(proposed) for pos in occurrences(text, proposed)):
+            return False
+    targets = anchor_spans(before, anchors)
+    # Keep identical boundaries in place even when the edit repeats long stretches of prose.
+    prefix = 0
+    common = min(len(before), len(text))
+    while prefix < common and before[prefix] == text[prefix]:
+        prefix += 1
+    suffix = 0
+    while suffix < common - prefix and before[-1 - suffix] == text[-1 - suffix]:
+        suffix += 1
+    diff = SequenceMatcher(None, before[prefix:len(before) - suffix], text[prefix:len(text) - suffix], autojunk=False)
+    for tag, left, right, start, end in diff.get_opcodes():
+        left, right, start, end = left + prefix, right + prefix, start + prefix, end + prefix
+        if tag == "equal" or normalized(before[left:right]) == normalized(text[start:end]):
+            continue
+        if targets:
+            touches_anchor = any(a < right and left < b for a, b in targets)
+            if proposed and left == right:
+                # Extending an anchor qualifies only when the replacement spans its old edge.
+                touches_anchor |= any((left == b and at < start) or (left == a and end < stop) for a, b in targets)
+            if not touches_anchor:
+                continue
+        if not targets and left == right:
+            # An unlocatable old anchor cannot justify an unrelated insertion.
+            continue
+        if start < end and at < end and start < stop:
+            return True
+        if start == end and (at < start < stop or at == start == 0 or stop == start == len(text)):
+            return True
+    return False
+
+
+def confirmed_validation_patches(result, requested, candidate, edit_base):
+    if not requested or "validationReviews" not in result:
+        return []
+    checks = {row["id"]: row for row in requested}
+    confirmed = []
+    replies = required_list(result, "validationReviews")
+    counts = Counter(row["id"] for row in replies if isinstance(row.get("id"), str))
+    for reply in replies:
+        key = reply.get("id")
+        check = checks.get(key) if isinstance(key, str) else None
+        if not check or counts[key] != 1 or reply.get("status") != "fixed" or not string(reply.get("reason"), 650):
+            continue
+        n, field = check["chapter"], check["field"]
+        quote = string(reply.get("quote"), 320)
+        proposed = (check.get("proposedText") or "").strip()
+        text = candidate[n][field]
+        before = check.get("sourceText", edit_base.get(n, {}).get(field))
+        anchors = check.get("sourceAnchors") or check.get("anchor", "").split(" … ")
+        if (type(reply.get("chapter")) is int and reply["chapter"] == n and reply.get("field", "content") == field
+                and isinstance(before, str) and changed_passage(before, text, quote, anchors, proposed)):
+            confirmed.append(key)
+    return confirmed
 
 
 def exact_passage(item, chapters, allowed):
@@ -77,20 +185,19 @@ def verified_repair(item, chapters, editable, visible, ledger, origin):
         return None
 
     rules = {rule["id"]: rule for rule in ledger["rules"]}
-    author = {entry["after"]: entry for entry in ledger.get("authorAmendments", [])}
-    author.update({entry["text"]: entry for entry in ledger.get("authorDecisions", [])})
+    chapter = target["chapter"]
+    author = {entry[field] for field, entries in (("after", ledger.get("authorAmendments", [])),
+                                                   ("text", ledger.get("authorDecisions", [])))
+              for entry in entries if not entry["chapters"] or chapter in entry["chapters"]}
     checked = []
     for ref in basis:
         if not isinstance(ref, dict):
             return None
-        chapter = target["chapter"]
         if isinstance(ref.get("ruleId"), str) and (rule := rules.get(ref["ruleId"])):
             if (rule["chapters"] and chapter not in rule["chapters"]) or ref.get("decision", rule["decision"]) != rule["decision"]:
                 return None
             checked.append({"ruleId": rule["id"], "decision": rule["decision"]})
-        elif isinstance(ref.get("authorQuote"), str) and (answer := author.get(ref["authorQuote"])):
-            if chapter not in answer["chapters"]:
-                return None
+        elif isinstance(ref.get("authorQuote"), str) and ref["authorQuote"] in author:
             checked.append({"authorQuote": ref["authorQuote"]})
         elif (passage := exact_passage(ref, chapters, visible)) and passage != target:
             checked.append(passage)
@@ -114,7 +221,7 @@ def repair_feedback(findings):
     return blockers + targeted
 
 
-def recheck_repairs(result, previous, candidate, allowed, ledger):
+def recheck_repairs(result, previous, candidate, allowed, ledger, base=None):
     if not previous:
         return [], []
     expected = {item["repair"]["id"]: item for item in previous}
@@ -129,14 +236,19 @@ def recheck_repairs(result, previous, candidate, allowed, ledger):
         if not reason:
             raise RevisionContentError("返修复核需要具体依据。")
         repair = item["repair"]
-        chapter = item["chapter"]
-        if status == "fixed" and digest(candidate[chapter]) != repair["beforeHash"]:
+        target = repair["target"]
+        chapter, field = target["chapter"], target["field"]
+        before = (base or {}).get(chapter)
+        if (status == "fixed" and before and digest(before) == repair["beforeHash"]
+                and before[field] != candidate[chapter][field]):
             proof = exact_passage(reply, candidate, {chapter})
-            if proof:
+            if not proof:
+                raise RevisionContentError("标为已修的问题缺少当前稿件中的核实引文。")
+            if proof["field"] == field and changed_passage(
+                    before[field], candidate[chapter][field], proof["quote"], [target["quote"]]):
                 reviews.append({"id": key, "chapter": chapter, "priority": item["priority"], "status": "fixed",
                                 "problem": item["problem"], "reason": reason, "proof": proof})
                 continue
-            raise RevisionContentError("标为已修的问题缺少当前稿件中的核实引文。")
         carry = {**item, "problem": reason if status == "open" else item["problem"]}
         proposal = {**repair["target"], "priority": item["priority"], "problem": carry["problem"],
                     "fix": repair["fix"], "basis": repair["basis"], "affectedChapters": repair["affectedChapters"],
@@ -613,10 +725,12 @@ def unique_at(text, anchor):
 
 
 def edit_patches(value, original, allowed, required, *, allow_deferred=False,
-                 protected_chapters=(), protected_ids=(), known_aux_ids=()):
+                 protected_chapters=(), protected_ids=(), known_aux_ids=(), repairs=None):
     expected = set(required)
     aux_ids = {key for key in known_aux_ids if isinstance(key, str) and key} - expected
     patches, failures, edits = [], {}, {}
+    repair_ids_by_patch = {}
+    repairs = repairs or {}
     for index, patch in enumerate(required_list(value, "patches"), 1):
         n, field, mode = patch.get("chapter"), patch.get("field"), patch.get("mode")
         if type(n) is not int or n not in allowed or field not in ("title", "content") or mode not in ("exact", "range"):
@@ -626,6 +740,13 @@ def edit_patches(value, original, allowed, required, *, allow_deferred=False,
             raise RevisionContentError(f"第 {n} 章替换内容或说明无效。")
         if not isinstance(raw_ids, list) or any(not isinstance(key, str) for key in raw_ids):
             raise RevisionContentError("补丁的 issueIds 必须是字符串列表。")
+        repair_ids = patch.get("repairIds", [])
+        if not isinstance(repair_ids, list) or any(not isinstance(key, str) or key not in repairs
+                or (repairs[key]["chapter"], repairs[key]["field"]) != (n, field) for key in repair_ids):
+            raise RevisionContentError("补丁的 repairIds 仅可引用本批反馈中同章同字段的返修编号。")
+        legacy_ids = [key for key in raw_ids if key in repairs and repairs[key]["chapter"] == n
+                      and repairs[key]["field"] == field]
+        repair_ids_by_patch[index] = list(dict.fromkeys([*repair_ids, *legacy_ids]))
         ids, bad = [], []
         for key in raw_ids:
             if key in expected:
@@ -730,8 +851,13 @@ def edit_patches(value, original, allowed, required, *, allow_deferred=False,
                 raise errors[0]
             failure = failures[index][:450]
             excerpt = " … ".join(anchors)[:160]
-            deferred.append({"chapter": n, "field": field, "patchIndex": index, "issueIds": ids,
-                             "anchor": excerpt, "reason": failure})
+            pending = {"chapter": n, "field": field, "patchIndex": index, "issueIds": ids,
+                       "anchor": excerpt, "reason": failure, "repairIds": repair_ids_by_patch[index]}
+            if not ids:
+                pending.update(proposedText=after, instruction=reason, sourceText=original[n][field],
+                               sourceAnchors=anchors)
+                pending["id"] = independent_patch_id({**pending, "anchor": anchors})
+            deferred.append(pending)
             for key in ids:
                 disposition[key] = {"id": key, "outcome": "needs_review", "reason": failure,
                                     "reviewNote": f"未应用锚点「{excerpt}」"}

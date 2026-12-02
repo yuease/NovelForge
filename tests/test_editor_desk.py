@@ -1,8 +1,12 @@
 import json
 import asyncio
+import sqlite3
+import time
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from novel_forge.editor_desk import EditorDesk, EvidenceDesk
 from novel_forge.revision_checks import RevisionContentError, fingerprint, validate_ledger
@@ -64,6 +68,175 @@ class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
             ("v2-result", 0, {"candidate": self.rows, "candidateHash": fingerprint(self.rows),
                               "ledgerVersion": 1, "outcomes": [], "findings": []}),
         ])
+
+    async def test_legacy_dispatched_order_reuses_ready_run_across_sessions(self):
+        payload = {"chapters": [2], "reviewChapters": [1], "note": "核对欠款"}
+        token = self.editor._sign({"kind": "plan", "mode": "targeted", "job": "book", "payload": payload,
+                                   "requestId": "legacy", "guard": {"sourceVersion": fingerprint(self.rows)},
+                                   "expires": int(time.time()) + 3600})
+        self.editor.store.save_turn("book", "legacy", "请核对欠款", {"plan": {**payload, "dispatched": True}}, None)
+        with patch.object(self.revision, "schedule"):
+            original = await self.revision.start_targeted("book", payload)
+        self.revision.store.update(original["id"], "ready")
+        reopened = RevisionWorkflowV2(Path(self.tmp.name), self, self.worker, None)
+        editor = EditorDesk(self, reopened, self.worker)
+        self.addAsyncCleanup(editor.close)
+        with patch.object(reopened, "schedule") as schedule:
+            self.assertEqual((await editor.dispatch("book", token))["id"], original["id"])
+            self.assertEqual(reopened.store.targeted_request("book", "legacy"), original["id"])
+            schedule.assert_not_called()
+
+    async def test_undispatched_twin_cannot_claim_dispatched_ready_run(self):
+        payload = {"chapters": [2], "note": "检查"}
+        claims = {"kind": "plan", "mode": "targeted", "job": "book", "payload": payload,
+                  "guard": {"sourceVersion": fingerprint(self.rows)}, "expires": int(time.time()) + 3600}
+        for key, dispatched in (("A", False), ("B", True)):
+            self.editor.store.save_turn("book", key, "检查", {"plan": {**payload, "dispatched": dispatched}}, None)
+        with patch.object(self.revision, "schedule"):
+            original = await self.revision.start_targeted("book", payload)
+            self.revision.store.update(original["id"], "ready")
+            first = await self.editor.dispatch("book", self.editor._sign({**claims, "requestId": "A"}))
+            second = await self.editor.dispatch("book", self.editor._sign({**claims, "requestId": "B"}))
+        self.assertNotEqual(first["id"], original["id"])
+        self.assertEqual(second["id"], original["id"])
+        self.assertEqual(self.revision.store.targeted_request("book", "A"), first["id"])
+        self.assertEqual(self.revision.store.targeted_request("book", "B"), original["id"])
+
+    async def test_ambiguous_legacy_dispatched_order_refuses_duplicate(self):
+        payload = {"chapters": [2], "note": "检查"}
+        claims = {"kind": "plan", "mode": "targeted", "job": "book", "payload": payload, "requestId": "legacy",
+                  "guard": {"sourceVersion": fingerprint(self.rows)}, "expires": int(time.time()) + 3600}
+        self.editor.store.save_turn("book", "legacy", "检查", {"plan": {"dispatched": True}}, None)
+        with patch.object(self.revision, "schedule"):
+            for _ in range(2):
+                record = await self.revision.start_targeted("book", payload)
+                self.revision.store.update(record["id"], "ready")
+        with self.assertRaisesRegex(WorkerError, "无法唯一确认"):
+            await self.editor.dispatch("book", self.editor._sign(claims))
+        with closing(self.revision.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM revision_runs").fetchone()[0], 2)
+        token_with_run = self.editor._sign({**claims, "runId": record["id"]})
+        self.assertEqual((await self.editor.dispatch("book", token_with_run))["id"], record["id"])
+
+    async def test_retry_after_missing_dispatch_marker_preserves_single_ready_run(self):
+        payload = {"chapters": [2], "note": "检查欠款"}
+        token = self.editor._sign({"kind": "plan", "mode": "targeted", "job": "book", "payload": payload,
+                                   "requestId": "interrupted", "guard": {"sourceVersion": fingerprint(self.rows)},
+                                   "expires": int(time.time()) + 3600})
+        self.editor.store.save_turn("book", "interrupted", "检查欠款", {"plan": {**payload, "token": token}}, None)
+        with patch.object(self.revision, "schedule"):
+            original = await self.revision.start_targeted("book", payload)
+            self.revision.store.update(original["id"], "ready")
+        with patch.object(self.revision, "schedule") as schedule:
+            with self.assertRaisesRegex(WorkerError, "归属") as error:
+                await self.editor.dispatch("book", token)
+            self.assertEqual(error.exception.status, 409)
+            schedule.assert_not_called()
+        self.assertIsNone(self.revision.store.targeted_request("book", "interrupted"))
+        with closing(self.revision.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT id FROM revision_runs").fetchall(), [(original["id"],)])
+
+    async def test_retry_after_continued_orphan_targeted_run_refuses_duplicate(self):
+        payload = {"chapters": [2], "note": "检查欠款"}
+        claims = {"kind": "plan", "mode": "targeted", "job": "book", "payload": payload,
+                  "requestId": "continued-orphan", "guard": {"sourceVersion": fingerprint(self.rows)},
+                  "expires": int(time.time()) + 3600}
+        token = self.editor._sign(claims)
+        self.editor.store.save_turn("book", "continued-orphan", "检查欠款", {"plan": {**payload, "token": token}}, None)
+        with patch.object(self.revision, "schedule"):
+            original = await self.revision.start_targeted("book", payload)
+            self.revision.store.update(
+                original["id"], "ready",
+                cycleBaseTurn=1, targeted=False,
+                work={"turn": 2, "attempt": 0, "targets": None, "feedback": [], "roundType": "evaluation"},
+                reviewScope="full", affectedChapters=[],
+            )
+        with patch.object(self.revision, "schedule") as schedule:
+            with self.assertRaisesRegex(WorkerError, "归属") as error:
+                await self.editor.dispatch("book", token)
+            self.assertEqual(error.exception.status, 409)
+            schedule.assert_not_called()
+        with closing(self.revision.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT id FROM revision_runs").fetchall(), [(original["id"],)])
+        # Once that continued run is explicitly owned by another dispatched order, a new twin order can dispatch.
+        self.editor.store.save_turn("book", "B-continued", "检查欠款", {"plan": {
+            **payload, "token": self.editor._sign({**claims, "requestId": "B-continued"}),
+            "dispatched": True, "runId": original["id"],
+        }}, None)
+        with patch.object(self.revision, "schedule"):
+            fresh = await self.editor.dispatch("book", self.editor._sign({**claims, "requestId": "A-fresh"}))
+            self.assertNotEqual(fresh["id"], original["id"])
+            self.assertEqual(self.revision.store.targeted_request("book", "A-fresh"), fresh["id"])
+
+    async def test_regular_run_first_repair_does_not_block_undispatched_targeted_order(self):
+        payload = {"chapters": [2], "note": "检查欠款"}
+        source_version = fingerprint(self.rows)
+        claims = {"kind": "plan", "mode": "targeted", "job": "book", "payload": payload,
+                  "requestId": "fresh-targeted", "guard": {"sourceVersion": source_version},
+                  "expires": int(time.time()) + 3600}
+        token = self.editor._sign(claims)
+        self.editor.store.save_turn("book", "fresh-targeted", "检查欠款", {"plan": {**payload, "token": token}}, None)
+        regular_id = "regular-run"
+        self.revision.store.create(regular_id, "book", {
+            "title": "测试书", "chapters": self.rows, "report": {},
+        }, {
+            "id": regular_id, "jobId": "book", "workflowVersion": 2, "isMock": False,
+            "sourceVersion": source_version, "chapterCount": len(self.rows),
+            "candidateTurn": 0, "work": {"turn": 0, "attempt": 0, "targets": None, "feedback": []},
+        }, products=[
+            ("v2-result", 0, {"turn": 0, "candidate": self.rows, "candidateHash": source_version}),
+        ])
+        self.revision.store.update(regular_id, "ready")
+        with patch.object(self.revision, "schedule"):
+            await self.revision.action("book", regular_id, "repair", {"chapters": [2], "note": "检查欠款"})
+            self.revision.store.update(regular_id, "ready")
+            created = await self.editor.dispatch("book", token)
+        self.assertNotEqual(created["id"], regular_id)
+        self.assertEqual(self.revision.store.targeted_request("book", "fresh-targeted"), created["id"])
+
+    async def test_bound_twin_does_not_block_first_dispatch(self):
+        payload = {"chapters": [2], "note": "检查欠款"}
+        claims = {"kind": "plan", "mode": "targeted", "job": "book", "payload": payload,
+                  "guard": {"sourceVersion": fingerprint(self.rows)}, "expires": int(time.time()) + 3600}
+        self.editor.store.save_turn("book", "A", "检查欠款", {"plan": payload}, None)
+        with patch.object(self.revision, "schedule"):
+            original = await self.revision.start_targeted("book", payload, request_id="B")
+            self.revision.store.update(original["id"], "ready")
+            first = await self.editor.dispatch("book", self.editor._sign({**claims, "requestId": "A"}))
+            self.assertNotEqual(first["id"], original["id"])
+            self.assertEqual(self.revision.store.targeted_request("book", "A"), first["id"])
+
+    async def test_dispatched_twin_with_run_id_only_accounts_for_its_own_run(self):
+        payload = {"chapters": [2], "note": "检查欠款"}
+        claims = {"kind": "plan", "mode": "targeted", "job": "book", "payload": payload,
+                  "guard": {"sourceVersion": fingerprint(self.rows)}, "expires": int(time.time()) + 3600}
+        token = self.editor._sign({**claims, "requestId": "A"})
+        self.editor.store.save_turn("book", "A", "检查欠款", {"plan": payload}, None)
+        with patch.object(self.revision, "schedule"):
+            owned = await self.revision.start_targeted("book", payload)
+            self.revision.store.update(owned["id"], "ready")
+            self.editor.store.save_turn("book", "B", "检查欠款", {"plan": {
+                **payload, "token": self.editor._sign({**claims, "requestId": "B"}),
+                "dispatched": True, "runId": owned["id"],
+            }}, None)
+            orphan = await self.revision.start_targeted("book", payload)
+            self.revision.store.update(orphan["id"], "ready")
+        with self.assertRaisesRegex(WorkerError, "归属"):
+            await self.editor.dispatch("book", token)
+        with closing(self.revision.store.connect()) as db:
+            self.assertEqual({key for key, in db.execute("SELECT id FROM revision_runs")}, {owned["id"], orphan["id"]})
+
+    async def test_failed_targeted_initialization_leaves_no_run_request_or_products(self):
+        store = self.revision.store
+        with closing(store.connect()) as db, db:
+            db.execute("""CREATE TRIGGER fail_hotfix BEFORE INSERT ON revision_units
+                          WHEN NEW.kind='v2-hotfix' BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.revision.start_targeted("book", {"chapters": [1], "note": "核对借款金额"}, request_id="request")
+        self.assertIsNone(store.latest("book"))
+        self.assertIsNone(store.targeted_request("book", "request"))
+        with closing(store.connect()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM revision_units").fetchone()[0], 0)
 
     async def test_report_conversation_before_any_revision(self):
         self.worker.replies = iter([
@@ -383,7 +556,10 @@ class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan["mode"], "targeted")
         self.assertEqual(len(plan["chapters"]), 25)
 
-        started = await self.editor.dispatch("book", plan["token"])
+        started, repeated = await asyncio.gather(*(self.editor.dispatch("book", plan["token"]) for _ in range(2)))
+        self.assertEqual(started["id"], repeated["id"])
+        self.revision.store.update(started["id"], "archived")
+        self.assertEqual((await self.editor.dispatch("book", plan["token"]))["id"], started["id"])
         self.assertTrue(started["targeted"])
         self.assertEqual(started["work"]["targets"], list(range(1, 26)))
         self.assertEqual(started["ledgerVersion"], 1)
@@ -445,12 +621,15 @@ class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "c4", "name": "submit_revision_plan",
                  "arguments": {"chapters": [1, 2, 3, 4, 5, 6], "note": "将美国改为西洲、日本改为东岛。"}},
                 {"id": "c5", "name": "search", "arguments": {"version": "current", "queries": ["美国", "日本"]}},
+                {"id": "c6", "name": "submit_revision_plan", "arguments": {"chapters": [1], "note": "不能执行"}},
             ]),
             # Final natural prose reply citing range E1-E3
             {"text": "全书 6 章都核实完了（E1-E3），已按要求准备好定向返修单，点下方确认就会开始改。",
              "toolCalls": [], "assistantMessage": {"role": "assistant", "content": "done", "toolCalls": []}},
         ])
-        with patch.dict(os.environ, {"NOVEL_FORGE_EDITOR_COMPACT_TOKENS": "220"}):
+        with patch.dict(os.environ, {"NOVEL_FORGE_EDITOR_COMPACT_TOKENS": "220"}), patch(
+            "novel_forge.editor_desk.MAX_TOOLS_PER_ROUND", 2
+        ):
             response = await self.editor.chat("book", {"message": "把国家名都虚构化"})
         answer = response["turn"]["answer"]
         self.assertEqual([item["id"] for item in answer["evidence"]], ["E1", "E2", "E3"])
@@ -469,6 +648,9 @@ class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
         final_call_msgs = model_calls[5]["messages"]
         plan_tool_msg = next(m for m in final_call_msgs if m.get("toolCallId") == "c4")
         self.assertTrue(json.loads(plan_tool_msg["content"])["ok"])
+        tools = [msg for msg in final_call_msgs if msg["role"] == "tool"]
+        self.assertEqual([msg["toolCallId"] for msg in tools][-3:], ["c4", "c5", "c6"])
+        self.assertIn("超限未执行", tools[-1]["content"])
 
     async def test_native_tools_unsupported_falls_back_seamlessly_to_simulated_json(self):
         class FallbackFakeWorker(FakeWorker):

@@ -6,6 +6,17 @@ from novel_forge.storage import Store
 
 
 class StoryMemoryTests(unittest.TestCase):
+    def test_ordinary_memory_journals_preserve_grounded_quotes(self):
+        quote = "船夫答应天亮前带姚青渡河。"
+        raw = {"characterStates": {"姚青": {"seen": True, "quote": quote}},
+               "constraints": [{"text": "只在清晨通航", "quote": quote}],
+               "commitments": [{"text": "带姚青渡河", "quote": quote}]}
+        self.store.commit_chapter_facts(self.job["id"], 2, {"memory": raw}, long_memory=True, chapter_text=quote)
+        saved = Store(self.store.directory).get_canonical_facts(self.job["id"])
+        for field in raw:
+            self.assertEqual(saved["factHistory"][0]["delta"]["memory"][field][0]["quote"], quote)
+
+
     def setUp(self):
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
         self.store = Store(self.directory)

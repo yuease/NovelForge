@@ -5,7 +5,7 @@ from bisect import bisect_left, bisect_right
 
 from .chapter_style import _PLACEHOLDERS, find_meta_text
 from .ledger_checks import assess_ledger_delta, ledger_label_aliases
-from .long_memory import drift_id, story_ledger_view
+from .long_memory import drift_id, locate_memory_quote, story_ledger_view
 from .storage import count_chinese_words
 from .text_evidence import locate_quote, normalize_quote
 
@@ -230,15 +230,34 @@ def apply_text_patches(text: str, patches: list[dict], drifts_by_id: dict, *, ch
 def touches_fact_evidence(text, patches, delta):
     """Check existing journal quotes against the accepted raw edit spans."""
     source = normalize_quote(text)
-    spans = [(len(normalize_quote(text[:row["start"]])), len(normalize_quote(text[:row["end"]]))) for row in patches]
+    material = [row for row in patches
+                if normalize_quote(text[row["start"]:row["end"]]) != normalize_quote(row.get("replace") or "")]
+    if not material:
+        return False
+    # Older journals contain fact records without evidence. Their validity after an edit is unknowable.
+    for group in (delta, (delta or {}).get("memory")):
+        if not isinstance(group, dict):
+            continue
+        for key, entries in group.items():
+            if key in ("memory", "version") or not entries:
+                continue
+            if isinstance(entries, dict):
+                entries = entries.values() if key in ("characters", "items", "locations", "characterStates") else [entries]
+            elif not isinstance(entries, list):
+                continue
+            if any(not isinstance(entry, dict) or not isinstance(entry.get("quote"), str) or not entry["quote"].strip()
+                   for entry in entries):
+                return True
+    spans = [(len(normalize_quote(text[:row["start"]])), len(normalize_quote(text[:row["end"]])))
+             for row in material]
 
     def overlaps_evidence(value):
         if isinstance(value, dict):
             quote = value.get("quote")
-            if isinstance(quote, str) and (proof := locate_quote(quote, source)):
+            if isinstance(quote, str) and (proof := locate_memory_quote(quote, source) or locate_quote(quote, source)):
                 for left, right in spans:
-                    offset = source.find(proof, max(0, left - len(proof) + 1), right + len(proof) - 1)
-                    if offset != -1 and _overlaps((left, right), (offset, offset + len(proof))):
+                    # Include both adjacent boundaries: a new qualifier can reverse an intact quote.
+                    if source.find(proof, max(0, left - len(proof)), right + len(proof)) != -1:
                         return True
             return any(overlaps_evidence(item) for item in value.values())
         return isinstance(value, list) and any(overlaps_evidence(item) for item in value)

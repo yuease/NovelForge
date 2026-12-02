@@ -69,6 +69,10 @@ class CandidateRoundsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rounds.detail("book", "run", 0)["report"]["overallSummary"], self.v1[0]["content"])
 
         await self.revisions.action("book", "run", "continue-round", {"turn": 0})
+        # Later changes to the evaluation record cannot rewrite the basis of a started cycle.
+        self.revisions.store.save("run", "candidate-evaluation", "0", {
+            **self.revisions.load("run", "candidate-evaluation", 0), "report": {"overallSummary": "替换后的报告"},
+        })
         snapshot, source = self.revisions.source("run")
         self.assertEqual(snapshot["report"]["overallSummary"], self.v1[0]["content"])
         self.assertEqual(list(source.values()), self.v1)
@@ -84,6 +88,37 @@ class CandidateRoundsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["turn"] for item in history["rounds"]], [0, 1])
         self.assertEqual(history["baseline"]["issues"]["P1"], 1)
         self.assertEqual(self.revisions.store.snapshot("run")["chapters"], self.original)
+
+    async def test_restart_completed_mock_preserves_report_and_uses_real_selection(self):
+        self.worker.release.set()
+        mock = {"provider": "mock", "model": "demo"}
+        await self.rounds.action("book", "run", 0, {"flash": mock, "pro": mock})
+        await self.rounds.tasks[("run", 0)]
+        old = self.rounds.detail("book", "run", 0)
+        self.assertTrue(old["isMock"])
+        real = {"provider": "openai", "model": "real"}
+        await self.rounds.action("book", "run", 0, {"action": "restart", "flash": real, "pro": real})
+        await self.rounds.tasks[("run", 0)]
+        new = self.rounds.detail("book", "run", 0)
+        self.assertFalse(new["isMock"])
+        self.assertEqual(new["selection"]["flash"]["model"], "real")
+        self.assertEqual(new["history"][0]["report"], old["report"])
+        self.assertIsNone(self.worker.evaluations[-1]["checkpoint"])
+
+    async def test_pause_and_restart_serialize_while_old_task_cancels(self):
+        await self.rounds.action("book", "run", 0, {})
+        await self.worker.started.wait()
+        async with self.revisions.lock:
+            pause = asyncio.create_task(self.rounds.action("book", "run", 0, {"action": "pause"}))
+            await asyncio.sleep(0)
+            restart = asyncio.create_task(self.rounds.action("book", "run", 0, {"action": "restart"}))
+            await asyncio.sleep(0)
+            self.assertFalse(self.rounds.tasks[("run", 0)].cancelling())
+        self.assertEqual((await pause)["status"], "paused")
+        self.assertEqual((await restart)["status"], "running")
+        self.worker.release.set()
+        await self.rounds.tasks[("run", 0)]
+        self.assertEqual(self.rounds.detail("book", "run", 0)["status"], "completed")
 
     async def test_continue_requires_completed_evaluation_of_current_candidate(self):
         with self.assertRaisesRegex(WorkerError, "先完成当前候选稿"):

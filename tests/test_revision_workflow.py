@@ -87,6 +87,20 @@ class RevisionApplyReceiptTests(unittest.TestCase):
                                      status="ready", candidateTurn=turn, **({} if legacy else {"candidateHash": candidate_hash}))
         return {"candidateTurn": turn, "candidateHash": candidate_hash}
 
+    def test_stale_actions_and_other_running_run_conflict(self):
+        self.publish(0, "候选内容")
+        self.archive.create("new", self.job, {}, {"workflowVersion": 2})
+        for action in ("repair", "resume", "restore", "decide", "continue-round"):
+            with self.subTest(action=action):
+                response = self.client.post(f"{self.base}/{self.run}/{action}", json={})
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertIn("最新修订", response.text)
+        self.archive.update(self.run, "running")
+        response = self.client.post(f"{self.base}/new/resume", json={})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn("最新修订", response.text)
+        self.assertEqual(self.archive.get("new")["status"], "paused")
+
     def test_non_mock_legacy_candidate_can_apply_with_backfilled_hash(self):
         confirmed = self.publish(0, "旧记录中的真实候选正文", legacy=True)
         revision = self.client.get(self.base).json()["revision"]

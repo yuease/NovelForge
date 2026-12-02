@@ -64,9 +64,48 @@ def ground_blockers(report: dict, chapters: list[dict], *, strict_quote=False) -
     return grounded, downgraded
 
 
-def adjudicate_audit(report: dict, diagnostics: dict, chapters: list[dict]) -> dict:
+def _positive_chapter(value):
+    return type(value) is int and value >= 1
+
+
+def _valid_blocker(row):
+    if not isinstance(row, dict) or not _positive_chapter(row.get("chapterNumber")):
+        return False
+    text_fields = ("category", "severity", "type", "code", "rule", "quote", "description", "message",
+                   "issue", "suggestion", "fixHint", "driftId")
+    if any(not isinstance(row[key], str) for key in text_fields if key in row):
+        return False
+    evidence = row.get("evidence", [])
+    if not isinstance(evidence, (str, list)) or isinstance(evidence, list) and not all(
+        isinstance(item, str) for item in evidence
+    ):
+        return False
+    return any(row.get(key, "").strip() for key in ("message", "quote"))
+
+
+def valid_audit_response(report):
+    if not isinstance(report, dict) or type(report.get("passed")) is not bool:
+        return False
+    if any(not isinstance(report[key], str) for key in ("summary", "consistencySummary") if key in report):
+        return False
+    for key, item_type in (("recommendations", str), ("evidence", dict), ("foreshadowingPayoffs", dict)):
+        rows = report.get(key, [])
+        if not isinstance(rows, list) or not all(isinstance(row, item_type) for row in rows):
+            return False
+    blockers = report.get("blockingIssues", [])
+    if not isinstance(blockers, list) or not all(_valid_blocker(row) for row in blockers):
+        return False
+    chapters = report.get("issueChapters", [])
+    if not isinstance(chapters, list) or not all(_positive_chapter(n) for n in chapters):
+        return False
+    summary = report.get("summary")
+    return bool(blockers or chapters or isinstance(summary, str) and summary.strip()
+                or report["passed"] and "blockingIssues" in report)
+
+
+def adjudicate_audit(report: dict, diagnostics: dict, chapters: list[dict], *, strict_quote=False) -> dict:
     """Require both the model's pass and the absence of grounded hard blockers."""
-    grounded, downgraded = ground_blockers(report, chapters)
+    grounded, downgraded = ground_blockers(report, chapters, strict_quote=strict_quote)
     blockers, seen, local_quotes = [], set(), {}
     for item in [*diagnostics["hardBlockers"], *grounded]:
         key = _finding_key(item)

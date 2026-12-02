@@ -46,6 +46,13 @@ def _utf16_length(value):
     return len(value.encode("utf-16-le", "surrogatepass")) // 2
 
 
+def locate_memory_quote(quote, normalized_source):
+    if not isinstance(quote, str) or _utf16_length(quote) > 500:
+        return None
+    proof = normalize_quote(quote)
+    return proof if _utf16_length(proof) >= 4 and proof in normalized_source else None
+
+
 def _safe_integer(value):
     return (type(value) in (int, float) and - (2**53 - 1) <= value <= 2**53 - 1
             and int(value) == value)
@@ -58,14 +65,10 @@ def empty_long_memory():
 def _normalize_ordinary_memory(raw, chapter, chapter_text):
     if not isinstance(raw, dict) or not isinstance(chapter_text, str):
         return None
-    canonical = _compact_quote(chapter_text)
+    canonical = normalize_quote(chapter_text)
 
     def supported(entry):
-        quote = _record(entry).get("quote")
-        if not isinstance(quote, str) or _utf16_length(quote) > 500:
-            return False
-        quote = _compact_quote(quote)
-        return _utf16_length(quote) >= 4 and quote in canonical
+        return locate_memory_quote(_record(entry).get("quote"), canonical)
 
     delta = {"version": _JOURNAL_VERSION}
     characters = []
@@ -73,7 +76,7 @@ def _normalize_ordinary_memory(raw, chapter, chapter_text):
         name = _clean_text(key, 40)
         if not name or not supported(entry):
             continue
-        state = {"name": name, "seen": entry.get("seen") is True}
+        state = {"name": name, "seen": entry.get("seen") is True, "quote": entry["quote"]}
         for field in _STATE_FIELDS:
             value = _clean_text(entry.get(field), 100)
             if value or (field in entry and entry[field] is None):
@@ -97,7 +100,7 @@ def _normalize_ordinary_memory(raw, chapter, chapter_text):
             status = entry.get("status")
             if not (identifier or text) or (status is not None and status not in choices):
                 continue
-            item = {"id": identifier or f"{kind}-{chapter}-{index}", "isNew": not identifier}
+            item = {"id": identifier or f"{kind}-{chapter}-{index}", "isNew": not identifier, "quote": entry["quote"]}
             if text:
                 item["text"] = text
             if status in choices:

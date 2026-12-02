@@ -302,8 +302,28 @@ def evaluation_source(job, chapters):
     return hashlib.sha256(_js_json([*fields, manuscript]).encode("utf-8")).hexdigest()
 
 
+def _legacy_report_matches(report, chapters):
+    def timestamp(value):
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+    cutoff = timestamp(report.get("evaluatedAt"))
+    return cutoff is not None and report.get("totalChapters") == len(chapters) and all(
+        (updated := timestamp(row.get("updatedAt"))) is not None and updated <= cutoff for row in chapters
+    )
+
+
 def _chapter_range(chapters):
     return f"{chapters[0]['chapterNumber']}-{chapters[-1]['chapterNumber']}"
+
+
+def _chapter_review_label(batch):
+    return f"已复用第 {batch[0]['chapterNumber']}~{batch[-1]['chapterNumber']} 章审校台账与摘要"
 
 
 def _failed_batch(batch):
@@ -312,6 +332,15 @@ def _failed_batch(batch):
 
 def _issue_list(value):
     return isinstance(value, list) and all(isinstance(issue, dict) for issue in value)
+
+
+def _has_chapter_review(chapter):
+    issues = chapter.get("aiIssues")
+    return _issue_list(issues) and all(
+        any(_has_text(issue.get(key)) for key in ("quote", "impact", "suggestion"))
+        and ("chapterNumber" not in issue or _chapter_number(issue) == chapter["chapterNumber"])
+        for issue in issues
+    )
 
 
 def _valid_batch(batch, expected_range):
@@ -516,7 +545,7 @@ async def _checked_review(request, check, label, on_retry, limit_advice, *, stor
                             )
                             break
                         raise
-                    tool_calls = [c for c in (reply.get("toolCalls") or [])[:MAX_EVAL_TOOLS_PER_ROUND]
+                    tool_calls = [c for c in (reply.get("toolCalls") or [])
                                   if isinstance(c, dict)]
                     if not tool_calls:
                         break
@@ -534,11 +563,13 @@ async def _checked_review(request, check, label, on_retry, limit_advice, *, stor
                     messages.append(reply.get("assistantMessage") or {
                         "role": "assistant", "content": reply.get("text") or "", "toolCalls": tool_calls,
                     })
-                    for call in tool_calls:
+                    for index, call in enumerate(tool_calls):
                         name = str(call.get("name") or "")
                         args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
                         sig = _json({"name": name, "args": args})
-                        if sig in seen_calls:
+                        if index >= MAX_EVAL_TOOLS_PER_ROUND:
+                            payload = {"error": "本轮超限未执行"}
+                        elif sig in seen_calls:
                             payload = {"说明": "与前一次完全相同的查证条件，请直接复用前序结果。"}
                         else:
                             payload, _ = await asyncio.to_thread(run_readonly_tool, {"current": book}, "current", name, args)
@@ -651,14 +682,29 @@ def _setting(*values):
     return next((value for value in values if value is not None), None)
 
 
+def _reusable_batch_source(saved, source_hash, ordered):
+    if "batchProvenance" in saved:
+        return saved["batchProvenance"] == "verified" and saved.get("batchSourceHash") == source_hash
+    # Old Pro-only runs could stamp both hashes without ever checking the imported summaries.
+    if saved.get("mode") == "pro_only":
+        return False
+    labels = [*_list(saved.get("flashModels")), *str(_dict(saved.get("models")).get("flash") or "").split("、")]
+    if any(str(label).lower().startswith(("mock-", "mock/")) for label in labels):
+        return False
+    if saved.get("batchSourceHash") not in (None, "", source_hash):
+        return False
+    return saved.get("sourceHash") == source_hash or (
+        saved.get("sourceHash") in (None, "") and _legacy_report_matches(saved, ordered))
+
+
 def _make_checkpoint(job, ordered, options):
     report = _dict(job.get("evaluationReport"))
     source_hash = evaluation_source(job, ordered)
     repairing = options["repair_failed_batches"]
     repair_size = 0
-    if repairing and report.get("mode") in ("full", "flash_only") and report.get("sourceHash") == source_hash and any(
-        _failed_batch(batch) for batch in _list(report.get("batchSummaries"))
-    ):
+    if (repairing and report.get("mode") in ("full", "flash_only") and report.get("sourceHash") == source_hash
+            and _reusable_batch_source(report, source_hash, ordered)
+            and any(_failed_batch(batch) for batch in _list(report.get("batchSummaries")))):
         repair_size = _repair_batch_size(report, ordered)
     if repairing and (not repair_size or job.get("evaluationCheckpoint")):
         raise EvaluationError("当前报告不能补跑失败批次。请继续现有断点，或基于当前正文重新评估。",
@@ -677,19 +723,28 @@ def _make_checkpoint(job, ordered, options):
         force_rescan = previous.get("forceRescan", False)
     else:
         force_rescan = options["force_rescan"] is True
-    reused = any(isinstance(chapter.get("aiIssues"), list) for chapter in ordered) and not force_rescan
-    ranges = [] if mode == "pro_only" else [_chapter_range(ordered[i:i + batch_size]) for i in range(0, len(ordered), batch_size)]
+    groups = [] if mode == "pro_only" else [ordered[i:i + batch_size] for i in range(0, len(ordered), batch_size)]
+    ranges = [_chapter_range(group) for group in groups]
+    reused = {_chapter_range(group) for group in groups
+              if not force_rescan and all(_has_chapter_review(chapter) for chapter in group)}
     total = len(ranges)
     resumable = (same_run and previous.get("batchSize") == batch_size and previous.get("forceRescan") == force_rescan
                  and previous.get("totalBatches") == total and isinstance(previous.get("batchResults"), list))
     if options["resume_evaluation"] and not resumable:
         raise EvaluationError("正文或评估设置已变化，请选择「从头评估」。", "EVALUATION_CHECKPOINT_MISMATCH")
-    if repairing:
+    trusted_batches = resumable and _reusable_batch_source(previous, source_hash, ordered)
+    if mode == "pro_only" and not trusted_batches:
+        report_matches = _reusable_batch_source(report, source_hash, ordered)
+        batches = _list(report.get("batchSummaries")) if report_matches else []
+    elif repairing:
         batches = _reuse_saved_batches(report)
-    elif resumable:
+    elif trusted_batches:
         batches = previous["batchResults"]
-    elif mode == "pro_only" and report.get("sourceHash") in (None, "", source_hash):
-        batches = _list(report.get("batchSummaries"))
+        if mode != "pro_only":
+            # Older checkpoints could synthesize this summary even for missing chapter ledgers.
+            invalid_summaries = {_chapter_review_label(group) for group in groups if _chapter_range(group) not in reused}
+            batches = [batch for batch in batches if isinstance(batch, dict)
+                       and _has_text(batch.get("timelineSummary")) and batch["timelineSummary"] not in invalid_summaries]
     else:
         batches = []
     by_range = {batch["batchRange"]: batch for batch in batches
@@ -697,7 +752,7 @@ def _make_checkpoint(job, ordered, options):
     batches = list(by_range.values()) if mode == "pro_only" else [
         by_range[span] for span in ranges if span in by_range and _valid_batch(by_range[span], span)
     ]
-    pro_review = previous.get("proReview") if resumable and len(batches) >= total else None
+    pro_review = previous.get("proReview") if trusted_batches and len(batches) >= total else None
     pro_review = pro_review if _valid_pro_review(pro_review) else None
     stage = "flash" if len(batches) < total else "finalizing" if mode == "flash_only" or pro_review else "pro"
 
@@ -709,7 +764,7 @@ def _make_checkpoint(job, ordered, options):
     pro_name = options["pro_model"] or last.get("proModel") or ("mock-novel-v1" if pro == "mock" else "gemini-3.1-pro-preview")
     all_mock = (flash == "mock" or mode == "pro_only") and (pro == "mock" or mode == "flash_only")
     if (resumable or repairing) and (
-        stage == "flash" and not reused and flash == "mock"
+        stage == "flash" and flash == "mock" and set(ranges) - reused - {row["batchRange"] for row in batches}
         or stage != "finalizing" and mode != "flash_only" and pro == "mock"
     ):
         raise EvaluationError("请选择真实模型续跑，或从头运行模拟评估。", "EVALUATION_MODEL_MISMATCH")
@@ -722,10 +777,11 @@ def _make_checkpoint(job, ordered, options):
             selection[field] = saved
     models = str(_dict(report.get("models"))["flash"]).split("、") if repairing and batches and isinstance(
         _dict(report.get("models")).get("flash"), str,
-    ) else _list(previous.get("flashModels")) if resumable else []
+    ) else _list(previous.get("flashModels")) if trusted_batches else []
     checkpoint = {
         "version": 1, "sourceHash": source_hash, "mode": mode, "batchSize": batch_size, "totalBatches": total,
         "forceRescan": force_rescan, "stage": stage, "batchResults": batches, "flashModels": models,
+        "batchSourceHash": source_hash, "batchProvenance": "verified",
         "proReview": pro_review, "proUsed": previous.get("proUsed") if pro_review else None,
         "selection": selection, "updatedAt": _now(),
     }
@@ -827,7 +883,7 @@ async def evaluate_candidate(store, job_id, *, chapters, flash, pro, checkpoint=
     size = 10
     ranges = [_chapter_range(chapters[index:index + size]) for index in range(0, len(chapters), size)]
     total = len(ranges)
-    saved = _dict(checkpoint)
+    saved = _dict(checkpoint) if _reusable_batch_source(_dict(checkpoint), source, chapters) else {}
     batches = {batch.get("batchRange"): batch for batch in _list(saved.get("batchResults")) if isinstance(batch, dict)}
     valid = [batches[span] for span in ranges if _valid_batch(batches.get(span), span)]
     pro_review = saved.get("proReview")
@@ -835,6 +891,7 @@ async def evaluate_candidate(store, job_id, *, chapters, flash, pro, checkpoint=
         pro_review = None
     entry = {
         **saved, "version": 1, "sourceHash": source, "mode": "full", "batchSize": size, "totalBatches": total,
+        "batchSourceHash": source, "batchProvenance": "verified",
         "stage": "flash" if len(valid) < total else "finalizing" if pro_review else "pro",
         "batchResults": valid, "flashModels": _list(saved.get("flashModels")), "proReview": pro_review,
         "selection": {
@@ -850,7 +907,7 @@ async def evaluate_candidate(store, job_id, *, chapters, flash, pro, checkpoint=
 
     result = await _complete_evaluation(
         {**job, "totalWords": sum(count_chinese_words(chapter["content"]) for chapter in chapters)}, chapters, entry,
-        update=update, log=None, reused=False, uses_mock=flash_options["provider"] == pro_options["provider"] == "mock",
+        update=update, log=None, reused=set(), uses_mock=flash_options["provider"] == pro_options["provider"] == "mock",
         store=store, client=client,
     )
     return result["evaluationReport"]
@@ -868,11 +925,10 @@ def _signal_hint(signals, start, end):
 
 
 def _chapter_review_batch(batch):
-    first, last = batch[0]["chapterNumber"], batch[-1]["chapterNumber"]
     issues = [{**issue, "chapterNumber": _number(issue.get("chapterNumber") or chapter["chapterNumber"])}
               for chapter in batch for issue in _list(chapter.get("aiIssues")) if isinstance(issue, dict)]
     return {
-        "batchRange": _chapter_range(batch), "timelineSummary": f"已复用第 {first}~{last} 章审校台账与摘要",
+        "batchRange": _chapter_range(batch), "timelineSummary": _chapter_review_label(batch),
         "situationDelta": _excerpt("；".join(f"第{item['chapterNumber']}章: {item.get('summary') or ''}" for item in batch), 220),
         "endingHookSummary": [{"chapterNumber": item["chapterNumber"],
                                "hookType": _excerpt(str(item.get("content") or "").strip().split("\n")[-1], 45)} for item in batch],
@@ -890,7 +946,8 @@ async def _complete_evaluation(job, ordered, checkpoint, *, update, log, reused,
                         "message": f"启动模型评估：{mode}，初审={selection['flashProvider']}/{selection['flashModel']}，"
                                    f"精读={selection['proProvider']}/{selection['proModel']}"})
     if uses_mock:
-        report = _mock_report(job, ordered, signals, mode)
+        report = {**_mock_report(job, ordered, signals, mode), "sourceHash": checkpoint["sourceHash"],
+                  "batchSourceHash": checkpoint["sourceHash"], "batchProvenance": "mock"}
         updated = await update({"evaluationStatus": "completed", "evaluationProgress": "Mock 评估完成", "evaluationReport": report})
         return {"job": updated, "evaluationReport": report}
 
@@ -933,7 +990,8 @@ async def _complete_evaluation(job, ordered, checkpoint, *, update, log, reused,
         batches = [*checkpoint["batchResults"], batch]
         stage = "flash" if len(batches) < checkpoint["totalBatches"] else "finalizing" if mode == "flash_only" else "pro"
         await save_progress(
-            {"batchResults": batches, "stage": stage, "flashModels": list(dict.fromkeys([*checkpoint["flashModels"], label]))},
+            {"batchResults": batches, "stage": stage, "flashModels": list(dict.fromkeys([*checkpoint["flashModels"], label])),
+             "batchProvenance": "mock" if label.startswith("mock/") else checkpoint["batchProvenance"]},
             f"已保存初审第 {len(batches)}/{checkpoint['totalBatches']} 批",
         )
 
@@ -943,7 +1001,7 @@ async def _complete_evaluation(job, ordered, checkpoint, *, update, log, reused,
             span = _chapter_range(batch)
             if span in stored_batches:
                 continue
-            if reused:
+            if span in reused:
                 await save_batch(_chapter_review_batch(batch), "章节审校记录")
                 continue
             start, end = [_chapter_number(chapter) for chapter in (batch[0], batch[-1])]
@@ -961,7 +1019,7 @@ async def _complete_evaluation(job, ordered, checkpoint, *, update, log, reused,
             if offset + batch_size < len(ordered):
                 await asyncio.sleep(0.350)
         if reused:
-            await _notify(on_progress, f"已复用全书 {len(ordered)} 章审校记录，跳过重复初审扫描，直接进入精读汇总...")
+            await _notify(on_progress, f"已复用 {len(reused - stored_batches)} 批章节审校记录。")
 
     batches = sorted(checkpoint["batchResults"], key=lambda batch: _number(batch["batchRange"].split("-")[0]))
     pro_review = checkpoint.get("proReview")
@@ -981,6 +1039,7 @@ async def _complete_evaluation(job, ordered, checkpoint, *, update, log, reused,
     issues = _merge_issues(batches, _list(pro_review.get("aiFlavorIssues")))
     report = {
         "evaluatedAt": _now(), "sourceHash": checkpoint["sourceHash"], "batchSize": batch_size, "mode": mode,
+        "batchSourceHash": checkpoint["batchSourceHash"], "batchProvenance": checkpoint["batchProvenance"],
         "models": {"flash": None if mode == "pro_only" else "、".join(checkpoint["flashModels"]) or None,
                    "pro": None if mode == "flash_only" else checkpoint.get("proUsed")},
         "bookTitle": job.get("title"), "totalChapters": len(ordered), "totalWords": job.get("totalWords", 0),
@@ -1048,7 +1107,7 @@ def _issue_identity(issue):
     return tuple(issue.get(field) for field in ("id", "chapterNumber", "category", "quote"))
 
 
-def _mark_resolved(latest, original_report, addressed, total_words=None):
+def _mark_resolved(latest, original_report, addressed):
     active = _dict(latest.get("evaluationReport"))
     if not active or any(active.get(key) != original_report.get(key) for key in ("evaluatedAt", "sourceHash", "mode")):
         return {}
@@ -1058,7 +1117,7 @@ def _mark_resolved(latest, original_report, addressed, total_words=None):
     ]
     return {"evaluationReport": {
         **active, "aiFlavorIssues": issues, "lastDeAiAt": _now(),
-        "totalWords": latest.get("totalWords", 0) if total_words is None else total_words,
+        "totalWords": latest.get("totalWords", 0),
     }}
 
 
@@ -1073,7 +1132,11 @@ async def de_ai_rewrite_chapters(store, job_id, *, chapter_numbers=None, priorit
     selected_categories = set(categories or [])
     targets = list(dict.fromkeys(_number(value, None) for value in chapter_numbers or []))
     targets = [target for target in targets if target is not None]
+    expected_book_hash = None
     if not targets:
+        expected_book_hash = evaluation_source(job, chapters)
+        if issues and report.get("sourceHash") != expected_book_hash:
+            raise EvaluationError("评估报告与当前正文不一致，请重新评估或手动指定精修章节。", "DE_AI_SOURCE_CHANGED")
         targets = sorted({_chapter_number(issue) for issue in issues
                           if not issue.get("resolved") and issue.get("priority") in selected_priorities
                           and (not selected_categories or issue.get("category") in selected_categories)})
@@ -1100,24 +1163,31 @@ async def de_ai_rewrite_chapters(store, job_id, *, chapter_numbers=None, priorit
         change = await surgical_de_ai_chapter(chapter, issues=chapter_issues, pov=job.get("pov"),
                                               style_guide=job.get("styleGuide"), llm_config=config, store=store, client=client)
         addressed = [_issue_identity(issue) for issue in chapter_issues]
-        evaluation_patch = partial(_mark_resolved, original_report=report, addressed=addressed) if report else None
+        saved_job = None
+
+        def evaluation_patch(latest):
+            nonlocal saved_job
+            saved_job = latest
+            return _mark_resolved(latest, report, addressed)
+
         saved = await _db_write(partial(store.save_chapter, job_id, chapter_number, {
             **chapter, "content": change["content"], "wordCount": change["afterWords"],
             "status": "needs_review" if chapter.get("status") == "needs_review" else "repaired",
             "repairCount": (chapter.get("repairCount") or 0) + 1,
-        }, expected_chapter=chapter, track_author_edit=False, evaluation_patch=evaluation_patch))
+        }, expected_chapter=chapter, track_author_edit=False, evaluation_patch=evaluation_patch if report else None,
+            expected_book=(lambda latest, rows: evaluation_source(latest, rows) == expected_book_hash)
+            if expected_book_hash is not None else None))
         if saved is None:
-            raise EvaluationError(f"第 {chapter_number} 章在精修期间已更新，已保留当前正文。", "DE_AI_SOURCE_CHANGED")
+            raise EvaluationError("作品在精修期间已更新，已保留当前正文。", "DE_AI_SOURCE_CHANGED")
+        if expected_book_hash is not None:
+            by_number[chapter_number] = saved
+            expected_book_hash = evaluation_source(saved_job, by_number.values())
         updated.append({"chapterNumber": chapter_number, "title": saved["title"], "beforeWords": change["beforeWords"],
                         "afterWords": change["afterWords"], "addressedIssues": len(chapter_issues)})
         if provider != "mock":
             await asyncio.sleep(0.300)
-    all_chapters = await asyncio.to_thread(store.get_chapters, job_id)
-    total = sum(chapter.get("wordCount") or count_chinese_words(chapter.get("content") or "") for chapter in all_chapters)
-    result = await _db_write(
-        store.update_job, job_id,
-        lambda latest: {"totalWords": total, **(_mark_resolved(latest, report, (), total_words=total) if updated else {})},
-    )
+    result = await asyncio.to_thread(store.get_job_record, job_id)
+    total = result.get("totalWords", 0)
     descriptions = "、".join(f"第{chapter['chapterNumber']}章" for chapter in updated)
     await _db_write(store.append_job_log, job_id, {
         "level": "info", "stage": "de_ai", "message": f"✨ 完成定点去 AI 味精修：已处理 {descriptions}，当前全书 {total} 字",

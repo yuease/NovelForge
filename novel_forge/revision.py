@@ -121,6 +121,11 @@ class RevisionRuntime:
             raise WorkerError("找不到修订任务。", 404, "REVISION_NOT_FOUND")
         return record
 
+    def other_run_active(self, job_id, run=None):
+        return self.store.has_other_running(job_id, run or "") or any(
+            self.store.get(active)["jobId"] == job_id for active in self.tasks if active != run
+        )
+
     def check_pause(self, run_id):
         if run_id in self.pausing:
             raise asyncio.CancelledError
@@ -148,9 +153,8 @@ class RevisionRuntime:
     async def start(self, job_id, options):
         async with self.lock:
             previous = self.store.latest(job_id)
-            if previous and previous.get("workflowVersion") == 2 and (
-                previous["id"] in self.tasks or previous["status"] in ("paused", "error", "waiting_author", "waiting_source")
-            ):
+            if self.other_run_active(job_id) or (previous and previous.get("workflowVersion") == 2
+                                                 and previous["status"] in ("paused", "error", "waiting_author", "waiting_source")):
                 raise WorkerError("此作品已有修订断点，请继续现有任务或放弃本轮。", 409, "REVISION_IN_PROGRESS")
             current = await asyncio.to_thread(self.manuscripts.job_detail, job_id)
             if not current:
@@ -257,6 +261,7 @@ class RevisionRuntime:
             current_event = (record.get("updatedAt") == event["occurredAt"]
                              if slot == "legacy" else record.get("failureEvent") == slot)
             if (not latest or latest["id"] != run or record["status"] != "error" or run in self.tasks
+                    or self.other_run_active(job_id, run)
                     or record["stage"] != event["stage"] or not current_event):
                 raise WorkerError("修订状态已变化，请查看最新进度。", 409, "REVISION_STATE")
             if record.get("recovery"):
@@ -293,6 +298,10 @@ class RevisionRuntime:
                             "turn": turn, "ledger": ledger, "hash": candidate.get("candidateHash"),
                         } or candidate.get("ledgerVersion") != ledger):
                     raise WorkerError("候选稿或全书口径已更新，请总编重新准备返修单。", 409, "EDITOR_PLAN")
+            if action in ("resume", "decide", "restore", "repair", "continue-round"):
+                latest = self.store.latest(job_id)
+                if latest["id"] != run or self.other_run_active(job_id, run):
+                    raise WorkerError("请先处理本书最新修订任务。", 409, "REVISION_STATE")
             if await self.special_action(job_id, run, action, payload, record):
                 return self.store.get(run)
             if action == "pause" and record["status"] == "paused":
@@ -390,7 +399,7 @@ class RevisionRuntime:
                                     })
                                     break
                                 raise
-                        tool_calls = [c for c in (result.get("toolCalls") or [])[:6] if isinstance(c, dict)]
+                        tool_calls = [c for c in (result.get("toolCalls") or []) if isinstance(c, dict)]
                         if not tool_calls:
                             break
                         if tool_round >= 4:
@@ -408,11 +417,13 @@ class RevisionRuntime:
                         messages.append(result.get("assistantMessage") or {
                             "role": "assistant", "content": result.get("text") or "", "toolCalls": tool_calls,
                         })
-                        for call in tool_calls:
+                        for index, call in enumerate(tool_calls):
                             name = str(call.get("name") or "")
                             args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
                             sig = compact_json({"name": name, "args": args})
-                            if sig in seen_calls:
+                            if index >= 6:
+                                payload = {"error": "本轮超限未执行"}
+                            elif sig in seen_calls:
                                 payload = {"说明": "与前一次完全相同的查证条件，请直接复用前序结果。"}
                             else:
                                 payload = await tool_runner(name, args)

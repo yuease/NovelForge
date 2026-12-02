@@ -56,6 +56,9 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
                                                         "summary": f"进展{number}", "status": "needs_review" if number == 2 else "completed"})
         return job["id"]
 
+    def source_hash(self, job_id):
+        return evaluator.evaluation_source(self.store.get_job_record(job_id), self.store.get_chapters(job_id))
+
     async def client(self, handler):
         return await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
@@ -112,6 +115,10 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["evaluationStatus"], "error")
         self.assertEqual([entry["batchRange"] for entry in saved["evaluationCheckpoint"]["batchResults"]], ["1-3"])
         self.assertFalse(evaluator.is_book_evaluation_running(job_id, store=self.store))
+        # Old engines considered a whole batch reviewed when just one chapter had a ledger.
+        checkpoint = saved["evaluationCheckpoint"]
+        checkpoint["batchResults"].append(evaluator._chapter_review_batch(self.store.get_chapters(job_id)[3:6]))
+        self.store.update_job(job_id, {"evaluationCheckpoint": checkpoint})
         fail = False
         reopened = Store(self.store.directory)
         result = await evaluator.evaluate_book(reopened, job_id, resume_evaluation=True, flash_model="next", client=client)
@@ -225,15 +232,169 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
     async def test_reuses_chapter_review_evidence_without_model_scan(self):
         job_id = self.book(3)
         sample = {"category": "over_explaining", "quote": "钟楼投下逆光", "priority": "P1"}
-        chapter = self.store.get_chapter(job_id, 2)
-        # Existing Node databases can hold chapter-level findings in the JSON payload.
+        chapters = self.store.get_chapters(job_id)
         with self.store._write() as db:
-            self.store._write_chapter(db, job_id, {**chapter, "aiIssues": [sample]})
+            for chapter in chapters:
+                self.store._write_chapter(db, job_id, {**chapter, "aiIssues": [sample] if chapter["chapterNumber"] == 2 else []})
         client = await self.client(lambda _: self.fail("the saved chapter review should be reused"))
         result = await evaluator.evaluate_book(self.store, job_id, mode="flash_only", client=client)
         report = result["evaluationReport"]
         self.assertEqual(report["models"]["flash"], "章节审校记录")
         self.assertEqual([(row["chapterNumber"], row["quote"]) for row in report["aiFlavorIssues"]], [(2, sample["quote"])])
+
+    async def test_flash_scans_only_incomplete_or_malformed_chapter_ledger_batches(self):
+        job_id = self.book(9)
+        chapters = self.store.get_chapters(job_id)
+        with self.store._write() as db:
+            for row in chapters:
+                n = row["chapterNumber"]
+                if n != 5:
+                    self.store._write_chapter(db, job_id, {**row, "aiIssues": ["bad"] if n == 8 else []})
+        scanned = []
+        def handle(request):
+            span = _request(request)[2]
+            scanned.append(span)
+            return reply(_batch(span))
+        result = await evaluator.evaluate_book(self.store, job_id, mode="flash_only", batch_size=3,
+                                               client=await self.client(handle))
+        self.assertEqual(scanned, ["4-6", "7-9"])
+        self.assertIn("复用", result["evaluationReport"]["batchSummaries"][0]["timelineSummary"])
+
+    async def test_automatic_de_ai_rejects_stale_report_before_writing(self):
+        job_id = self.book(3, provider="mock")
+        report = {"sourceHash": self.source_hash(job_id), "aiFlavorIssues": [{"chapterNumber": 1, "priority": "P1"}]}
+        self.store.update_job(job_id, {"evaluationReport": report})
+        self.store.save_chapter(job_id, 3, {"content": "作者改动了远章"})
+        before = self.store.get_chapters(job_id)
+        with self.assertRaises(evaluator.EvaluationError) as caught:
+            await evaluator.de_ai_rewrite_chapters(self.store, job_id)
+        self.assertEqual(caught.exception.code, "DE_AI_SOURCE_CHANGED")
+        self.assertEqual(self.store.get_chapters(job_id), before)
+
+    async def test_auto_rewrite_rejects_concurrent_remote_edit_in_write_transaction(self):
+        job_id = self.book(3)
+        chapter = self.store.get_chapter(job_id, 1)
+        report = {"sourceHash": self.source_hash(job_id), "aiFlavorIssues": [{"chapterNumber": 1, "priority": "P1"}]}
+        self.store.update_job(job_id, {"evaluationReport": report})
+        def concurrent_edit(_):
+            self.store.save_chapter(job_id, 3, {"content": "作者改了第三章。"})
+            return reply(_CHAPTER.replace("钟楼", "灯塔") * 12)
+        with self.assertRaises(evaluator.EvaluationError) as caught:
+            await evaluator.de_ai_rewrite_chapters(self.store, job_id, client=await self.client(concurrent_edit))
+        self.assertEqual(caught.exception.code, "DE_AI_SOURCE_CHANGED")
+        self.assertEqual(self.store.get_chapter(job_id, 1), chapter)
+        self.assertEqual(self.store.get_job_record(job_id)["evaluationReport"], report)
+
+    async def test_auto_rewrite_advances_hash_only_for_own_committed_chapters(self):
+        job_id = self.book(3, provider="mock")
+        for number in (1, 2):
+            self.store.save_chapter(job_id, number, {"content": "不仅如此，" + _CHAPTER * 12})
+        report = {"sourceHash": self.source_hash(job_id), "aiFlavorIssues": [
+            {"chapterNumber": n, "priority": "P1"} for n in (1, 2)]}
+        self.store.update_job(job_id, {"evaluationReport": report})
+        result = await evaluator.de_ai_rewrite_chapters(self.store, job_id)
+        self.assertEqual([row["chapterNumber"] for row in result["updatedChapters"]], [1, 2])
+        self.assertTrue(all(issue["resolved"] for issue in result["evaluationReport"]["aiFlavorIssues"]))
+
+    async def test_resumed_pro_only_revalidates_unproven_batches_and_pro_review(self):
+        job_id = self.book(3)
+        stale = {**_batch("1-3"), "timelineSummary": "过期的旧稿摘要"}
+        for provenance, date, expected in (({}, "2000", []), ({"batchSourceHash": "obsolete"}, "2099", [_batch("1-3")])):
+            with self.subTest(provenance=provenance):
+                self.store.update_job(job_id, {
+                    "evaluationReport": {"evaluatedAt": date + "-01-01T00:00:00Z", "totalChapters": 3,
+                                         "batchSummaries": [_batch("1-3")]},
+                    "evaluationCheckpoint": {"version": 1, "sourceHash": self.source_hash(job_id), "mode": "pro_only",
+                                            "batchSize": 10, "totalBatches": 0, "forceRescan": False,
+                                            "batchResults": [stale], "proReview": _verdict(), **provenance}})
+                prompts = []
+                def verdict(request):
+                    prompts.append(_request(request)[-1])
+                    return reply(_verdict())
+                result = await evaluator.evaluate_book(self.store, job_id, resume_evaluation=True,
+                                                       client=await self.client(verdict))
+                self.assertEqual(len(prompts), 1)
+                self.assertNotIn(stale["timelineSummary"], prompts[0])
+                summaries = result["evaluationReport"]["batchSummaries"]
+                self.assertEqual([row["timelineSummary"] for row in summaries], [row["timelineSummary"] for row in expected])
+
+    async def test_legacy_pro_only_stamped_hash_cannot_attest_batches(self):
+        job_id = self.book(3)
+        source = self.source_hash(job_id)
+        stale = {**_batch("1-3"), "timelineSummary": "过期初审记录"}
+        report = {"sourceHash": source, "mode": "pro_only", "batchSummaries": [stale]}
+        checkpoint = {"version": 1, "sourceHash": source, "batchSourceHash": source, "mode": "pro_only",
+                      "batchSize": 10, "totalBatches": 0, "forceRescan": False, "batchResults": [stale],
+                      "proReview": _verdict()}
+        for saved in (None, checkpoint):
+            with self.subTest(resuming=bool(saved)):
+                self.store.update_job(job_id, {"evaluationReport": report, "evaluationCheckpoint": saved})
+                prompts = []
+                def verify(request):
+                    prompts.append(_request(request)[-1])
+                    return reply(_verdict())
+                result = await evaluator.evaluate_book(self.store, job_id, mode="pro_only", client=await self.client(verify))
+                self.assertEqual(len(prompts), 1)
+                self.assertNotIn(stale["timelineSummary"], prompts[0])
+                self.assertEqual(result["evaluationReport"]["batchSummaries"], [])
+
+    async def test_real_pro_only_excludes_mock_report_batches(self):
+        job_id = self.book(3)
+        mock = (await evaluator.evaluate_book(self.store, job_id, provider="mock"))["evaluationReport"]
+        self.assertEqual(mock["batchProvenance"], "mock")
+        def verify(request):
+            self.assertNotIn(mock["batchSummaries"][0]["timelineSummary"], _request(request)[-1])
+            return reply(_verdict())
+        for report in (mock, {k: v for k, v in mock.items() if k not in ("batchProvenance", "batchSourceHash")}):
+            with self.subTest(legacy="batchProvenance" not in report):
+                self.store.update_job(job_id, {"evaluationReport": report})
+                result = await evaluator.evaluate_book(self.store, job_id, mode="pro_only", client=await self.client(verify))
+                self.assertEqual(result["evaluationReport"]["batchSummaries"], [])
+
+    async def test_verified_batches_survive_pro_only_report_and_resume(self):
+        job_id = self.book(3)
+        source = self.source_hash(job_id)
+        flash = await evaluator.evaluate_book(self.store, job_id, mode="flash_only",
+                                              client=await self.client(lambda _: reply(_batch("1-3"))))
+        client = await self.client(lambda _: reply(_verdict()))
+        for _ in range(2):
+            pro = await evaluator.evaluate_book(self.store, job_id, mode="pro_only", client=client)
+            self.assertEqual(pro["evaluationReport"]["batchSummaries"], flash["evaluationReport"]["batchSummaries"])
+            self.assertEqual(pro["evaluationReport"]["batchSourceHash"], source)
+        checkpoint = {"version": 1, "sourceHash": source, "batchSourceHash": source, "batchProvenance": "verified",
+                      "mode": "pro_only", "batchSize": 10, "totalBatches": 0, "forceRescan": False,
+                      "batchResults": [_batch("1-3")], "proReview": _verdict()}
+        self.store.update_job(job_id, {"evaluationCheckpoint": checkpoint, "evaluationReport": None})
+        resumed = await evaluator.evaluate_book(self.store, job_id, resume_evaluation=True,
+                                                client=await self.client(lambda _: self.fail("unexpected Pro rerun")))
+        self.assertEqual(resumed["evaluationReport"]["batchSummaries"], flash["evaluationReport"]["batchSummaries"])
+
+    async def test_rewrite_summary_preserves_report_replaced_after_last_save(self):
+        job_id = self.book(1, provider="mock")
+        report = {"sourceHash": self.source_hash(job_id), "aiFlavorIssues": [{"chapterNumber": 1, "priority": "P1"}]}
+        self.store.update_job(job_id, {"evaluationReport": report})
+        new_report = {**report, "overallSummary": "并发评估的结果"}
+        save = self.store.save_chapter
+        def replace_after_save(*args, **kwargs):
+            saved = save(*args, **kwargs)
+            self.store.update_job(job_id, {"evaluationReport": new_report})
+            return saved
+        with patch.object(self.store, "save_chapter", side_effect=replace_after_save):
+            result = await evaluator.de_ai_rewrite_chapters(self.store, job_id)
+        self.assertEqual(result["evaluationReport"], new_report)
+        self.assertEqual(self.store.get_job_record(job_id)["evaluationReport"], new_report)
+
+    async def test_pro_only_legacy_reuse_requires_chapter_count_and_timestamps(self):
+        job_id = self.book(3)
+        base = {"evaluatedAt": "2099-01-01T00:00:00Z", "totalChapters": 3,
+                "batchSummaries": [_batch("1-3")]}
+        client = await self.client(lambda _: reply(_verdict()))
+        for change, expected in (({}, 1), ({"sourceHash": ""}, 1), ({"totalChapters": 4}, 0),
+                                 ({"evaluatedAt": "2000-01-01T00:00:00Z"}, 0), ({"evaluatedAt": "?"}, 0)):
+            with self.subTest(change=change):
+                self.store.update_job(job_id, {"evaluationReport": {**base, **change}})
+                result = await evaluator.evaluate_book(self.store, job_id, mode="pro_only", client=client)
+                self.assertEqual(len(result["evaluationReport"]["batchSummaries"]), expected)
 
     async def test_mock_and_surgical_rewrite_protects_short_output_and_facts(self):
         job_id = self.book(2, provider="mock")
@@ -243,7 +404,7 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         self.store.save_chapter(job_id, 2, {"title": "第2章 另一处", "content": before, "status": "needs_review"},
                                 track_author_edit=False)
         report = result["evaluationReport"]
-        self.store.update_job(job_id, {"evaluationReport": {**report, "aiFlavorIssues": [{
+        self.store.update_job(job_id, {"evaluationReport": {**report, "sourceHash": self.source_hash(job_id), "aiFlavorIssues": [{
             "id": "p1", "chapterNumber": 2, "priority": "P1", "category": "formulaic_reaction", "quote": "不仅如此，", "resolved": False,
         }]}})
         rewrite = await evaluator.de_ai_rewrite_chapters(self.store, job_id)
@@ -264,7 +425,8 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_surgical_rewrite_conflict_at_save_keeps_author_edit_and_open_issue(self):
         job_id = self.book(1, provider="mock")
-        report = {"aiFlavorIssues": [{"id": "i1", "chapterNumber": 1, "priority": "P1", "resolved": False}]}
+        report = {"sourceHash": self.source_hash(job_id),
+                  "aiFlavorIssues": [{"id": "i1", "chapterNumber": 1, "priority": "P1", "resolved": False}]}
         self.store.update_job(job_id, {"evaluationReport": report})
         save = self.store.save_chapter
 
@@ -282,7 +444,8 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
     async def test_surgical_rewrite_and_report_resolution_roll_back_together(self):
         job_id = self.book(1, provider="mock")
         before = self.store.save_chapter(job_id, 1, {"content": "不仅如此，" + _CHAPTER * 12})
-        report = {"aiFlavorIssues": [{"id": "i1", "chapterNumber": 1, "priority": "P1", "resolved": False}]}
+        report = {"sourceHash": self.source_hash(job_id),
+                  "aiFlavorIssues": [{"id": "i1", "chapterNumber": 1, "priority": "P1", "resolved": False}]}
         self.store.update_job(job_id, {"evaluationReport": report})
         with patch.object(evaluator, "_mark_resolved", side_effect=RuntimeError("report write failed")):
             with self.assertRaisesRegex(RuntimeError, "report write failed"):
@@ -293,6 +456,7 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
     async def test_surgical_partial_failure_preserves_prior_completed_issue_resolution(self):
         job_id = self.book(2)
         self.store.update_job(job_id, {"evaluationReport": {"evaluatedAt": "2026-11-21T00:00:00Z", "mode": "full",
+            "sourceHash": self.source_hash(job_id),
             "aiFlavorIssues": [{"id": f"i{number}", "chapterNumber": number, "priority": "P1", "quote": "钟楼"}
                                for number in range(1, 3)]}})
         original = self.store.get_chapter(job_id, 2)
@@ -365,6 +529,8 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
                              "function": {"name": "search_manuscript", "arguments": json.dumps({"query": "银色旧怀表"})}},
                             {"id": "ev_c2", "type": "function",
                              "function": {"name": "read_chapter", "arguments": json.dumps({"chapter": 1})}},
+                            {"id": "ev_c3", "type": "function",
+                             "function": {"name": "read_chapter", "arguments": json.dumps({"chapter": 2})}},
                         ],
                     },
                     "finish_reason": "tool_calls",
@@ -373,6 +539,8 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
                 seen_tool_calls.append(("5-8", tool_msgs))
                 self.assertIn("银色旧怀表", tool_msgs[0]["content"])
                 self.assertIn("第1章 线索", tool_msgs[1]["content"])
+                self.assertEqual([msg["tool_call_id"] for msg in tool_msgs], ["ev_c1", "ev_c2", "ev_c3"])
+                self.assertIn("超限未执行", tool_msgs[2]["content"])
                 return reply(_batch(span, []))
             if span == "pro" and not tool_msgs:
                 return httpx.Response(200, json={"choices": [{
@@ -391,8 +559,9 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
                 return reply(_verdict())
             return reply(_batch(span, []))
 
-        result = await evaluator.evaluate_book(self.store, job_id, batch_size=4, flash_model="f", pro_model="p",
-                                               client=await self.client(handle_with_tools))
+        with patch.object(evaluator, "MAX_EVAL_TOOLS_PER_ROUND", 2):
+            result = await evaluator.evaluate_book(self.store, job_id, batch_size=4, flash_model="f", pro_model="p",
+                                                   client=await self.client(handle_with_tools))
         self.assertEqual([tag for tag, _ in seen_tool_calls], ["5-8", "pro"])
         self.assertEqual(result["evaluationReport"]["totalChapters"], 14)
 

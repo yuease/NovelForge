@@ -25,8 +25,8 @@ from .revision_checks import (
     phrase_counts, required_list, risk, string, validate_audit, windows,
 )
 from .revision_v2_checks import (
-    MAX_DEFERRED_IDS, aggregate_chapter_checks, assessed_issues, chapter_checks, digest, distinct_findings,
-    edit_patches, exact_passage, financial_text,
+    MAX_DEFERRED_IDS, aggregate_chapter_checks, assessed_issues, chapter_checks, confirmed_validation_patches, digest, distinct_findings,
+    edit_patches, exact_passage, financial_text, independent_patch_id,
     hard_review, ledger_entry_id, located_evidence, merge_semantic_delta, metrics, preflight, protected_ledger, recheck_repairs,
     related_chapters, remaining_findings, repair_feedback, scope, validated_decision_batch, validated_ledger_core,
     validated_plan, verified_repair,
@@ -112,10 +112,11 @@ PATCH = """
 所有锚点基于输入里的同一版本。短替换用 mode=exact 及 before；长段落用 mode=range 及 startAnchor、endAnchor。
 长区间首尾分别唯一、按先后顺序，替换包含两端，不能跨章或跨字段。补丁不能重叠。
 返回 {"patches":[{"chapter":1,"field":"title|content","mode":"exact|range","before":"短原文",
-"startAnchor":"唯一开头","endAnchor":"唯一结尾","after":"替换稿","issueIds":["R001"],"reason":"改法"}],
+"startAnchor":"唯一开头","endAnchor":"唯一结尾","after":"替换稿","issueIds":["R001"],"repairIds":[],"reason":"改法"}],
 "coverage":[{"id":"R001","outcome":"patched|already_met|needs_review","reason":"依据","chapter":1,"quote":"连续原文"}]}。
 每条 requiredIssues 都给出 coverage。patched 需要有对应补丁；already_met 需要可核验原文。
 patches[].issueIds 与 coverage[].id 仅填写本批 requiredIssues 中的编号；仅对应 feedback/repair（如 RF-xxx）或 ledger.rules（如 L-xxx）的补丁，issueIds 留空数组 []。
+patches[].repairIds 填写本条补丁对应的 feedback[].repair.id（RF 编号），仅限相同目标章及字段，无关联时填 []。
 判断无需改正文但无法引用具体原句时，使用 needs_review 并说明原因，交给独立终审核对。
 ledger.issues 中带章号的编号仅用于该章。全书统一项命中时先读该章语境，合规用法可以保留并解释。
 需要压缩节奏时，优先合并重复的动作、场面或解释。保留读者理解人物选择、后果与风险所需的精确信息。
@@ -132,7 +133,7 @@ finding 自带的 chapter 与 quote 是当前候选稿中唯一匹配的待改�
 affectedChapters 仅填本次已给出上下文的实质关联章节。没有证据或改动须作者定口径时，
 保留审校意见，requiresDecision=true，不猜测事实，不为文风口味制造硬伤。
 若输入有 repairChecks，为每条返回 repairChecks:[{id,status:"fixed|open",reason,chapter,field,quote}]。
-标 fixed 须在修订后的目标章节给出能证明修正的准确引文；关系仍矛盾或仅改了无关文字时标 open。
+标 fixed 须在目标章、目标字段给出覆盖实际改动的准确引文；关系仍矛盾或仅改了无关文字时标 open。
 """
 
 SEMANTIC = VERIFIER + """
@@ -142,6 +143,8 @@ SEMANTIC = VERIFIER + """
 outcomes 必须覆盖输入顶层 issues[].id 的全部编号，每个编号只返回一项。逐字保留 @章号 后缀。
 每个编号都有自己的核验章节。fixed 引文须出现在该章的候选稿；
 引用标题时返回 field=title。检索项有合法用法时可判 not_applicable，并说明该章语境。
+validationChecks 是以前锚定失败的独立补丁。请以当前候选稿逐项复核，仅在已解决时返回
+validationReviews:[{id,status:"fixed",chapter,field,quote,reason}]，每个编号只回复一次，引文须唯一且展示目标位置的实际改文，删句时引用删后接缝。
 editorCoverage 是编辑留下的待核验理由，请结合原稿、候选稿和台账独立判断。
 如事项只涉及总纲文档，本章正文无需修改，可说明理由；尚无法确认时返回 open。
 回看压缩前后是否去掉重复桥段并改善推进，同时保留因果、决策条件与后果。大幅压缩属于复核线索。
@@ -284,8 +287,10 @@ class RevisionWorkflowV2(RevisionRuntime):
         turn = self.store.get(run).get("cycleBaseTurn")
         if turn is not None:
             candidate = self.load(run, "v2-result", turn)
-            assessment = self.load(run, ROUND_KIND, turn)
-            snapshot = {**snapshot, "chapters": candidate["candidate"], "report": assessment["report"]}
+            report = self.load(run, "v2-cycle-report", turn)
+            if report is None:
+                report = self.load(run, ROUND_KIND, turn)["report"]
+            snapshot = {**snapshot, "chapters": candidate["candidate"], "report": report}
         restored = self.load(run, "v2-restored", "all" if turn is None else f"cycle-{turn}") or {}
         rows = [{**row, **{field: entry["text"] for field, entry in restored.get(str(row["chapterNumber"]), {}).items()}}
                 for row in snapshot["chapters"]]
@@ -298,7 +303,8 @@ class RevisionWorkflowV2(RevisionRuntime):
         run = state["run_id"]
         record = self.store.get(run)
         saved = self.load(run, "v2-map")
-        if saved is not None and saved.get("cycleBaseTurn") == record.get("cycleBaseTurn"):
+        if (saved is not None and saved.get("cycleBaseTurn") == record.get("cycleBaseTurn")
+                and saved.get("sourceEpoch", 0) == record.get("sourceEpoch", 0)):
             return {}
         self.phase(run, "prepare", 1)
         snapshot, original = self.source(run)
@@ -321,7 +327,7 @@ class RevisionWorkflowV2(RevisionRuntime):
             if group:
                 slices.append({**volume, "chapters": group})
         mapping = {
-            "cycleBaseTurn": record.get("cycleBaseTurn"),
+            "cycleBaseTurn": record.get("cycleBaseTurn"), "sourceEpoch": record.get("sourceEpoch", 0),
             "volumes": volume_list, "audit": windows(slices, original, max_chars=36_000, max_chapters=7),
             "edit": windows(slices, original, max_chars=15_000, max_chapters=3),
             "blind": broken_ranges(snapshot["report"], original), "preflight": check,
@@ -390,11 +396,15 @@ class RevisionWorkflowV2(RevisionRuntime):
     async def audit_v2(self, state):
         run = state["run_id"]
         record = self.store.get(run)
-        if record.get("targeted") and self.load(run, "v2-audit-summary") is not None:
-            return {}
         snapshot, original = self.source(run)
         mapping = self.load(run, "v2-map")
-        defects = preflight(list(original.values()), mapping["volumes"])["defects"]
+        defects = mapping["preflight"]["defects"]
+        if record.get("targeted") and record.get("cycleBaseTurn") is None:
+            summary = self.load(run, "v2-audit-summary")
+            if summary is not None:
+                self.commit(run, products=[("v2-audit-summary", "all", {**summary, "defects": defects})],
+                            sourceDefects=defects)
+                return {}
         blocked = {item["chapter"] for item in defects}
         issues = assessed_issues(snapshot["report"], original)
         entries = [(unit["id"], {
@@ -545,8 +555,15 @@ class RevisionWorkflowV2(RevisionRuntime):
 
         author_amendments = list((old or {}).get("authorAmendments", []))
         if intent and intent.get("after"):
-            author_amendments = [item for item in author_amendments
-                                 if item["after"] != intent["before"] or not set(item["chapters"]).intersection(intent["chapters"])]
+            remaining = []
+            changed = set(intent["chapters"])
+            all_chapters = source[1].keys()
+            for item in author_amendments:
+                if item["after"] != intent["before"]:
+                    remaining.append(item)
+                elif chapters := sorted(set(item["chapters"] or all_chapters) - changed):
+                    remaining.append({**item, "chapters": chapters})
+            author_amendments = remaining
             author_amendments.append(intent)
         ledger["authorAmendments"] = author_amendments
         version = record.get("ledgerVersion", 0) + 1
@@ -556,7 +573,13 @@ class RevisionWorkflowV2(RevisionRuntime):
         if old:
             _, original = source
             work = record["work"]
-            impacted = {n for n in original if digest(scope(old, [n])) != digest(scope(ledger, [n]))}
+            def chapter_scope(plan, n):
+                selected = scope(plan, [n])
+                # Membership was already filtered for n. A scope change elsewhere need not send n back to the editor.
+                selected["authorAmendments"] = [{**item, "chapters": [n]} for item in selected["authorAmendments"]]
+                return selected
+
+            impacted = {n for n in original if chapter_scope(old, n) != chapter_scope(ledger, n)}
             impacted.update(intent.get("chapters", []) if intent else [])
             if work["targets"] is not None:
                 work = {**work, "targets": sorted(set(work["targets"]) | impacted)}
@@ -636,11 +659,13 @@ class RevisionWorkflowV2(RevisionRuntime):
                 row["id"] for row in (*value["ledger"]["rules"], *value["ledger"]["checks"])
                 if isinstance(row, dict) and isinstance(row.get("id"), str)
             }
+            repairs = {}
             for fb in value["feedback"]:
                 repair = fb.get("repair") if isinstance(fb, dict) else None
                 if isinstance(repair, dict):
                     if isinstance(repair.get("id"), str):
                         aux_ids.add(repair["id"])
+                        repairs[repair["id"]] = repair["target"]
                     for basis in repair.get("basis") or ():
                         if isinstance(basis, dict) and isinstance(basis.get("ruleId"), str):
                             aux_ids.add(basis["ruleId"])
@@ -649,7 +674,7 @@ class RevisionWorkflowV2(RevisionRuntime):
                 accepted = edit_patches(
                     {"patches": [], "coverage": []} if record["isMock"] else result, base, allowed,
                     value["requiredIssues"], allow_deferred=allow_deferred,
-                    protected_chapters=protected, protected_ids=protected_ids, known_aux_ids=aux_ids,
+                    protected_chapters=protected, protected_ids=protected_ids, known_aux_ids=aux_ids, repairs=repairs,
                 )
                 if accepted.get("deferred"):
                     issue_keys = {item["id"]: issue_fingerprint(item) for item in value["ledger"]["issues"]}
@@ -715,6 +740,19 @@ class RevisionWorkflowV2(RevisionRuntime):
         work = record["work"]
         prior_repairs = work.get("repairChecks", [])
         author_answers = record.get("authorAnswers", {})
+        parent = record.get("candidateTurn")
+        previous = self.load(run, "v2-result", parent) if parent is not None else {}
+        pending_patches = [row for row in (previous or {}).get("validationPending", []) if row["stage"] == "edit"]
+        pending_patches.extend((previous or {}).get("confirmedValidation", []))
+        for attempt in range(work["attempt"]):
+            pending_patches.extend(self.load(run, "v2-validation-edit", f"v2-edit-{work['turn']}-{attempt}") or [])
+        checks = {independent_patch_id(row): row for row in pending_patches if not row.get("issueIds")}
+        # Old receipts lack the proposed replacement. Only a change since this edit's
+        # input candidate can provide fresh evidence for them.
+        repair_base = {row["chapterNumber"]: row for row in (self.load(run, "v2-base") or [])} if checks or prior_repairs else {}
+        for key, row in checks.items():
+            if "proposedText" not in row or "sourceText" not in row:
+                checks[key] = {**row, "sourceText": repair_base.get(row["chapter"], {}).get(row["field"])}
         editor_coverage = {}
         for attempt in range(work["attempt"] + 1):
             editor_coverage.update(self.load(run, "v2-coverage", f"v2-edit-{work['turn']}-{attempt}") or {})
@@ -734,7 +772,7 @@ class RevisionWorkflowV2(RevisionRuntime):
             ]
             return selected
 
-        targeted_mode = bool(record.get("targeted"))
+        targeted_mode = record.get("targeted") and record.get("cycleBaseTurn") is None
         targeted_directive = self.load(run, "v2-hotfix", work["turn"]) if targeted_mode else None
         review_scope_set = (
             set(state.get("affected_chapters") or work.get("targets") or [])
@@ -757,6 +795,14 @@ class RevisionWorkflowV2(RevisionRuntime):
                                      **({"note": item["reviewNote"]} if "reviewNote" in item else {})})
             neighbors = [n for n in (numbers[0] - 1, numbers[-1] + 1) if n in candidate]
             scoped_repairs = [item for item in prior_repairs if item["chapter"] in numbers]
+            validation_checks = [
+                {**{k: v for k, v in row.items() if k != "sourceText"}, "id": key,
+                 "baselineHash": digest(row["sourceText"])}
+                for key, row in checks.items() if row["chapter"] in numbers
+                and (work["targets"] is None or row["chapter"] in state["affected_chapters"])
+                and ("proposedText" in row or row["sourceText"] is not None
+                     and row["sourceText"] != candidate[row["chapter"]][row["field"]])
+            ]
             linked = sorted({n for item in scoped_repairs for n in item["repair"]["affectedChapters"]} - set(numbers))
             entries.append((f"batch:{unit['id']}", {
                 "book": snapshot["title"], "style": snapshot.get("styleGuide"),
@@ -771,6 +817,9 @@ class RevisionWorkflowV2(RevisionRuntime):
                                     if n not in numbers},
                 "neighborVersions": {n: candidate_hashes[n] for n in neighbors},
                 "repairChecks": scoped_repairs,
+                **({"repairProofSchema": 2} if scoped_repairs else {}),
+                **({"validationChecks": validation_checks, "validationTurn": work["turn"], "validationSchema": 3}
+                   if validation_checks else {}),
                 "repairLinks": review_links(numbers),
                 "repairContext": {n: {
                     "title": candidate[n]["title"], "opening": candidate[n]["content"][:1200],
@@ -792,8 +841,13 @@ class RevisionWorkflowV2(RevisionRuntime):
                 "ending": candidate[n]["content"][-1500:], "opening": candidate[n + 1]["content"][:1500],
             }))
 
-        # A changed chapter, neighbor excerpt or rule changes the corresponding
-        # request digest. Compatible semantic receipts are reused across rounds.
+        tool_capable = (not record["isMock"] and os.getenv("NOVEL_FORGE_VERIFIER_TOOLS", "1") != "0"
+                        and getattr(self.worker, "supports_native_tools", False))
+        if tool_capable:
+            versions = {"candidate": digest(candidate_hashes), "original": fingerprint(list(original.values()))}
+            for _, value in entries:
+                if len(candidate) > len(value["numbers"]):
+                    value["toolBookVersions"] = versions
         self.commit(run, record=record, reviewScope=state["review_scope"], affectedChapters=state["affected_chapters"])
 
         async def verify(slot, value):
@@ -815,7 +869,8 @@ class RevisionWorkflowV2(RevisionRuntime):
                                              priority if priority in ("P0", "P1", "P2") else "P1", origin))
                     else:
                         findings.extend(reviewed_findings({"findings": [item]}, candidate, allowed, origin))
-                unresolved, reviews = recheck_repairs(result, value.get("repairChecks", []), candidate, visible, value["ledger"])
+                unresolved, reviews = recheck_repairs(result, value.get("repairChecks", []), candidate, visible,
+                                                     value["ledger"], repair_base)
                 concerns = []
                 for item in required_list({"items": result.get("ledgerConcerns", [])}, "items"):
                     evidence = audited_evidence(item, original, allowed)
@@ -851,15 +906,16 @@ class RevisionWorkflowV2(RevisionRuntime):
                                  "reason": "独立终审未返回该项裁决，保留为待复核。"}
                                 for key in exc.details["missingOutcomeIds"]
                             ]
-                return {"findings": [*findings, *unresolved], "outcomes": outcomes, "concerns": concerns, "reviews": reviews,
+                requested = [{**checks[row["id"]], "id": row["id"]} for row in value.get("validationChecks", [])]
+                confirmed = confirmed_validation_patches(result, requested, candidate, repair_base)
+                replies = result.get("validationReviews", []) if value.get("validationChecks") else []
+                answered = [reply["id"] for reply in replies if isinstance(reply.get("id"), str)]
+                return {"confirmedPatches": confirmed, "findings": [*findings, *unresolved], "outcomes": outcomes,
+                        "answeredPatches": answered,
+                        "concerns": concerns, "reviews": reviews,
                         **({"deferred": deferred} if deferred else {})}
 
-            use_tools = bool(
-                not record["isMock"]
-                and os.getenv("NOVEL_FORGE_VERIFIER_TOOLS", "1") != "0"
-                and getattr(self.worker, "supports_native_tools", False)
-                and len(candidate) > len(allowed)
-            )
+            use_tools = "toolBookVersions" in value
             books = {"candidate": candidate, "original": original}
 
             async def run_verifier_tool(name, args):
@@ -892,27 +948,50 @@ class RevisionWorkflowV2(RevisionRuntime):
         findings.extend(risk(item["chapter"], item["id"] + " 尚未解决：" + item["reason"],
                              item["quote"], item["priority"], "裁决") for item in reviewed
                         if item["status"] == "open" and item["id"] not in missing_ids)
+        reviews = [item for result in results for item in result.get("reviews", [])]
+        fixed_repairs = {item["id"] for item in reviews if item["status"] == "fixed"}
+        open_repairs = {item["id"] for item in reviews if item["status"] == "open"}
+        prior = self.load(run, "v2-validation-proofs", work["turn"])
+        if prior is None:
+            prior = {row["id"]: row["fieldDigest"] for row in (previous or {}).get("confirmedValidation", [])}
+        field_digests = {key: digest(candidate[row["chapter"]][row["field"]]) for key, row in checks.items()}
+        proofs = {key: version for key, version in prior.items() if field_digests.get(key) == version}
+        for (_, value), result in zip(entries, results):
+            for row in value.get("validationChecks", []):
+                key = row["id"]
+                if open_repairs.intersection(row.get("repairIds", [])):
+                    proofs.pop(key, None)
+                elif key in result.get("confirmedPatches", []):
+                    proofs[key] = field_digests[key]
+                elif key in result.get("answeredPatches", []):
+                    proofs.pop(key, None)
+                elif row.get("repairIds") and fixed_repairs.issuperset(row["repairIds"]):
+                    proofs[key] = field_digests[key]
+        for row in self.load(run, "v2-validation-edit", f"v2-edit-{work['turn']}-{work['attempt']}") or []:
+            proofs.pop(independent_patch_id(row), None)
+        proof_product = ("v2-validation-proofs", work["turn"], proofs)
         known_concerns = {item["id"] for item in record.get("lateIssues", [])}
         concerns = {item["id"]: item for result in results for item in result.get("concerns", []) if item["id"] not in known_concerns}
         if concerns and record.get("autoAmendments", 0) >= 2:
             findings.extend(risk(None, item["problem"], item["quote"], origin="台账待核实") for item in concerns.values())
         elif concerns:
             targets = sorted({n for item in concerns.values() for n in item["chapters"]})
-            self.commit(run, record=record, products=[("v2-base", "all", list(candidate.values()))],
+            self.commit(run, record=record, products=[("v2-base", "all", list(candidate.values())), proof_product],
                         lateIssues=[*record.get("lateIssues", []), *concerns.values()],
                         autoAmendments=record.get("autoAmendments", 0) + 1,
                         ledgerIntent={"kind": "semantic_delta", "chapters": targets,
                                       "reason": "审校发现跨章联动", "issues": list(concerns.values())},
                         work={**work, "targets": targets, "feedback": [{**item, "chapter": None} for item in concerns.values()]})
             return {"route": "ledger"}
-        reviews = [item for result in results for item in result.get("reviews", [])]
         self.commit(run, record=record, products=[
+            proof_product,
             ("v2-findings", "all", findings),
             ("v2-repair-review", f"{work['turn']}-{work['attempt']}", reviews),
             ("v2-semantic-status", work["turn"], {
                 "attempt": work["attempt"], "ledgerVersion": record["ledgerVersion"],
                 "findings": findings, "outcomes": outcomes,
                 **({"deferred": deferred} if deferred else {}),
+                "confirmedPatches": list(proofs),
                 "verifiedEdits": [item["id"] for item in reviewed if item["status"] == "fixed"],
                 "reviewedIds": [item["id"] for item in reviewed if item["id"] not in missing_ids
                                 and item["status"] in ("fixed", "not_applicable")],
@@ -963,7 +1042,7 @@ class RevisionWorkflowV2(RevisionRuntime):
              "issueKeys": {row["id"]: issue_fingerprint(row)}}
             for row in decisions.values() if row["decision"] == "needs_review"
         ]
-        carried = (previous or {}).get("validationPending", [])
+        carried = [*(previous or {}).get("validationPending", []), *(previous or {}).get("confirmedValidation", [])]
         failed_edits = [
             {"stage": "edit", **item}
             for attempt in range(work["attempt"] + 1)
@@ -976,10 +1055,22 @@ class RevisionWorkflowV2(RevisionRuntime):
             [row for row in decisions.values() if row["decision"] in ("adopt", "adapt")]
         )}
         accepted_decisions = {row["id"] for row in outcomes if row["status"] in ("fixed", "not_applicable")}
+        proofs = self.load(run, "v2-validation-proofs", work["turn"])
+        if proofs is None:
+            proofs = {row["id"]: row["fieldDigest"] for row in (previous or {}).get("confirmedValidation", [])}
+        confirmed = {}
+        current_failures = self.load(run, "v2-validation-edit", f"v2-edit-{work['turn']}-{work['attempt']}") or []
+        failed_now = {independent_patch_id(item) for item in current_failures if not item.get("issueIds")}
         review_pending = {}
         for row in [*carried, *failed_edits, *soft_pending, *validation_pending]:
             ids = row.get("issueIds", [])
             keys = row.get("issueKeys", {})
+            if row["stage"] == "edit" and not ids:
+                row = {**row, "id": independent_patch_id(row)}
+                field_digest = digest(candidate[row["chapter"]][row["field"]])
+                if row["id"] not in failed_now and proofs.get(row["id"]) == field_digest:
+                    confirmed[row["id"]] = {**row, "fieldDigest": field_digest}
+                    continue
             if row["stage"] == "edit" and ids and all(key in verified_ids and keys.get(key) == issue_keys.get(key) for key in ids):
                 continue
             if row["stage"] == "review" and row["id"] in reviewed_ids and keys.get(row["id"]) == issue_keys.get(row["id"]):
@@ -1008,6 +1099,7 @@ class RevisionWorkflowV2(RevisionRuntime):
             "cycleBaseTurn": record.get("cycleBaseTurn"),
             "findings": findings, "blocking": blocking, "outcomes": outcomes,
             **({"validationPending": validation_pending} if validation_pending else {}),
+            **({"confirmedValidation": list(confirmed.values())} if confirmed else {}),
             "metrics": metrics(original, candidate, ledger, COMMON_PHRASES),
             "changes": [
                 item for attempt in range(work["attempt"] + 1)
@@ -1075,13 +1167,21 @@ class RevisionWorkflowV2(RevisionRuntime):
                     return pick, pick
         raise WorkerError("请先在模型管理配置一个可用于修订的模型（ChatGPT 订阅模型默认仅对总编开放）。", 400, "REVISION_SETTINGS")
 
-    async def start_targeted(self, job_id, payload, *, expected_source_version=None, preferred_model=None):
+    async def start_targeted(self, job_id, payload, *, expected_source_version=None, preferred_model=None,
+                             request_id=None, dispatched=False, issued_at=None, original_run=None, dispatched_orders=()):
         async with self.lock:
+            if request_id and (existing := self.store.targeted_request(job_id, request_id)):
+                return self.store.get(existing)
+            if request_id and (dispatched or original_run):
+                existing = self.store.recover_targeted_request(
+                    job_id, request_id, run_id=original_run, source=expected_source_version, plan=payload, since=issued_at,
+                )
+                if existing:
+                    return self.store.get(existing)
+                raise WorkerError("这张定向单已投递，但无法唯一确认原修订任务。", 409, "EDITOR_PLAN")
             previous = self.store.latest(job_id)
-            if previous and previous.get("workflowVersion") == 2 and (
-                previous["id"] in self.tasks
-                or previous["status"] in ("running", "paused", "error", "waiting_author", "waiting_source")
-            ):
+            if self.other_run_active(job_id) or (previous and previous.get("workflowVersion") == 2
+                                                 and previous["status"] in ("paused", "error", "waiting_author", "waiting_source")):
                 raise WorkerError("此作品已有进行中的修订任务，请先处理当前修订。", 409, "REVISION_IN_PROGRESS")
             current = await asyncio.to_thread(self.manuscripts.job_detail, job_id)
             if not current:
@@ -1104,6 +1204,11 @@ class RevisionWorkflowV2(RevisionRuntime):
                 raise WorkerError("请填写要定向修改的章节和修改说明。", 400, "REVISION_SETTINGS")
             targets = sorted(set(targets))
             review_chapters = sorted(set(review_chapters) - set(targets))
+            if request_id and self.store.has_unclaimed_targeted_run(
+                job_id, source=version, plan={**payload, "note": note, "chapters": targets, "reviewChapters": review_chapters},
+                since=issued_at, dispatched_orders=dispatched_orders,
+            ):
+                raise WorkerError("已有匹配的定向修订任务，归属尚未确认。请先核对原任务，以免重复创建。", 409, "EDITOR_PLAN")
             intent = None
             if amendment := payload.get("amendment"):
                 if not isinstance(amendment, dict) or any(not string(amendment.get(key), 1200)
@@ -1119,7 +1224,7 @@ class RevisionWorkflowV2(RevisionRuntime):
                 "decisions": [], "pending": [],
                 "authorAmendments": [intent] if intent else [],
             }
-            self.store.create(run, job_id, {
+            created = self.store.create(run, job_id, {
                 "title": job["title"], "genre": job.get("genre"), "pov": job.get("pov"),
                 "styleGuide": job.get("styleGuide"), "chapters": chapters, "report": report,
             }, {
@@ -1135,12 +1240,13 @@ class RevisionWorkflowV2(RevisionRuntime):
                     "feedback": [{"chapter": n, "problem": note} for n in targets],
                 },
                 "reviewScope": "incremental", "affectedChapters": sorted(set(targets + review_chapters)),
-            })
-            self.commit(run, products=[
+            }, request_id=request_id, products=[
                 ("v2-audit-summary", "all", {"issues": [], "facts": [], "defects": [], "unsupported": 0}),
                 ("v2-ledger", 1, ledger),
                 ("v2-hotfix", 1, {"note": note, "amendment": intent}),
             ])
+            if created != run:
+                return self.store.get(created)
             self.schedule(run)
             return self.store.get(run)
 
@@ -1172,13 +1278,23 @@ class RevisionWorkflowV2(RevisionRuntime):
             restore_slot = "all" if cycle is None else f"cycle-{cycle}"
             restored = self.load(run, "v2-restored", restore_slot) or {}
             restored.setdefault(str(n), {})[field] = {"text": body, "evidence": evidence}
-            # Keep the original edit base and its receipts. The edited field and
-            # old neighboring context change their digests automatically.
+            products = [("v2-restored", restore_slot, restored)]
+            _, source = self.source(run)
+            source[n] = {**source[n], field: body}
+            defects = preflight(list(source.values()), self.load(run, "v2-map")["volumes"])["defects"]
+            summary = self.load(run, "v2-audit-summary")
+            products.append(("v2-audit-summary", "all", {**summary, "defects": defects}))
+            if base := self.load(run, "v2-base"):
+                base = [{**row, field: body} if row["chapterNumber"] == n else row for row in base]
+                products.append(("v2-base", "all", base))
             turn = record["work"]["turn"]
-            self.commit(run, record=record, products=[("v2-restored", restore_slot, restored)],
-                        sourceEpoch=record.get("sourceEpoch", 0) + 1, ledgerIntent={"chapters": [n], "reason": "可靠原文补齐"},
-                        work={"turn": turn, "attempt": 0, "targets": None, "feedback": [],
-                              "roundType": record["work"].get("roundType")})
+            initial_targeted = record.get("targeted") and cycle is None
+            self.commit(run, record=record, products=products,
+                        sourceEpoch=record.get("sourceEpoch", 0) + 1, sourceDefects=defects,
+                        ledgerIntent=None if initial_targeted else {"chapters": [n], "reason": "可靠原文补齐"},
+                        work=record["work"] if initial_targeted else {
+                            "turn": turn, "attempt": 0, "targets": None, "feedback": [],
+                            "roundType": record["work"].get("roundType")})
             self.schedule(run)
         elif action == "repair" and status in ("ready", "needs_review") and not record["isMock"]:
             note, chapters = string(payload.get("note"), 2400), payload.get("chapters")
@@ -1213,8 +1329,9 @@ class RevisionWorkflowV2(RevisionRuntime):
                     or not assessment.get("report") or result["candidateHash"] != assessment["candidateHash"]):
                 raise WorkerError("请先完成当前候选稿的真实评估，再按这份新报告继续修。", 409, "ROUND_REPORT")
             turn = record["work"]["turn"] + 1
-            self.commit(run, record=record, products=[("v2-base", "all", result["candidate"])],
-                        cycleBaseTurn=parent, work={"turn": turn, "attempt": 0, "targets": None, "feedback": [],
+            self.commit(run, record=record, products=[("v2-base", "all", result["candidate"]),
+                                                      ("v2-cycle-report", parent, assessment["report"])],
+                        cycleBaseTurn=parent, targeted=False, work={"turn": turn, "attempt": 0, "targets": None, "feedback": [],
                                                     "roundType": "evaluation"},
                         ledgerIntent={"reason": "按新一轮评估重新建立修订计划", "chapters": []},
                         autoAmendments=0, lateIssues=[], pendingDecisions=[], authorAnswers={},

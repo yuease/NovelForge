@@ -493,6 +493,9 @@ class WritingIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "repairCount": 1, "factsDelta": {}}
         for edited, expected in ((False, "两吨起拍"), (True, "作者保留十吨起拍")):
             if edited:
+                job = self.store.create_job({"wordsPerChapter": 1000, "targetWords": 1000})
+                job_id = job["id"]
+                self.store.save_verified_chapter(job_id, 1, chapter)
                 chapters[1] = self.store.save_chapter(job_id, 1, {**chapters[1], "title": expected, "content": "作者改稿。"})
                 self.assertTrue(chapters[1]["authorEdited"])
                 self.assertNotIn("titleCheck", chapters[1])
@@ -501,6 +504,8 @@ class WritingIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await self.runtime._repair_audit_chapters(job, {}, rows, {1}, {}, {}, False)
             chapters[1] = rows[0]
             self.assertEqual(rows[0]["title"], expected)
+            saved = self.store.get_chapter(job_id, 1)
+            self.assertEqual((saved["title"], saved["content"]), (expected, "商会决定从两吨起拍。"))
             if not edited:
                 self.assertEqual(rows[0]["titleCheck"]["planned"], "十吨起拍")
 

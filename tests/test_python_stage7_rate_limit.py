@@ -177,6 +177,137 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await llm.call_llm(**REQUEST, client=client))["text"], "正文")
         self.assertEqual(handler.await_count, 5)
 
+    async def test_long_quota_is_scoped_to_api_key(self):
+        handler = AsyncMock(side_effect=[httpx.Response(429, headers={"Retry-After": "54000"}), chat()])
+        client = await self.client(handler)
+        with self.assertRaises(llm.LLMError) as first:
+            await llm.call_llm(**REQUEST, client=client)
+        self.assertEqual((await llm.call_llm(**{**REQUEST, "api_key": "new-key"}, client=client))["text"], "正文")
+        with self.assertRaises(llm.LLMError) as blocked:
+            await llm.call_llm(**REQUEST, client=client)
+        self.assertEqual(blocked.exception.retry_at, first.exception.retry_at)
+        self.assertNotIn(REQUEST["api_key"], repr(llm._quota_blocks))
+        self.assertEqual(handler.await_count, 2)
+
+    async def test_siwc_long_quota_is_scoped_to_selected_profile(self):
+        handler = AsyncMock(side_effect=[
+            httpx.Response(429, headers={"Retry-After": "54000"}),
+            stream({"type": "response.output_text.done", "text": "正文"},
+                   {"type": "response.completed", "response": {"status": "completed"}}),
+        ])
+        service = OpenAISiwc(Path(self.enterContext(TemporaryDirectory())), await self.client(handler))
+        options = dict(provider=PROVIDER, model="writer", store=SimpleNamespace(openai_siwc=service),
+                       siwc_context="chief-editor", retries=0)
+        with patch.object(service, "check_selection", side_effect=["A", "B", "A"]), patch.object(
+            service, "bearer", return_value=("bearer", 0),
+        ):
+            with self.assertRaises(llm.LLMError) as first:
+                await llm.call_llm(**options)
+            self.assertEqual((await llm.call_llm(**options))["text"], "正文")
+            with self.assertRaises(llm.LLMError) as blocked:
+                await llm.call_llm(**options)
+        self.assertEqual(blocked.exception.retry_at, first.exception.retry_at)
+        self.assertEqual(handler.await_count, 2)
+
+    async def test_siwc_long_retry_after_does_not_cache_auth_or_server_failure(self):
+        for status, code, expected in (
+            (401, "", "SIWC_LOGIN_REQUIRED"), (403, "invalid_token", "SIWC_LOGIN_REQUIRED"),
+            (403, "chatpass_v2_scope_not_authorized", "SIWC_PERMISSION_REQUIRED"), (503, "", "HTTP_503"),
+            (400, "", "SIWC_REQUEST_FAILED"), (403, "", "SIWC_FORBIDDEN"),
+            (403, "subscription_sharing_unsupported_capability", "SIWC_FORBIDDEN"),
+            (503, "subscription_sharing_unsupported_capability", "HTTP_503"), (400, "server_error", "HTTP_502"),
+        ):
+            with self.subTest(status=status, code=code):
+                failure = lambda request: httpx.Response(status, headers={"Retry-After": "54000"},
+                                                         json={"error": {"code": code}})
+                handler = AsyncMock(side_effect=failure)
+                service = OpenAISiwc(Path(self.enterContext(TemporaryDirectory())), await self.client(handler))
+                with patch.object(service, "check_selection", return_value="A"), patch.object(
+                    service, "bearer", return_value=("bearer", 0),
+                ), self.assertRaises(llm.LLMError) as caught:
+                    await llm.call_llm(provider=PROVIDER, model="writer", store=SimpleNamespace(openai_siwc=service),
+                                       siwc_context="chief-editor", retries=0,
+                                       reasoning_effort="low" if code else None)
+                self.assertEqual(caught.exception.code, expected)
+                self.assertFalse(service.quota_limited)
+                self.assertFalse(llm._quota_blocks)
+                self.assertEqual(handler.await_count, 2 if status == 401 else 1)
+
+    async def test_usage_limit_code_or_type_blocks_same_account_for_http_and_sse(self):
+        for field in ("code", "type"):
+            payload = {"error": {field: "usage_limit_reached"}}
+            for transport, failure in (
+                ("http", httpx.Response(429, json=payload)),
+                ("response.failed", stream({"type": "response.failed", "response": payload})),
+                ("error", stream({"type": "error", **payload})),
+            ):
+                with self.subTest(field=field, transport=transport):
+                    await self.assert_siwc_quota_blocks_account(failure, retries=1)
+
+    async def test_usage_limit_with_zero_retry_after_uses_local_cooldown(self):
+        payload = {"error": {"type": " USAGE_LIMIT_REACHED "}}
+        headers = {"Retry-After": "0"}
+        for transport, failure in (
+            ("http", httpx.Response(429, headers=headers, json=payload)),
+            ("response.failed", stream({"type": "response.failed", "response": payload}, headers=headers)),
+            ("error", stream({"type": "error", **payload}, headers=headers)),
+        ):
+            with self.subTest(transport=transport):
+                error, _ = await self.assert_siwc_quota_blocks_account(failure, retries=1)
+                self.assertGreater(datetime.fromisoformat(error.retry_at), datetime.now(timezone.utc))
+                self.assertEqual((error.retry_after_ms, error.reset_source), (300_000, "local:cooldown"))
+
+    async def test_http_429_capability_error_with_reasoning_blocks_same_account(self):
+        failure = httpx.Response(429, headers={"Retry-After": "54000"},
+                                 json={"error": {"code": "subscription_sharing_unsupported_capability"}})
+        error, request = await self.assert_siwc_quota_blocks_account(failure, retries=0, reasoning_effort="low")
+        self.assertEqual(json.loads(request.content)["reasoning"], {"effort": "low"})
+        self.assertEqual((error.retry_after_ms, error.reset_source), (54_000_000, "header:retry-after"))
+
+    async def assert_siwc_quota_blocks_account(self, failure, **options):
+        llm.reset_quota_blocks()
+        handler = AsyncMock(return_value=failure)
+        service = OpenAISiwc(Path(self.enterContext(TemporaryDirectory())), await self.client(handler))
+        options.update(provider=PROVIDER, model="writer", store=SimpleNamespace(openai_siwc=service),
+                       siwc_context="chief-editor")
+        with patch.object(service, "check_selection", return_value="A"), patch.object(
+            service, "bearer", return_value=("bearer", 0),
+        ):
+            with self.assertRaises(llm.LLMError) as first:
+                await llm.call_llm(**options)
+            with self.assertRaises(llm.LLMError) as cached:
+                await llm.call_llm(**options)
+        error = first.exception
+        self.assertEqual((error.status, error.code, error.quota_scope, error.quota_kind),
+                         (429, "SIWC_USAGE_LIMIT", "long", "usage"))
+        self.assertFalse(error.retryable)
+        self.assertEqual(error.no_replay, failure.status_code == 200)
+        self.assertTrue(service.quota_limited)
+        self.assertIsNotNone(error.retry_at)
+        self.assertEqual((cached.exception.code, cached.exception.retry_at), ("QUOTA_EXCEEDED", error.retry_at))
+        handler.assert_awaited_once()
+        request = handler.await_args.args[0]
+        self.assertEqual(request.method, "POST")
+        return error, request
+
+    def test_siwc_classifies_normalized_code_and_type(self):
+        for code, error_type, expected in (
+            ("unrecognized", " RATE_LIMIT_ERROR ", "SIWC_RATE_LIMIT"),
+            ("subscription_sharing_unsupported_capability", "rate_limit_exceeded", "SIWC_RATE_LIMIT"),
+            (" USAGE_LIMIT_REACHED ", "rate_limit_error", "SIWC_USAGE_LIMIT"),
+            (None, "invalid_token", "SIWC_LOGIN_REQUIRED"),
+            ([], "chatpass_v2_scope_not_authorized", "SIWC_PERMISSION_REQUIRED"),
+            ("unrecognized", "server_error", "HTTP_502"),
+        ):
+            with self.subTest(code=code, error_type=error_type):
+                error = responses_error(200, {"error": {"code": code, "type": error_type}})
+                self.assertEqual(error.code, expected)
+
+    def test_unclassified_sse_failure_ignores_long_retry_after(self):
+        error = responses_error(200, {"type": "error"}, headers={"Retry-After": "54000"})
+        self.assertEqual(error.code, "SIWC_REQUEST_FAILED")
+        self.assertIsNone(error.quota_scope)
+
     async def test_short_http_backoff_and_outer_handoff(self):
         handler = AsyncMock(side_effect=[httpx.Response(429, headers={"Retry-After": "120"}),
                                         httpx.Response(429, headers={"Retry-After": "2"}), chat()])

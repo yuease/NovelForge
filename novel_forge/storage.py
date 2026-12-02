@@ -429,8 +429,11 @@ class Store:
     def _read_config(self):
         with self._config_lock:
             try:
-                return _dict(json.loads(self.config_path.read_text(encoding="utf-8-sig")))
-            except (OSError, ValueError):
+                config = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(config, dict):
+                    raise ValueError("供应商配置须为 JSON 对象")
+                return config
+            except FileNotFoundError:
                 return {"activeProvider": "deepseek", "providers": {}}
 
     def get_provider_config(self, provider=None):
@@ -629,7 +632,26 @@ class Store:
             return {"job": public_job(job) if public else job,
                     "chapters": [_chapter_view(row) for row in self._get_chapters(db, job_id)]} if job is not None else None
 
-    def claim_audit_repair(self, job_id, chapter):
+    def finish_audited_job(self, job_id, report, gate, current_hash):
+        with self._write() as db:
+            job = self._get_job(db, job_id, required=True)
+            chapters = self._get_chapters(db, job_id)
+            valid = gate.get("passed") and gate.get("auditInputHash") == current_hash(job, chapters)
+            now = _now()
+            stage = "completed" if valid else "full_audit"
+            checkpoint = {**_dict(job.get("checkpoint")), "stage": stage, "nextChapter": job["totalChapters"] + 1,
+                          "savedAt": now}
+            if valid:
+                patch = {"status": "completed", "progress": 100, "auditReport": report, "auditGate": gate, "error": None}
+            else:
+                patch = {"status": "interrupted", "progress": 95, "auditCache": None, "auditReport": None,
+                         "auditGate": None, "error": {"code": "AUDIT_SOURCE_CHANGED", "retryable": True,
+                         "message": "门禁校验后稿件已变更，请重新终审。"}}
+            updated = {**job, **patch, "stage": stage, "checkpoint": checkpoint, "updatedAt": now}
+            self._write_job(db, updated)
+            return updated
+
+    def record_audit_repair(self, job_id, chapter):
         with self._write() as db:
             job = self._get_job(db, job_id, required=True)
             ledger = _dict(job.get("auditRepairs"))
@@ -637,7 +659,7 @@ class Store:
             key = str(number)
             if _number(ledger.get(key)) >= 1 or self._get_chapter(db, job_id, number) != _chapter_payload(chapter):
                 return False
-            self._write_job(db, {**job, "auditRepairs": {**ledger, key: 1}, "updatedAt": _now()})
+            self._write_job(db, {**job, **_audit_repair_result(job, number, "unchanged"), "updatedAt": _now()})
             return True
 
     def accept_audit_override(self, job_id, note="") -> dict | None:
@@ -701,7 +723,8 @@ class Store:
                    (job_id, chapter["chapterNumber"], _json(_chapter_payload(chapter))))
 
     def _save_chapter(self, job_id, number, data, facts_delta, long_memory, *, meme_title=None, story_ledger=False,
-                      track_author_edit=False, expected_chapter=None, audit_repair=None, evaluation_patch=None):
+                      track_author_edit=False, expected_chapter=None, expected_book=None, audit_repair=None,
+                      evaluation_patch=None):
         number = _number(number, None)
         if type(number) is not int or number < 1:
             raise ValueError("Chapter number must be a positive integer")
@@ -712,8 +735,12 @@ class Store:
             previous = self._get_chapter(db, job_id, number) or {}
             if expected_chapter is not None and previous != _chapter_payload(expected_chapter):
                 return None, _canonical_facts(job.get("canonicalFacts"))
+            if expected_book is not None and not expected_book(
+                job, [_chapter_view(row) for row in self._get_chapters(db, job_id)]
+            ):
+                return None, _canonical_facts(job.get("canonicalFacts"))
             current = _canonical_facts(job.get("canonicalFacts"))
-            if audit_repair is not None and current != audit_repair["facts"]:
+            if audit_repair is not None and (current != audit_repair["facts"] or _dict(job.get("auditRepairs")).get(str(number))):
                 return None, current
             if track_author_edit and previous and any(previous.get(key) != chapter[key] for key in ("title", "content")):
                 chapter["authorEdited"] = True
@@ -727,6 +754,8 @@ class Store:
                        "totalWords": sum(_number(item.get("wordCount")) for item in index.values())}
             if meme_title and _is_committed(chapter):
                 updated["usedMemeTitles"] = _unique_strings([*_list(job.get("usedMemeTitles")), meme_title])
+            if audit_repair is not None:
+                updated.update(_audit_repair_result(job, number, "committed"))
             if audit_repair is not None and facts_delta is not None:
                 updated["canonicalFacts"] = replace_drift_fact_deltas(current, {number: facts_delta}, timestamp=now,
                                                                       book_plan=job.get("bookPlan"))
@@ -767,10 +796,10 @@ class Store:
         return _chapter_view(chapter), _canonical_facts(updated.get("canonicalFacts"))
 
     def save_chapter(self, job_id, number, data, *, facts_delta=None, long_memory=False, story_ledger=False,
-                     track_author_edit=True, expected_chapter=None, evaluation_patch=None):
+                     track_author_edit=True, expected_chapter=None, expected_book=None, evaluation_patch=None):
         chapter, _ = self._save_chapter(job_id, number, data, facts_delta, long_memory, story_ledger=story_ledger,
                                         track_author_edit=track_author_edit, expected_chapter=expected_chapter,
-                                        evaluation_patch=evaluation_patch)
+                                        expected_book=expected_book, evaluation_patch=evaluation_patch)
         return chapter
 
     def save_audit_repair(self, job_id, chapter, updated, *, facts, delta=None, drift_ids=()):
@@ -1148,6 +1177,16 @@ def public_job(job: dict):
 
 
 
+def _audit_repair_result(job, number, state):
+    patch = {"auditRepairsVersion": 2, "auditRepairs": {**_dict(job.get("auditRepairs")), str(number): 1}}
+    cache = _dict(job.get("auditCache"))
+    if cache.get("state") == "pending" and cache.get("targets"):
+        patch["auditCache"] = {**cache, "targets": [
+            {**target, "state": state} if target["chapterNumber"] == number else target for target in cache["targets"]
+        ]}
+    return patch
+
+
 def _empty_facts():
     return {
         "characters": {}, "injuries": [], "timeline": [], "items": {}, "secrets": [],
@@ -1156,8 +1195,52 @@ def _empty_facts():
     }
 
 
+_SECRET_LIST_FIELDS = ("holders", "revealedTo", "excludedCharacters")
+
+
+def normalize_secret_lists(row):
+    names = {key: list(dict.fromkeys(value.strip() for value in row[key] if isinstance(value, str) and value.strip()))
+             if isinstance(row[key], (list, tuple)) else [] for key in _SECRET_LIST_FIELDS if key in row}
+    if "excludedCharacters" in names:
+        known = set(names.get("holders", [])) | set(names.get("revealedTo", []))
+        names["excludedCharacters"] = [name for name in names["excludedCharacters"] if name not in known]
+    return {**row, **names}
+
+
+def _chapter_index(value, *, minimum=1):
+    if isinstance(value, str) and value.isdecimal():
+        try:
+            value = int(value)
+        except ValueError:
+            return None
+    return value if type(value) is int and value >= minimum else None
+
+
+def _chapter_records(rows, *, minimum=1):
+    for row in _list(rows):
+        if (number := _chapter_index(_dict(row).get("chapter"), minimum=minimum)) is not None:
+            yield row if type(row["chapter"]) is int else {**row, "chapter": number}
+
+
 def _canonical_facts(saved):
-    return {**_empty_facts(), **_dict(saved)}
+    facts = {**_empty_facts(), **_dict(saved)}
+    facts["factHistory"] = list(_chapter_records(facts["factHistory"]))
+    if "factReplayBase" in facts:
+        # Chapter zero denotes legacy metadata without a recorded source chapter.
+        facts["factReplayBase"] = list(_chapter_records(facts["factReplayBase"], minimum=0))
+    facts["secrets"] = [normalize_secret_lists(row) for row in _list(facts["secrets"]) if _valid_secret(row)]
+    return facts
+
+
+def _valid_secret(row):
+    value = _dict(row).get("secret")
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validated_delta(delta):
+    if "secrets" in delta:
+        return {**delta, "secrets": [normalize_secret_lists(row) for row in _list(delta["secrets"]) if _valid_secret(row)]}
+    return delta
 
 
 def _checkpoint_with_drift_draft(job, checkpoint, now):
@@ -1258,7 +1341,25 @@ def _replay_injuries(base, history):
     return injuries
 
 
-def _fold_chapter_facts(facts, number, delta, long_memory):
+def _injury_events(history):
+    return [{**row, "injuryMergeVersion": 1} if _dict(row.get("delta")).get("injuries") else row for row in history]
+
+
+def _recover_injury_base(facts):
+    if "injuryReplayBase" in facts:
+        return
+    events = _injury_events(facts["factHistory"])
+    logged = {(row["character"], row["id"], row["sourceChapter"]) for row in _replay_injuries([], events)}
+    facts["injuryReplayBase"] = [row for row in facts["injuries"]
+                                 if (row.get("character"), row.get("id"), row.get("sourceChapter")) not in logged]
+    facts["factHistory"] = events
+
+
+def _same_clue(left, right):
+    return left.get("clue") == right.get("clue") or bool(right.get("id") and left.get("id") == right["id"])
+
+
+def _fold_chapter_facts(facts, number, delta, *, clue_defaults=()):
     for name, info in _named_entries(delta.get("characters"), "name"):
         if not name:
             continue
@@ -1272,18 +1373,23 @@ def _fold_chapter_facts(facts, number, delta, long_memory):
         }
 
     if isinstance(delta.get("timeline"), list):
-        facts["timeline"] = [item for item in facts["timeline"] if _number(item.get("sourceChapter")) != number]
         for event in delta["timeline"]:
             if not event:
                 continue
             detail = _dict(event)
-            facts["timeline"].append({
+            record = {
                 "dayOrTime": detail.get("dayOrTime") or detail.get("time") or f"第{number}章时间点",
                 "event": detail.get("event") or detail.get("description") or
                 ("[object Object]" if isinstance(event, dict) else str(event)),
                 "characters": detail.get("characters") or [],
                 "sourceChapter": _first_non_null(detail.get("sourceChapter"), number),
-            })
+            }
+            index = _matching_index(facts["timeline"], lambda row: row.get("sourceChapter") == record["sourceChapter"]
+                                    and row.get("event") == record["event"] and row.get("dayOrTime") == record["dayOrTime"])
+            if index is None:
+                facts["timeline"].append(record)
+            else:
+                facts["timeline"][index] = record
 
     for name, info in _named_entries(delta.get("items"), "name"):
         if name:
@@ -1293,12 +1399,13 @@ def _fold_chapter_facts(facts, number, delta, long_memory):
                                     "updatedAtChapter": number}
 
     for secret in _list(delta.get("secrets")):
-        if not _dict(secret).get("secret"):
+        if not _valid_secret(secret):
             continue
         index = _matching_index(facts["secrets"], lambda item:
                                 item.get("secret") == secret["secret"] or
                                 (secret.get("id") and item.get("id") == secret["id"]))
-        fields = ("holders", "revealedTo", "excludedCharacters")
+        secret = normalize_secret_lists(secret)
+        fields = _SECRET_LIST_FIELDS
         if index is not None:
             previous = facts["secrets"][index]
             facts["secrets"][index] = {
@@ -1308,35 +1415,42 @@ def _fold_chapter_facts(facts, number, delta, long_memory):
         else:
             facts["secrets"].append({
                 "id": secret.get("id") or f'sec_{number}_{len(facts["secrets"]) + 1}', "secret": secret["secret"],
-                **{key: secret.get(key) or [] for key in fields},
+                **{key: _unique_strings(_list(secret.get(key))) for key in fields},
                 "sourceChapter": _first_non_null(secret.get("sourceChapter"), number),
             })
+
+        slot = index if index is not None else -1
+        facts["secrets"][slot] = normalize_secret_lists(facts["secrets"][slot])
 
     for entity, info in _named_entries(delta.get("locations"), "entity", "character", "name"):
         if entity:
             facts["locations"][entity] = {
-                **({"location": info} if isinstance(info, str) else _dict(info)), "entity": entity, "sourceChapter": number,
+                **_dict(facts["locations"].get(entity)), **({"location": info} if isinstance(info, str) else _dict(info)), "entity": entity, "sourceChapter": number,
             }
 
     for item in _list(delta.get("foreshadowing")):
         if not _dict(item).get("clue"):
             continue
-        index = _matching_index(facts["foreshadowing"], lambda previous:
-                                previous.get("clue") == item["clue"] or
-                                (item.get("id") and previous.get("id") == item["id"]))
+        for defaults in clue_defaults:
+            if _same_clue(defaults, item):
+                item = {**defaults, **item}
+        index = _matching_index(facts["foreshadowing"], lambda previous: _same_clue(previous, item))
+        related = [n for value in _list(item.get("relatedChapters")) if (n := _chapter_index(value)) is not None]
+        related.append(number)
         if index is not None:
             previous = facts["foreshadowing"][index]
             payoff = _first_non_null(item.get("payoffChapter"), number) if item.get("status") == "paid_off" else previous.get("payoffChapter")
             facts["foreshadowing"][index] = {
-                **previous, **item, "relatedChapters": list(dict.fromkeys([*_list(previous.get("relatedChapters")), number])),
+                **previous, **item, "relatedChapters": list(dict.fromkeys([*_list(previous.get("relatedChapters")), *related])),
                 "payoffChapter": payoff,
             }
         else:
             facts["foreshadowing"].append({
+                **item,
                 "id": item.get("id") or f'fs_{number}_{len(facts["foreshadowing"]) + 1}', "clue": item["clue"],
                 "plantedChapter": _first_non_null(item.get("plantedChapter"), number), "status": item.get("status") or "planted",
-                "payoffChapter": item.get("payoffChapter") or (number if long_memory and item.get("status") == "paid_off" else None),
-                "relatedChapters": [number], "details": item.get("details") or "",
+                "payoffChapter": item.get("payoffChapter") or (number if item.get("status") == "paid_off" else None),
+                "relatedChapters": list(dict.fromkeys(related)), "details": item.get("details") or "",
                 "sourceChapter": _first_non_null(item.get("sourceChapter"), number),
             })
 
@@ -1353,11 +1467,13 @@ def _fold_chapter_facts(facts, number, delta, long_memory):
 
 def _merge_chapter_facts(saved, number, delta, long_memory, chapter_text, timestamp, *, story_ledger=False, book_plan=None):
     facts = _canonical_facts(saved)
-    _fold_chapter_facts(facts, number, delta, long_memory)
+    delta = _validated_delta(delta)
+    facts["factReplayBase"] = _legacy_fact_base(facts)
+    facts["factReplayVersion"] = 3
     has_injury_changes = bool(_list(delta.get("injuries")))
     if has_injury_changes and "injuryReplayBase" not in facts:
         # Old books may have verified injuries without matching history entries.
-        facts["injuryReplayBase"] = [dict(entry) for entry in _list(facts["injuries"]) if isinstance(entry, dict)]
+        _recover_injury_base(facts)
     history = [item for item in _list(facts["factHistory"]) if _number(_dict(item).get("chapter")) != number]
     memory = normalize_memory_delta(
         delta.get("memory"), number, chapter_text, story_ledger=story_ledger, long_memory=long_memory,
@@ -1368,6 +1484,11 @@ def _merge_chapter_facts(saved, number, delta, long_memory, chapter_text, timest
         recorded["memory"] = memory
     history.append({"chapter": number, "timestamp": timestamp, "delta": recorded,
                     **({"injuryMergeVersion": 1} if has_injury_changes else {})})
+    if any(row["chapter"] >= number for row in facts["factHistory"]) or any(
+        entry["chapter"] >= number for entry in facts["factReplayBase"]
+    ):
+        return rebuild_canonical_facts(facts, history, book_plan=book_plan)
+    _fold_chapter_facts(facts, number, delta)
     facts["factHistory"] = history
     if "injuryReplayBase" in facts:
         facts["injuries"] = _replay_injuries(facts["injuryReplayBase"], history)
@@ -1377,44 +1498,155 @@ def _merge_chapter_facts(saved, number, delta, long_memory, chapter_text, timest
     return facts
 
 
+_FACT_COLLECTION_KEYS = {
+    "characters": None, "items": None, "locations": None,
+    "timeline": ("sourceChapter", "dayOrTime", "event"), "secrets": ("secret",),
+    "foreshadowing": ("clue",), "relations": ("from", "to"),
+}
+
+
+def _fact_records(facts, kind, fields):
+    if fields is None:
+        return _dict(facts[kind])
+    return {tuple(str(row.get(field)) for field in fields): row for row in _list(facts[kind])}
+
+
+def _first_clue_chapter(history, record, default):
+    return min((event["chapter"] for event in history if any(
+        _dict(clue).get("clue") and _same_clue(clue, record)
+        for clue in _list(_dict(event.get("delta")).get("foreshadowing"))
+    )), default=default)
+
+
+def _legacy_snapshot(kind, key, record, logged, history):
+    chapter = _number(record.get("updatedAtChapter") or record.get("sourceChapter"))
+    entry = {"kind": kind, "key": key}
+    if kind == "foreshadowing":
+        planted = _number(record.get("plantedChapter") or record.get("sourceChapter"))
+        payoff = _number(record.get("payoffChapter"))
+        if logged and planted == logged.get("plantedChapter"):
+            identity = {k: record[k] for k in ("id", "clue") if k in record}
+            extra = {k: v for k, v in record.items() if k not in ("id", "clue", "payoffChapter", "status")
+                     and (k not in logged or logged[k] != v)}
+            if "status" in record and record["status"] != logged.get("status") and not payoff:
+                extra["status"] = record.get("status")
+            if extra:
+                first = _first_clue_chapter(history, record, planted)
+                yield {**entry, "chapter": min(planted, first), "overlay": True, "record": {**identity, **extra}}
+        elif planted or not payoff:
+            plant = {**record, "payoffChapter": None, "status": "planted"} if payoff else record
+            yield {**entry, "chapter": planted, "record": plant}
+        if payoff and (not logged or logged.get("payoffChapter") != payoff):
+            yield {**entry, "chapter": payoff, "record": {
+                **{k: record[k] for k in ("id", "clue") if k in record},
+                "payoffChapter": payoff, "status": record.get("status") or "paid_off",
+            }}
+        return
+    if logged and _FACT_COLLECTION_KEYS[kind] is None:
+        # Carry only values absent from or differing from the old journal projection.
+        patch = {k: v for k, v in record.items() if k not in logged or logged[k] != v}
+        if not patch:
+            return
+        if (record.get("updatedAtChapter") == logged.get("updatedAtChapter")
+                and record.get("sourceChapter") != logged.get("sourceChapter")):
+            chapter = _number(record.get("sourceChapter"))
+        record = patch
+    elif logged and record.get("sourceChapter") == logged.get("sourceChapter") and (
+        _number(record.get("updatedAtChapter")) <= _number(logged.get("updatedAtChapter"))
+    ):
+        return
+    yield {**entry, "chapter": chapter, "record": record}
+
+
+def _legacy_fact_base(facts):
+    """Recover unjournaled fields, including earlier releases' full-row replay bases."""
+    if facts.get("factReplayVersion") == 3 and "factReplayBase" in facts:
+        return facts["factReplayBase"]
+    projected = _empty_facts()
+    history = facts["factHistory"]
+    base = []
+    old_base = _list(facts.get("factReplayBase"))
+    # Older bases could retain complete materialized entities. Strip journal fields as of each
+    # snapshot, while preserving an earlier unjournaled state for rollback before later writes.
+    snapshots = {}
+    for entry in old_base:
+        snapshots.setdefault(entry["chapter"], []).append(entry)
+    events = {row["chapter"]: row for row in history}
+    for number in sorted(events.keys() | snapshots.keys()):
+        if number in events:
+            delta = _dict(events[number].get("delta"))
+            _fold_chapter_facts(projected, number, delta)
+        for entry in snapshots.get(number, ()):
+            kind, key, record = entry["kind"], entry["key"], entry["record"]
+            if _FACT_COLLECTION_KEYS[kind] is None:
+                # Earlier versions also persisted field-only baselines without their chapter metadata.
+                logged = _dict(projected[kind].get(key))
+                patch = {k: v for k, v in record.items() if k not in logged or logged[k] != v}
+                if patch:
+                    base.append({**entry, "record": patch})
+            elif kind == "foreshadowing" and facts.get("factReplayVersion") != 2:
+                logged = next((row for row in projected[kind] if _same_clue(row, record)), None)
+                base.extend(_legacy_snapshot(kind, key, record, logged, history))
+            else:
+                base.append(entry)
+    if base:
+        _replay_fact_records(projected, base, history)
+    for kind, fields in _FACT_COLLECTION_KEYS.items():
+        journal = _fact_records(projected, kind, fields)
+        for key, record in _fact_records(facts, kind, fields).items():
+            logged = journal.get(key)
+            if kind == "foreshadowing" and not logged and record.get("id"):
+                logged = next((row for row in journal.values() if row.get("id") == record["id"]), None)
+            base.extend(_legacy_snapshot(kind, key if fields is None else None, record, logged, history))
+    return base
+
+
+def _replay_fact_records(result, base, history):
+    for kind, fields in _FACT_COLLECTION_KEYS.items():
+        result[kind] = {} if fields is None else []
+    snapshots = {}
+    for entry in base:
+        number = entry["chapter"]
+        if entry.get("overlay"):
+            # A field default belongs to the first journal write even when the plant predates it.
+            number = _first_clue_chapter(history, entry["record"], None)
+            if number is None:
+                continue
+        snapshots.setdefault(number, []).append(entry)
+    events = {row["chapter"]: row for row in history}
+    for number in sorted(events.keys() | snapshots.keys()):
+        clue_defaults = []
+        for entry in snapshots.get(number, ()):
+            if entry.get("overlay"):
+                clue_defaults.append(entry["record"])
+                continue
+            kind, row = entry["kind"], entry["record"]
+            fields = _FACT_COLLECTION_KEYS[kind]
+            if fields is None:
+                result[kind].setdefault(entry["key"], {}).update(row)
+            else:
+                index = _matching_index(result[kind], lambda old: all(old.get(k) == row.get(k) for k in fields)
+                                        or kind == "foreshadowing" and row.get("id") and old.get("id") == row["id"])
+                if index is None:
+                    result[kind].append(row.copy())
+                else:
+                    result[kind][index].update(row)
+        if number in events:
+            delta = _dict(events[number].get("delta"))
+            _fold_chapter_facts(result, number, delta, clue_defaults=clue_defaults)
+
+
 def rebuild_canonical_facts(facts, fact_history, *, book_plan=None):
-    """Rebuild materialized facts from the journal when it covers the whole prefix."""
-    history = sorted((row for row in _list(fact_history) if type(_dict(row).get("chapter")) is int),
-                     key=lambda row: row["chapter"])
+    """Replay journaled facts in chapter order alongside unjournaled legacy snapshots."""
+    history = sorted(_chapter_records(fact_history), key=lambda row: row["chapter"])
     rebuilt = _canonical_facts(facts)
-    collections = ("characters", "items", "timeline", "secrets", "injuries", "locations", "foreshadowing", "relations")
-    complete = bool(history) and [row["chapter"] for row in history] == list(range(1, len(history) + 1))
-    # Known unjournaled facts past the journal prefix require a legacy merge.
-    complete = complete and not any(
-        _number(_dict(entry).get(field)) > len(history)
-        for key in collections for entry in (rebuilt[key].values() if isinstance(rebuilt[key], dict) else _list(rebuilt[key]))
-        for field in ("sourceChapter", "updatedAtChapter")
-    )
-    if complete:
-        empty = _empty_facts()
-        for key in collections:
-            rebuilt[key] = empty[key]
-        rebuilt.pop("injuryReplayBase", None)
-        for index, row in enumerate(history):
-            delta = _dict(row.get("delta"))
-            _fold_chapter_facts(rebuilt, row["chapter"], delta, bool(delta.get("memory")))
-            if _list(delta.get("injuries")):
-                _apply_injuries(rebuilt["injuries"], delta["injuries"], row["chapter"])
-                rebuilt["injuryReplayBase"] = []
-                history[index] = {**row, "injuryMergeVersion": 1}
-    else:
-        prior = {row.get("chapter"): row.get("delta") for row in _list(rebuilt["factHistory"]) if isinstance(row, dict)}
-        changed = [row for row in history if row.get("delta") != prior.get(row["chapter"])]
-        if changed:
-            for key in collections:
-                rebuilt[key] = rebuilt[key].copy()
-            for row in changed:
-                delta = _dict(row.get("delta"))
-                _fold_chapter_facts(rebuilt, row["chapter"], delta, bool(delta.get("memory")))
-            if "injuryReplayBase" not in rebuilt and any(row.get("injuryMergeVersion") == 1 for row in changed):
-                rebuilt["injuryReplayBase"] = rebuilt["injuries"]
-        if "injuryReplayBase" in rebuilt:
-            rebuilt["injuries"] = _replay_injuries(rebuilt["injuryReplayBase"], history)
+    base = _legacy_fact_base(rebuilt)
+    rebuilt["factReplayBase"] = base
+    rebuilt["factReplayVersion"] = 3
+    _replay_fact_records(rebuilt, base, history)
+    _recover_injury_base(rebuilt)
+    history = _injury_events(history)
+    rebuilt["injuries"] = _replay_injuries(rebuilt["injuryReplayBase"], history)
     rebuilt["factHistory"] = history
     for key in ("storyClock", "ledgerBalances"):
         rebuilt.pop(key, None)
@@ -1424,35 +1656,58 @@ def rebuild_canonical_facts(facts, fact_history, *, book_plan=None):
 
 def replace_drift_fact_deltas(facts, deltas, *, timestamp, book_plan=None):
     """Replace already grounded chapter deltas and project the candidate facts."""
-    history = {row["chapter"]: row for row in _list(facts.get("factHistory")) if type(_dict(row).get("chapter")) is int}
+    history = {row["chapter"]: row for row in _chapter_records(facts.get("factHistory"))}
     for number, delta in deltas.items():
-        history[number] = {"chapter": number, "delta": delta, "timestamp": timestamp,
+        history[number] = {"chapter": number, "delta": _validated_delta(delta), "timestamp": timestamp,
                            **({"injuryMergeVersion": 1} if _list(delta.get("injuries")) else {})}
     return rebuild_canonical_facts(facts, list(history.values()), book_plan=book_plan)
 
 
+def _retained_clues(rows, from_chapter, removed=()):
+    for row in _list(rows):
+        if (not isinstance(row, dict) or _number(row.get("plantedChapter")) >= from_chapter
+                or any(_same_clue(row, clue) for clue in removed)):
+            continue
+        if "relatedChapters" in row:
+            row = {**row, "relatedChapters": [n for value in _list(row["relatedChapters"])
+                                              if (n := _chapter_index(value)) is not None and n < from_chapter]}
+        if _number(row.get("payoffChapter")) >= from_chapter:
+            row = {**row, "payoffChapter": None, "status": "planted"}
+        yield row
+
+
 def _rollback_facts(saved, from_chapter, *, book_plan=None):
     previous, result = _canonical_facts(saved), _empty_facts()
-    for kind in ("characters", "items", "locations"):
-        result[kind] = {key: value for key, value in _dict(previous[kind]).items()
-                        if _number(value.get("sourceChapter")) < from_chapter}
-    for kind in ("injuries", "timeline", "secrets", "relations"):
-        result[kind] = [value for value in _list(previous[kind]) if _number(value.get("sourceChapter")) < from_chapter]
-    for entry in _list(previous["foreshadowing"]):
-        if _number(_first_non_null(entry.get("plantedChapter"), entry.get("sourceChapter"))) >= from_chapter:
-            continue
-        record = {**entry, "relatedChapters": [number for number in _list(entry.get("relatedChapters"))
-                                             if _number(number) < from_chapter]}
-        if entry.get("payoffChapter") and _number(entry["payoffChapter"]) >= from_chapter:
-            record.update(payoffChapter=None, status="planted")
-        result["foreshadowing"].append(record)
-    history = [item for item in _list(previous["factHistory"]) if _number(item.get("chapter")) < from_chapter]
+    _recover_injury_base(previous)
+    retained_history = [row for row in previous["factHistory"] if row["chapter"] < from_chapter]
+    retained_base = [entry for entry in _legacy_fact_base(previous) if entry["chapter"] < from_chapter]
+    _replay_fact_records(result, retained_base, retained_history)
+    removed = [row for row in result["foreshadowing"] if _number(row.get("plantedChapter")) >= from_chapter]
+    result["foreshadowing"] = list(_retained_clues(result["foreshadowing"], from_chapter))
+    # A later rebuild must not resurrect removed plants via a retained reinforcement or payoff.
+    history = []
+    for row in retained_history:
+        delta = _dict(row.get("delta"))
+        if "foreshadowing" in delta:
+            clues = list(_retained_clues(delta["foreshadowing"], from_chapter, removed))
+            row = {**row, "delta": {**delta, "foreshadowing": clues}}
+        history.append(row)
+    base = []
+    for entry in retained_base:
+        if entry["kind"] == "foreshadowing":
+            record = next(_retained_clues([entry["record"]], from_chapter, removed), None)
+            if record is None:
+                continue
+            entry = {**entry, "record": record}
+        base.append(entry)
+    result["factReplayBase"] = base
+    result["factReplayVersion"] = 3
     result["factHistory"] = history
-    if "injuryReplayBase" in previous:
-        base = [entry for entry in _list(previous["injuryReplayBase"])
-                if _number(_dict(entry).get("sourceChapter")) < from_chapter]
-        result["injuryReplayBase"] = base
-        result["injuries"] = _replay_injuries(base, history)
+    base = [entry for entry in previous["injuryReplayBase"] if _number(entry.get("sourceChapter")) < from_chapter]
+    base = [{**entry, "active": True, "healedChapter": None, "updatedAtChapter": entry.get("sourceChapter")}
+            if _number(entry.get("healedChapter")) >= from_chapter else entry for entry in base]
+    result["injuryReplayBase"] = base
+    result["injuries"] = _replay_injuries(base, history)
     result.update(replay_long_memory(history, book_plan=book_plan))
     result["volumeSummaries"] = [volume for volume in _list(previous["volumeSummaries"])
                                  if _number(volume.get("endChapter"), math.inf) < from_chapter]

@@ -16,13 +16,148 @@ import httpx
 
 from novel_forge.arc_planning import CANON_LOCKS_MARKER
 from novel_forge.llm import LLMError, call_mock_llm, reset_mock_state, reset_provider_circuit_state
-from novel_forge.pipeline import PipelineRuntime, compute_dynamic_chapter_target, review_action
+from novel_forge.pipeline import PipelineError, PipelineRuntime, compute_dynamic_chapter_target, review_action
 from novel_forge.prompts import build_chapter_write_prompt
 from novel_forge.storage import Store, count_chinese_words
 from novel_forge.workflow import SUCCESSORS
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_cancellation_before_first_commit_restores_status(self):
+        job_id = self.book(1)
+        initial = self.saved_job(job_id)["status"]
+        entered, release = threading.Event(), threading.Event()
+        write = self.store.update_job
+
+        def delayed(key, update):
+            if isinstance(update, dict) and update.get("status") == "running":
+                entered.set()
+                release.wait(5)
+            return write(key, update)
+
+        with patch.object(self.store, "update_job", side_effect=delayed):
+            launch = asyncio.create_task(self.runtime.start_job(job_id))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 4))
+                for _ in range(2):
+                    launch.cancel()
+                    await asyncio.sleep(0)
+                self.assertFalse(launch.done())
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await launch
+        self.assertEqual(self.saved_job(job_id)["status"], initial)
+        self.assertFalse(self.runtime.is_job_running(job_id))
+
+    async def test_pending_volumes_reserve_capacity_before_plan_generation(self):
+        job_id = self.book(26)
+        pending = [{"previous": n, "total": n + 1, "direction": "守塔", "finalize_book": False} for n in (24, 25)]
+        base = {"title": "守塔", "logline": "守塔", "worldview": {"setting": "港口"}, "mainCharacters": [{"name": "甲"}]}
+        def answer(count):
+            volumes = [{"volume": n, "chapters": [n, n if n < count else 24]} for n in range(1, count + 1)]
+            return {"text": json.dumps({**base, "volumes": volumes})}
+
+        for degraded in (False, True):
+            job = self.store.update_job(job_id, {"bookPlan": None, "pendingContinuations": pending})
+            with patch.dict(os.environ, {"NOVEL_FORGE_BOOK_PLAN_DEGRADED_OK": str(int(degraded))}), patch.object(
+                self.runtime, "_llm", side_effect=[answer(24), answer(24 if degraded else 22)]
+            ) as model:
+                saved = await self.runtime._book_plan(job, {}, "none", [], False)
+            self.assertIn("最多22卷", model.await_args_list[0].args[3]["prompt"])
+            self.assertIn("最多22卷", model.await_args_list[1].args[3]["prompt"])
+            self.assertEqual(len(saved["bookPlan"]["volumes"]), 3 if degraded else 24)
+            self.assertEqual(saved["bookPlan"]["volumes"][-1]["chapters"], [26, 26])
+            self.assertEqual(saved["pendingContinuations"], [])
+        job = self.store.update_job(job_id, {"bookPlan": None, "pendingContinuations": pending * 12})
+        with patch.object(self.runtime, "_llm") as model, self.assertRaises(PipelineError) as raised:
+            await self.runtime._book_plan(job, {}, "none", [], False)
+        self.assertEqual(raised.exception.code, "BOOK_PLAN_VOLUME_LIMIT")
+        model.assert_not_awaited()
+
+    async def test_cancelled_start_compensates_committed_running_status(self):
+        job_id = self.book(1)
+        before = self.saved_job(job_id)
+        committed, release = threading.Event(), threading.Event()
+        write_job = self.store.update_job
+
+        def delayed(job_id, patch):
+            result = write_job(job_id, patch)
+            if isinstance(patch, dict) and patch.get("status") == "running":
+                committed.set()
+                release.wait(5)
+            return result
+
+        with patch.object(self.store, "update_job", side_effect=delayed):
+            launch = asyncio.create_task(self.runtime.start_job(job_id))
+            try:
+                self.assertTrue(await asyncio.to_thread(committed.wait, 4))
+                launch.cancel()
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await launch
+        self.assertEqual(self.saved_job(job_id)["status"], before["status"])
+        self.assertFalse(self.runtime.is_job_running(job_id))
+
+    async def test_extend_imported_manuscript_builds_baseline_before_adding_volume(self):
+        job = self.store.create_imported_manuscript({"inferredTitle": "雾港", "totalWords": 12, "chapters": [
+            {"chapterNumber": 1, "title": "旧灯", "content": "渡口藏着铜钥匙。"},
+            {"chapterNumber": 2, "title": "开门", "content": "灯塔大门打开了。"},
+        ]})
+        job_id = job["id"]
+        old = self.store.get_chapters(job_id)
+        with patch.object(self.runtime, "_launch", return_value=None):
+            await self.runtime.extend_job(job_id, add_chapters=2, direction="寻找守塔人")
+        pending = self.saved_job(job_id)
+        self.assertIsNone(pending["bookPlan"])
+        self.assertEqual(pending["checkpoint"]["stage"], "book_plan")
+        with patch.object(self.runtime, "_llm", wraps=self.runtime._llm) as model:
+            saved = await self.runtime._book_plan(pending, {"provider": "mock"}, "none", [], False)
+        prompt = model.await_args_list[0].args[3]["prompt"]
+        self.assertIn("渡口藏着铜钥匙", prompt)
+        self.assertIn("灯塔大门打开了", prompt)
+        volumes = saved["bookPlan"]["volumes"]
+        self.assertEqual((volumes[0]["chapters"][0], volumes[-2]["chapters"][-1]), (1, 2))
+        self.assertEqual((volumes[-1]["chapters"], volumes[-1]["summary"]), ([3, 4], "寻找守塔人"))
+        self.assertFalse(saved["pendingContinuations"])
+        self.assertEqual(self.store.get_chapters(job_id), old)
+
+        stub = {"volumes": [volumes[-1]], "continuationNotes": ["[第3-4章续写方向] 寻找守塔人"]}
+        legacy = self.store.update_job(job_id, {"bookPlan": stub, "pendingContinuations": []})
+        migrated = await self.runtime._book_plan(legacy, {"provider": "mock"}, "none", [], False)
+        self.assertEqual(migrated["bookPlan"]["volumes"][-1]["chapters"], [3, 4])
+        self.assertEqual(migrated["bookPlan"]["volumes"][0]["chapters"][0], 1)
+
+    async def test_missing_fact_extraction_distinguishes_empty_invalid_and_truncated(self):
+        async def respond(label, _number, system, prompt):
+            if label == "verify":
+                verdict = json.loads((await call_mock_llm(system=system, prompt=prompt))["text"])
+                verdict.pop("factsDelta", None)
+                return verdict
+            return None
+
+        runtime, _ = await self.transport(respond)
+        original = runtime._llm
+        for reply, valid in (({"text": "{}"}, True), ({"text": "{"}, False),
+                             ({"text": "{}", "finishReason": "length"}, False)):
+            async def model(job_id, stage, *args, **kwargs):
+                if stage == "fact_extraction":
+                    return reply
+                return await original(job_id, stage, *args, **kwargs)
+
+            with self.subTest(reply=reply), patch.object(runtime, "_llm", side_effect=model):
+                job_id = self.book(1, provider="deepseek")
+                await self.walk(job_id, runtime)
+                job = self.saved_job(job_id)
+                if valid:
+                    self.assertEqual(job["status"], "completed", job.get("error"))
+                    self.assertEqual(self.store.get_canonical_facts(job_id)["factHistory"][0]["delta"], {})
+                else:
+                    self.assertEqual((job["status"], job["error"]["code"]), ("interrupted", "FACT_EXTRACTION_INVALID"))
+                    self.assertFalse(self.store.get_chapters(job_id))
+
+
     def setUp(self):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = Store(self.directory)
@@ -104,10 +239,11 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             if label == "chapter_write" and number == 1:
                 body = (await call_mock_llm(system=system, prompt=prompt))["text"]
                 return body + "\n\n" + clock_line
-            if label == "verify" and number == 1:
-                return {"passed": True, "issues": [], "aiIssues": [], "factsDelta": {"memory": {
-                    "storyClock": {"day": "第二天", "season": "初冬", "countdown": "还有两天", "quote": clock_line},
-                }}}
+            if label in ("verify", "fact_extraction") and number == 1:
+                delta = {"memory": {"storyClock": {"day": "第二天", "season": "初冬", "countdown": "还有两天",
+                                                  "quote": clock_line}}}
+                return delta if label == "fact_extraction" else {"passed": True, "issues": [], "aiIssues": [],
+                                                                 "factsDelta": delta}
             if label == "arc_summary":
                 return {"mainline": "码头交割开始", "driftChecks": [
                     {"chapter": 1, "kind": "clock", "issue": check, "fixHint": note, "quote": clock_line},
@@ -687,7 +823,8 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_exhausted_audit_blocks_finish_and_keeps_document(self):
         async def respond(label, _number, _system, _prompt):
             if label == "full_audit":
-                return {"passed": True, "blockingIssues": [{"chapterNumber": 2, "message": "终章缺少回应"}]}
+                quote = self.store.get_chapter(job_id, 2)["content"][20:50]
+                return {"passed": True, "blockingIssues": [{"chapterNumber": 2, "quote": quote, "message": "终章缺少回应"}]}
             return None
 
         runtime, _calls = await self.transport(respond)

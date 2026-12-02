@@ -10,9 +10,9 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
 from novel_forge.app import create_app
-from novel_forge.drift_repair import apply_text_patches, classify_drifts, downstream_light_check
+from novel_forge.drift_repair import apply_text_patches, classify_drifts, downstream_light_check, touches_fact_evidence
 from novel_forge.llm import LLMError, _MOCK_UNPOSTED_DRIFT, call_mock_llm
-from novel_forge.long_memory import drift_id, drift_ledger, drift_stats, merge_drift_entries, unresolved_drifts
+from novel_forge.long_memory import drift_id, drift_ledger, drift_stats, merge_drift_entries, normalize_memory_delta, unresolved_drifts
 from novel_forge.pipeline import PipelineRuntime
 from novel_forge.prompts import build_arc_outlines_prompt, build_drift_patch_prompt
 from novel_forge.storage import Store, count_chinese_words, manuscript_fingerprint, rebuild_canonical_facts, volume_source_hash
@@ -52,6 +52,46 @@ def account(value, quote, change=None):
 
 
 class DriftLogicTests(unittest.TestCase):
+    def test_sparse_replay_removes_replaced_events_and_preserves_later_state(self):
+        legacy = {"name": "旧钥匙", "sourceChapter": 1}
+        original = [{"chapter": 3, "delta": {"items": {"铜镜": {"owner": "甲"}, "纸人": {}}}},
+                    {"chapter": 8, "delta": {"items": {"铜镜": {"owner": "乙"}}}}]
+        facts = rebuild_canonical_facts({"items": {"旧钥匙": legacy}}, original)
+        # Load the materialized rows as they appeared before replay bases were introduced.
+        facts.pop("factReplayBase")
+        fixed = rebuild_canonical_facts(facts, [
+            {"chapter": 3, "delta": {"items": {"铜镜": {"owner": "丙", "shape": "圆"}}}}, original[1],
+        ])
+        self.assertEqual(fixed["items"]["旧钥匙"], legacy)
+        self.assertNotIn("纸人", fixed["items"])
+        self.assertEqual(fixed["items"]["铜镜"], {"name": "铜镜", "owner": "乙", "shape": "圆",
+                                               "sourceChapter": 3, "updatedAtChapter": 8})
+
+    def test_negating_or_editing_emoji_evidence_requires_reextraction(self):
+        for quote, replacement in (("许诺明天就回来", "从未许诺明天就回来"), ("🔑🔒", "🔒🔒")):
+            text = "他说：" + quote + "。"
+            memory = normalize_memory_delta({"commitments": [{"text": "明日返回", "quote": quote}]}, 1, text)
+            self.assertEqual(memory["commitments"][0]["quote"], quote)
+            patch = {"start": 3, "end": 3 + len(quote), "replace": replacement}
+            self.assertTrue(touches_fact_evidence(text, [patch], {"memory": memory}))
+            self.assertFalse(touches_fact_evidence(text, [{**patch, "replace": quote}], {"memory": memory}))
+
+    def test_unquoted_legacy_memory_requires_reextraction_on_material_edit(self):
+        text = "潮起，明日渡河。"
+        for field in ("constraints", "commitments", "characterStates"):
+            delta = {"memory": {field: [{"text": "渡河"}]}}
+            self.assertTrue(touches_fact_evidence(text, [{"start": 0, "end": 2, "replace": "潮落"}], delta))
+            self.assertFalse(touches_fact_evidence(text, [{"start": 0, "end": 2, "replace": "潮起"}], delta))
+
+    def test_material_edit_adjacent_to_evidence_requires_reextraction(self):
+        prefix, quote, suffix = "她答应动身，", "许诺明天就回来", "是她的本意。"
+        text = prefix + quote + suffix
+        delta = {"memory": {"commitments": [{"quote": quote}]}}
+        for start, end, replacement in ((0, len(prefix), prefix + "从未"),
+                                        (len(prefix + quote), len(text), "并非她的本意。")):
+            self.assertTrue(touches_fact_evidence(text, [{"start": start, "end": end, "replace": replacement}], delta))
+
+
     def test_stable_ids_deduplication_priority_and_stats(self):
         original = finding(9, WRONG, issue="ＡＢ ， 旧名")
         identical = {**original, "issue": "AB,旧名"}

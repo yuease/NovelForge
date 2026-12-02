@@ -6,21 +6,37 @@ from .openai_siwc import RESOURCE, SiwcError, responses_error
 
 
 _STREAM_LIMIT = 16 * 1024 * 1024
+_LINE_LIMIT = 4 * 1024 * 1024
 
 
 async def _events(response):
     # Buffer bytes until newline so UTF-8 characters can straddle HTTP chunks.
-    partial = b""
+    partial = bytearray()
+    pending_cr = False
     data = []
     size = 0
     async for chunk in response.aiter_bytes():
         size += len(chunk)
         if size > _STREAM_LIMIT:
             raise SiwcError("SIWC_STREAM_LIMIT", 502, "ChatGPT 输出超过本机读取上限。")
-        lines = (partial + chunk).split(b"\n")
-        partial = lines.pop()
-        for line in lines:
-            line = line.removesuffix(b"\r")
+        offset = 0
+        while offset < len(chunk):
+            newline = chunk.find(b"\n", offset)
+            end = len(chunk) if newline == -1 else newline
+            # A trailing CR from the previous chunk is content unless this chunk starts with LF.
+            if pending_cr and end > offset:
+                partial.extend(b"\r")
+            ends_with_cr = chunk.endswith(b"\r", offset, end)
+            pending_cr = ends_with_cr and newline == -1
+            if ends_with_cr:
+                end -= 1
+            if len(partial) + end - offset > _LINE_LIMIT:
+                raise SiwcError("SIWC_STREAM_LIMIT", 502, "ChatGPT 流式数据单行超过本机读取上限。")
+            partial.extend(chunk[offset:end])
+            if newline == -1:
+                break
+            offset = newline + 1
+            line, partial = partial, bytearray()
             if line.startswith(b"data:"):
                 data.append(line[5:].removeprefix(b" "))
             elif not line and data:
@@ -35,6 +51,8 @@ async def _events(response):
                 if not isinstance(item, dict):
                     raise SiwcError("SIWC_INVALID_STREAM", 502, "ChatGPT 返回的流式事件无效。")
                 yield item
+    if pending_cr and len(partial) == _LINE_LIMIT:
+        raise SiwcError("SIWC_STREAM_LIMIT", 502, "ChatGPT 流式数据单行超过本机读取上限。")
 
 
 def _visible_text(response):

@@ -185,6 +185,9 @@ def resolve_stage_thinking(stage: str, config: dict, *, profile: dict | None = N
     if override is not None:
         if override in ("off", "minimal"):
             return {"thinkingMode": "disabled", "reasoningEffort": "minimal" if gemini_oai else None}
+        if provider == "openai-siwc":
+            # The account catalog can include new model IDs. Responses handles capability rejection.
+            return {"thinkingMode": "enabled", "reasoningEffort": override}
         if cap == "none":
             return {"thinkingMode": "disabled", "reasoningEffort": None}
         if gemini_oai:

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections import Counter
+from uuid import uuid4
 
 from .revision_checks import fingerprint
 from .revision_store import timestamp
@@ -48,6 +49,7 @@ class CandidateRounds:
                       stage=checkpoint.get("stage"))
         if detailed:
             output["report"] = report
+            output["history"] = self.store.products(run, f"{ROUND_KIND}-history-{state['turn']}")
         return output
 
     def list(self, job, run):
@@ -63,25 +65,27 @@ class CandidateRounds:
             raise WorkerError("这版候选稿还没有评估。", 404, "ROUND_NOT_FOUND")
         return self.view(run, state, detailed=True)
 
-    def save(self, run, turn, state):
+    def save(self, run, turn, state, *, previous=None):
         state["updatedAt"] = timestamp()
-        self.store.save(run, ROUND_KIND, str(turn), state)
+        products = [(ROUND_KIND, turn, state)]
+        if previous and previous.get("report"):
+            products.append((f"{ROUND_KIND}-history-{turn}", uuid4().hex, previous))
+        self.store.save_products(run, products)
 
     async def action(self, job, run, turn, payload):
         key = (run, turn)
-        if payload.get("action") == "pause":
-            self.require_run(job, run)
-            if task := self.tasks.get(key):
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                if self.tasks.pop(key, None) is not None:
-                    state = self.revisions.load(run, ROUND_KIND, turn)
-                    if state["status"] == "running":
-                        self.save(run, turn, {**state, "status": "paused"})
-            return self.detail(job, run, turn)
-
         async with self.revisions.lock:
             record = self.require_run(job, run)
+            if payload.get("action") == "pause":
+                if task := self.tasks.get(key):
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    if self.tasks.get(key) is task:
+                        del self.tasks[key]
+                        state = self.revisions.load(run, ROUND_KIND, turn)
+                        if state["status"] == "running":
+                            self.save(run, turn, {**state, "status": "paused"})
+                return self.detail(job, run, turn)
             latest = self.store.latest(job)
             if (latest["id"] != run or record.get("candidateTurn") != turn
                     or record["status"] not in ("ready", "needs_review", "applied")):
@@ -90,7 +94,7 @@ class CandidateRounds:
             if not result or fingerprint(result["candidate"]) != result["candidateHash"]:
                 raise WorkerError("找不到完整的候选稿。", 409, "ROUND_CANDIDATE")
             state = self.revisions.load(run, ROUND_KIND, turn)
-            if key in self.tasks or (state and state["status"] == "completed"):
+            if key in self.tasks or (state and state["status"] == "completed" and payload.get("action") != "restart"):
                 return self.view(run, state)
             if any(active_run == run for active_run, _ in self.tasks):
                 raise WorkerError("还有一版在评估中，等它结束或暂停后再开始。", 409, "ROUND_RUNNING")
@@ -106,9 +110,10 @@ class CandidateRounds:
             checkpoint = (state or {}).get("checkpoint") if payload.get("action") != "restart" else None
             if checkpoint and selection["flash"]["provider"] == "mock":
                 raise WorkerError("请选择真实模型继续这版评估。", 400, "ROUND_MODEL")
+            previous_state = state
             state = {"turn": turn, "candidateHash": result["candidateHash"], "selection": selection,
                      "status": "running", "checkpoint": checkpoint, "progress": "正在评估这版候选稿"}
-            self.save(run, turn, state)
+            self.save(run, turn, state, previous=previous_state)
             task = asyncio.create_task(self.evaluate(job, run, turn, state, result["candidate"]))
             self.tasks[key] = task
             return self.view(run, state)
@@ -135,7 +140,8 @@ class CandidateRounds:
             self.save(run, turn, {**state, "status": "error",
                                   "error": str(exc)[:600] if isinstance(exc, WorkerError) else "评估中断，请继续已保存的批次。"})
         finally:
-            self.tasks.pop((run, turn), None)
+            if self.tasks.get((run, turn)) is asyncio.current_task():
+                del self.tasks[(run, turn)]
 
     async def close(self):
         tasks = tuple(self.tasks.values())

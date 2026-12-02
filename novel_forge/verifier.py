@@ -432,6 +432,9 @@ async def review_chapter_stages(*, chapter_number, chapter_text, job_id=None, ou
         )
         if story_ledger and extract_missing_facts and verification["passed"] and not isinstance(verification["factsDelta"], dict):
             delta = await extract_missing_facts(current)
+            if not isinstance(delta, dict):
+                raise LLMError(f"第{chapter_number}章事实补提未返回 JSON 对象。", code="FACT_EXTRACTION_INVALID",
+                               status=502, retryable=True)
             assessment = assess_ledger_delta(delta, current, review_context["story_ledger_view"], book_plan=book_plan)
             conflicts = assessment["issues"]
             verification["factsDelta"] = assessment["cleanedDelta"] if not conflicts else None

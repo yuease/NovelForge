@@ -1,6 +1,7 @@
 """Asynchronous LLM transports and retry policies used by the writing pipeline."""
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -13,7 +14,7 @@ import time
 import weakref
 from asyncio import sleep as _sleep
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from urllib.parse import quote, urlsplit
 
@@ -23,7 +24,10 @@ from .arc_planning import CANON_LOCKS_MARKER
 from .book_plan import PLAN_VERSION_V2, PLAN_V2_MARKER
 from .openai_responses import call_responses
 from .openai_siwc import PROVIDER as SIWC, RESOURCE as SIWC_RESOURCE, SiwcError, all_stages as siwc_all_stages
-from .providers import get_provider_definition, is_masked_api_key, provider_requires_key, same_endpoint_origin
+from .providers import (
+    ProviderCatalogError, get_provider_definition, is_masked_api_key, provider_requires_key,
+    same_endpoint_origin, validate_base_url,
+)
 from .rate_limits import is_long_quota, parse_reset_hint, quota_retry_at, seconds_until
 from .thinking_policy import (
     is_openai_gemini_model, preferred_enabled_effort, resolve_vertex_thinking_config, strip_vertex_model_suffix,
@@ -189,20 +193,25 @@ def _is_private_or_local(base_url):
     return bool(ip.is_loopback or ip.is_private or ip.is_link_local or (ip.version == 4 and ip in _CGNAT_NET))
 
 
-def _circuit_key(creds):
-    if creds.provider == "mock":
-        return None
-    if not creds.base_url:
-        return creds.provider, ""
+def _public_base_url(base_url):
+    if not base_url:
+        return ""
     try:
-        url = httpx.URL(creds.base_url)
+        url = httpx.URL(base_url)
         if url.scheme not in ("http", "https") or not url.host:
             return None
         if url.port == (443 if url.scheme == "https" else 80):
             url = url.copy_with(port=None)
-        return creds.provider, str(url.copy_with(username=None, password=None, query=None, fragment=None)).rstrip("/")
+        return str(url.copy_with(username=None, password=None, query=None, fragment=None)).rstrip("/")
     except (httpx.InvalidURL, ValueError):
         return None
+
+
+def _circuit_key(creds):
+    if creds.provider == "mock":
+        return None
+    url = _public_base_url(creds.base_url)
+    return (creds.provider, url) if url is not None else None
 
 
 @dataclass
@@ -216,7 +225,8 @@ class _Circuit:
 
 _circuits = {}
 _state_lock = threading.Lock()
-_quota_blocks: dict[tuple[tuple[str, str], str], dict] = {}
+_quota_hash_key = os.urandom(32)
+_quota_blocks: dict[tuple[tuple[str, str], str, str], dict] = {}
 _UNSUPPORTED_THINKING_KEYS: set[tuple[str, str, str]] = set()
 
 
@@ -715,6 +725,7 @@ def _build_gemini_contents(prompt, messages, transport):
         return [{"role": "user", "parts": [{"text": prompt}]}]
     out = []
     pending_tools = []
+    upstream_ids = {}
 
     def flush_tools():
         if pending_tools:
@@ -726,14 +737,15 @@ def _build_gemini_contents(prompt, messages, transport):
             continue
         role = msg.get("role")
         if role == "tool":
-            pending_tools.append({
-                "functionResponse": {
-                    "name": str(msg.get("name") or "tool"),
-                    "response": {"result": str(msg.get("content") or "")},
-                },
-            })
+            name = str(msg.get("name") or "tool")
+            response = {"name": name, "response": {"result": str(msg.get("content") or "")}}
+            call_id = msg.get("toolCallId")
+            if isinstance(call_id, str) and upstream_ids.get(call_id) == name:
+                response["id"] = call_id
+            pending_tools.append({"functionResponse": response})
             continue
         flush_tools()
+        upstream_ids.clear()
         if role == "user":
             out.append({"role": "user", "parts": [{"text": str(msg.get("content") or "")}]})
         elif role == "assistant":
@@ -741,6 +753,10 @@ def _build_gemini_contents(prompt, messages, transport):
             if (isinstance(state, dict) and state.get("transport") == transport
                     and isinstance(state.get("parts"), list) and state["parts"]):
                 out.append({"role": "model", "parts": state["parts"]})
+                for part in _records(state["parts"]):
+                    call = _object(part.get("functionCall"))
+                    if isinstance(call.get("id"), str) and call["id"]:
+                        upstream_ids[call["id"]] = call.get("name")
                 continue
             parts = []
             if msg.get("content"):
@@ -904,7 +920,8 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
         else:
             label = "Gemini"
             model = _encode_component(creds.model or "gemini-2.5-flash")
-            endpoint = f"{root}/models/{model}:generateContent?key={_encode_component(api_key)}"
+            endpoint = f"{root}/models/{model}:generateContent"
+            headers = {"x-goog-api-key": api_key}
 
     response = await _post(client, endpoint, body, headers)
     if thinking_field is not None and response.status_code == 400 and _rejects_thinking(response.text):
@@ -1003,14 +1020,19 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
     candidate = _head(data.get("candidates"))
     parts = _records(_object(candidate.get("content")).get("parts"))
     text = "".join(_text(part.get("text")) for part in parts if not part.get("thought"))
-    raw_fc_parts = [part for part in parts if isinstance(part.get("functionCall"), dict)]
+    raw_calls = [part["functionCall"] for part in parts if isinstance(part.get("functionCall"), dict)]
     tool_calls = []
     if tools:
+        upstream_ids = {call["id"] for call in raw_calls if isinstance(call.get("id"), str)}
         for idx, part in enumerate(parts):
             fc = part.get("functionCall")
             if isinstance(fc, dict) and isinstance(fc.get("name"), str) and fc["name"]:
                 args = _parse_tool_args(fc.get("args"))
-                call_id = fc.get("id") if isinstance(fc.get("id"), str) and fc["id"] else f"gemini_call_{idx}"
+                call_id = fc.get("id")
+                if not isinstance(call_id, str) or not call_id:
+                    call_id = f"gemini_call_{idx}"
+                    while call_id in upstream_ids:
+                        call_id += "_"
                 tool_calls.append({
                     "id": call_id,
                     "name": fc["name"],
@@ -1020,7 +1042,7 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
     prompt_block = _object(data.get("promptFeedback")).get("blockReason")
     finish = candidate.get("finishReason")
     if ((_unexpected_tool_call(finish) and (not tools or not tool_calls))
-            or (not tools and raw_fc_parts and not text.strip())):
+            or (not tools and raw_calls and not text.strip())):
         raise LLMError(f"{label} 意外触发了未声明的工具调用（{finish or 'functionCall'}），正在重试。",
                        code="UNEXPECTED_TOOL_CALL", status=502, retryable=True, finish_reason=finish)
     if ((prompt_block or str(finish or "").upper() in {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"})
@@ -1046,41 +1068,40 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
 
 async def _provider_attempt(client, transport, creds, key, system, prompt, temperature, budget, timeout_ms, parallel, *,
                             messages=None, tools=None, reasoning_effort=None, cache_key=None, quota_key=None):
-    while True:
-        _, waiter = _enter_circuit(key)
-        if waiter is not None:
-            await _wait_for_probe(waiter)
-            continue
-        claim = None
-        try:
-            async with asyncio.timeout(timeout_ms / 1000), _rate_slot(creds, transport, parallel):
-                _check_quota_block(quota_key)
-                # Recheck after pacing: a parallel call may have claimed the probe in the meantime.
-                claim, waiter = _enter_circuit(key, claim=True)
+    claim = None
+    try:
+        async with asyncio.timeout(timeout_ms / 1000):
+            while True:
+                _, waiter = _enter_circuit(key)
                 if waiter is None:
-                    result = await _call_transport(
-                        client, transport, creds, system, prompt, temperature, budget,
-                        messages=messages, tools=tools, reasoning_effort=reasoning_effort, cache_key=cache_key,
-                    )
-        except TimeoutError:
-            error = _timeout_error(timeout_ms)
-            _settle_circuit(claim, error)
-            raise error from None
-        except LLMError as error:
-            _settle_circuit(claim, error)
-            raise
-        except BaseException:
-            _settle_circuit(claim, cancelled=True)
-            raise
-        if waiter is not None:
-            await _wait_for_probe(waiter)
-            continue
-        _settle_circuit(claim)
-        return result
+                    async with _rate_slot(creds, transport, parallel):
+                        _check_quota_block(quota_key)
+                        # Another call may have claimed the probe during pacing.
+                        claim, waiter = _enter_circuit(key, claim=True)
+                        if waiter is None:
+                            result = await _call_transport(
+                                client, transport, creds, system, prompt, temperature, budget,
+                                messages=messages, tools=tools, reasoning_effort=reasoning_effort, cache_key=cache_key,
+                            )
+                            break
+                await _wait_for_probe(waiter)
+    except TimeoutError as timeout:
+        error = _timeout_error(timeout_ms, no_replay=getattr(timeout.__cause__, "no_replay", False))
+        _settle_circuit(claim, error)
+        raise error from None
+    except LLMError as error:
+        _settle_circuit(claim, error)
+        raise
+    except BaseException:
+        _settle_circuit(claim, cancelled=True)
+        raise
+    _settle_circuit(claim)
+    return result
 
 
-def _timeout_error(timeout_ms):
-    return LLMError(f"LLM request timed out after {timeout_ms}ms", code="TIMEOUT", status=408, retryable=True)
+def _timeout_error(timeout_ms, *, no_replay=False):
+    return LLMError(f"LLM request timed out after {timeout_ms}ms", code="TIMEOUT", status=408,
+                    retryable=not no_replay, no_replay=no_replay)
 
 
 def _backoff(creds, error, attempt):
@@ -1116,7 +1137,7 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
         if base_url not in ("", SIWC_RESOURCE) or api_key:
             raise LLMError("ChatGPT 订阅连接只使用官方地址与已授权账号。", code="SIWC_OAUTH_ONLY", status=400)
         try:
-            service.check_selection(model, siwc_profile)
+            siwc_profile = service.check_selection(model, siwc_profile)
         except SiwcError as error:
             raise _siwc_llm_error(error) from None
         creds = _Credentials(SIWC, SIWC_RESOURCE, "", model, "disabled", service, service.epoch)
@@ -1132,6 +1153,11 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
         raise LLMError(f"Unsupported LLM provider: {provider}", code="UNSUPPORTED_PROVIDER", status=400)
 
     transport = definition["transport"]
+    if transport == "gemini":
+        try:
+            creds = replace(creds, base_url=validate_base_url(creds.base_url))
+        except ProviderCatalogError as error:
+            raise LLMError(str(error), code="CONFIG_REQUIRED", status=400) from None
     attempts = max(1, int(retries if retries is not None else max_retries if max_retries is not None else DEFAULT_RETRIES) + 1)
     guard = _guard_output()
     budget = int(max_tokens)
@@ -1157,7 +1183,10 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
     key = endpoint_key if os.environ.get("NOVEL_FORGE_PROVIDER_CIRCUIT") != "0" else None
     quota_key = None
     if endpoint_key is not None and not _bypass_quota_blocks and os.environ.get("NOVEL_FORGE_QUOTA_FAST_FAIL") != "0":
-        quota_key = endpoint_key, creds.model
+        identity = siwc_profile if creds.provider == SIWC else hashlib.blake2b(
+            creds.api_key.encode(), key=_quota_hash_key, digest_size=16,
+        ).hexdigest()
+        quota_key = endpoint_key, creds.model, identity
 
     _check_quota_block(quota_key)
     _check_circuit(key)
@@ -1234,7 +1263,7 @@ async def test_connection(*, provider="deepseek", base_url="", api_key="", model
     siwc = str(provider).lower() == SIWC
     creds = (_Credentials(SIWC, SIWC_RESOURCE, "", model, "disabled") if siwc else
              await _resolve_credentials(provider, base_url, api_key, model, thinking_mode, False, store))
-    result = {"provider": creds.provider, "model": creds.model, "baseUrl": creds.base_url,
+    result = {"provider": creds.provider, "model": creds.model, "baseUrl": _public_base_url(creds.base_url) or "",
               "thinkingMode": creds.thinking_mode}
     try:
         if provider_requires_key(creds.provider) and not creds.api_key:

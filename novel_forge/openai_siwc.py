@@ -18,7 +18,7 @@ from uuid import uuid4
 import httpx
 import jwt
 
-from .rate_limits import parse_reset_hint, quota_retry_at
+from .rate_limits import long_quota_threshold, parse_reset_hint, quota_retry_at, retry_at_iso, seconds_until
 from .siwc_vault import SiwcVault
 
 
@@ -48,7 +48,7 @@ _TERMINAL_REFRESH = {
     "refresh_token_invalidated", "refresh_token_reused",
 }
 _RETRYABLE_ACCOUNT = {"subscription_sharing_user_unavailable", "subscription_sharing_usage_unavailable"}
-_QUOTA = "subscription_sharing_usage_limit_exceeded"
+_USAGE_CODES = {"subscription_sharing_usage_limit_exceeded", "usage_limit_reached", "usage_limit_exceeded"}
 
 
 class SiwcError(RuntimeError):
@@ -108,36 +108,41 @@ def _decode(response):
 
 def responses_error(status, payload, *, headers=None, text="", now_utc=None):
     error = payload.get("error") if isinstance(payload.get("error"), dict) else payload
-    code = error.get("code")
-    if not isinstance(code, str):
-        code = ""
-    hint = parse_reset_hint(headers=headers, text=text, payload=payload, now=now_utc)
-    metadata = dict(retry_after_ms=hint.retry_after_ms, quota_kind=hint.kind, reset_source=hint.source)
-    if code == _QUOTA or hint.scope == "long":
-        return SiwcError("SIWC_USAGE_LIMIT", 429, retry_at=quota_retry_at(hint, now_utc),
-                         quota_scope="long", **metadata)
-    if status == 429 or code in ("rate_limit_exceeded", "rate_limit_error"):
-        return SiwcError("SIWC_RATE_LIMIT", 429, retryable=True, quota_scope=hint.scope, **metadata)
-    if code in ("chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context"):
-        return SiwcError("SIWC_PERMISSION_REQUIRED", 403)
-    if status == 401 or code in ("invalid_token", "subscription_sharing_invalid_user"):
+    codes = {value.strip().lower() for value in (error.get("code"), error.get("type")) if isinstance(value, str)}
+    if status == 401 or codes & {"invalid_token", "subscription_sharing_invalid_user"}:
         return SiwcError("SIWC_LOGIN_REQUIRED", 401)
-    if code == "subscription_sharing_user_not_eligible":
+    if codes & {"chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context"}:
+        return SiwcError("SIWC_PERMISSION_REQUIRED", 403)
+    if "subscription_sharing_user_not_eligible" in codes:
         return SiwcError("SIWC_NOT_ELIGIBLE", 403, "此 ChatGPT 账号、工作区或策略不支持计划用量。")
-    if code == "subscription_sharing_route_not_supported":
+    if "subscription_sharing_route_not_supported" in codes:
         return SiwcError("SIWC_ROUTE_UNSUPPORTED", 403, "当前官方路由不可用于 ChatGPT 计划。")
-    if code == "subscription_sharing_unsupported_capability":
+    if status == 403:
+        return SiwcError("SIWC_FORBIDDEN", 403, "ChatGPT 拒绝此请求，请检查账号、授权和区域政策。")
+    if codes & _RETRYABLE_ACCOUNT:
+        return SiwcError("SIWC_ACCOUNT_UNAVAILABLE", 503, "暂时无法核对 ChatGPT 计划用量，请稍后重试。",
+                         retryable=True)
+    if status >= 500 or "server_error" in codes:
+        server_status = status if status >= 500 else 502
+        return SiwcError(f"HTTP_{server_status}", server_status, "ChatGPT 服务暂时不可用，请稍后重试。", retryable=True)
+    explicit_usage = bool(codes & _USAGE_CODES)
+    if status == 429 or explicit_usage or codes & {"rate_limit_exceeded", "rate_limit_error", "insufficient_quota"}:
+        hint = parse_reset_hint(headers=headers, text=text, payload=payload, now=now_utc)
+        metadata = dict(retry_after_ms=hint.retry_after_ms, quota_kind=hint.kind, reset_source=hint.source)
+        if explicit_usage or hint.scope == "long":
+            retry_at = quota_retry_at(hint, now_utc)
+            if explicit_usage and hint.kind != "billing":
+                metadata["quota_kind"] = "usage"
+                if (seconds_until(retry_at, now_utc) or 0) <= 0:
+                    wait = long_quota_threshold()
+                    retry_at = retry_at_iso(wait, now_utc)
+                    metadata.update(retry_after_ms=wait * 1000, reset_source="local:cooldown")
+            return SiwcError("SIWC_USAGE_LIMIT", 429, retry_at=retry_at, quota_scope="long", **metadata)
+        return SiwcError("SIWC_RATE_LIMIT", 429, retryable=True, quota_scope=hint.scope, **metadata)
+    if "subscription_sharing_unsupported_capability" in codes:
         param = error.get("param")
         suffix = f"（{param}）" if param in ("model", "input", "instructions", "tools", "service_tier") else ""
         return SiwcError("SIWC_CAPABILITY_UNSUPPORTED", 400, "当前模型或请求能力不受支持" + suffix + "。")
-    if code in _RETRYABLE_ACCOUNT:
-        return SiwcError("SIWC_ACCOUNT_UNAVAILABLE", 503, "暂时无法核对 ChatGPT 计划用量，请稍后重试。",
-                         retryable=True)
-    if status >= 500 or code == "server_error":
-        return SiwcError(f"HTTP_{status if status >= 500 else 502}", status if status >= 500 else 502,
-                         "ChatGPT 服务暂时不可用，请稍后重试。", retryable=True)
-    if status == 403:
-        return SiwcError("SIWC_FORBIDDEN", 403, "ChatGPT 拒绝此请求，请检查账号、授权和区域政策。")
     return SiwcError("SIWC_REQUEST_FAILED", status if status >= 400 else 502, "ChatGPT 请求未完成。")
 
 
@@ -534,6 +539,7 @@ class OpenAISiwc:
                         request.extensions["timeout"] = httpx.Timeout(None, connect=15).as_dict()
                     response = await client.send(request, stream=True, auth=None, follow_redirects=False)
                     self._streams.add(response)
+                    failed = False
                     try:
                         self.require_epoch(epoch)
                         if not response.is_success:
@@ -559,14 +565,34 @@ class OpenAISiwc:
                         accepted = True
                         yield response
                         return
+                    except BaseException as error:
+                        failed = True
+                        if isinstance(error, asyncio.CancelledError) and accepted and method == "POST":
+                            error.no_replay = True
+                        raise
                     finally:
                         self._streams.discard(response)
-                        await response.aclose()
-            except httpx.TimeoutException:
-                raise SiwcError("TIMEOUT", 408, "ChatGPT 请求超时。", retryable=True, no_replay=accepted) from None
+                        try:
+                            await response.aclose()
+                        except Exception as close_error:
+                            if not failed:
+                                if not (accepted and method == "POST"):
+                                    raise
+                                if isinstance(close_error, (TimeoutError, httpx.TimeoutException)):
+                                    raise SiwcError("TIMEOUT", 408, "ChatGPT 请求超时。", no_replay=True) from None
+                                raise SiwcError("NETWORK_ERROR", 502, "ChatGPT 连接中断。", no_replay=True) from None
+            except asyncio.CancelledError as cancelled:
+                if accepted and method == "POST":
+                    # asyncio.timeout chains this cancellation as the cause of its TimeoutError.
+                    cancelled.no_replay = True
+                raise
+            except (TimeoutError, httpx.TimeoutException):
+                raise SiwcError("TIMEOUT", 408, "ChatGPT 请求超时。", retryable=True,
+                                no_replay=accepted and method == "POST") from None
             except (httpx.RequestError, httpx.StreamError):
                 self.require_epoch(epoch)
-                raise SiwcError("NETWORK_ERROR", 502, "ChatGPT 连接中断。", retryable=True, no_replay=accepted) from None
+                raise SiwcError("NETWORK_ERROR", 502, "ChatGPT 连接中断。", retryable=True,
+                                no_replay=accepted and method == "POST") from None
 
     def require_epoch(self, epoch):
         self._require_enabled()

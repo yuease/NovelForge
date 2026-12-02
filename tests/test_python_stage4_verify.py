@@ -165,6 +165,15 @@ class PromptBudgetTests(unittest.TestCase):
 
 
 class LedgerTests(unittest.TestCase):
+    def test_unrelated_verbs_and_other_accounts_cannot_explain_changed_balance(self):
+        view = {"ledgerBalances": [*_LEDGER["ledgerBalances"], {"label": "布行账户", "value": "60两"}]}
+        for line in ("掌柜走入盐铺，盐铺余额0两。", "掌柜走入盐铺，布行进账30两，盐铺余额0两。",
+                     "盐铺收到三封信，盐铺余额0两。", "盐铺拿到账本，盐铺余额0两。"):
+            with self.subTest(line=line):
+                self.assertEqual(assess_ledger_delta({}, line, view)["issues"][0]["rule"], "balance_continuity")
+        self.assertEqual(assess_ledger_delta({}, "盐铺缴清罚款，盐铺余额0两。", view)["issues"], [])
+
+
     def test_amounts_aliases_and_conversion_declarations(self):
         plan = {
             "canonLocks": {"currencyAndEra": "1斤=16两；一贯=一千文", "identityAliases": [
@@ -201,6 +210,73 @@ class LedgerTests(unittest.TestCase):
                 self.assertEqual(result["cleanedDelta"]["memory"]["ledgerBalances"], [])
                 self.assertEqual(len(delta["memory"]["ledgerBalances"]), 1)
                 self.assertEqual(result["cleanedDelta"]["items"], delta["items"])
+
+    def test_transfer_verbs_require_direct_subject_and_affirmative_movement(self):
+        view = {"ledgerBalances": [{"label": "盐铺账户", "value": "100两", "updatedAtChapter": 1}]}
+        for verb in ("转出", "划出", "汇出", "取出", "转入", "划入", "汇入", "存入"):
+            balance = 70 if verb.endswith("出") else 130
+            body = f"盐铺{verb}30两，盐铺余额{balance}两。"
+            self.assertEqual(assess_ledger_delta(None, body, view)["issues"], [], body)
+        for balance in (0, 130):
+            body = f"盐铺看着布行掌柜收到30两，盐铺余额{balance}两。"
+            delta = _delta(body, value=f"{balance}两", change="+30两")
+            result = assess_ledger_delta(delta, body, view)
+            self.assertEqual(result["cleanedDelta"]["memory"]["ledgerBalances"], [])
+            self.assertEqual([row["rule"] for row in result["issues"]], ["balance_continuity"])
+        for clause in ("盐铺看着布行掌柜收到30两", "盐铺听闻布行掌柜进账", "盐铺未收到30两",
+                       "盐铺进账未到账", "盐铺进账没到账", "盐铺进账尚未到账", "盐铺进账未入账"):
+            body = clause + "，盐铺余额0两。"
+            self.assertEqual([row["rule"] for row in assess_ledger_delta(None, body, view)["issues"]],
+                             ["balance_continuity"], body)
+
+    def test_quantified_movement_particles_and_short_verbs(self):
+        view = {"ledgerBalances": [{"label": "盐铺账户", "value": "100两"}]}
+        for separator in ("，", ""):
+            for particle in ("了", "过", "共为"):
+                body = f"盐铺进账{particle}30两{separator}但尚未到账，盐铺余额0两。"
+                self.assertEqual([issue["rule"] for issue in assess_ledger_delta({}, body, view)["issues"]],
+                                 ["balance_continuity"], body)
+        for action, balance, change in (("花30两买米", 70, "-30两"), ("付30两", 70, "-30两"),
+                                        ("付出了30两", 70, "-30两"), ("花去了30两", 70, "-30两"),
+                                        ("花掉30两", 70, "-30两"), ("收回30两", 130, "+30两")):
+            body = f"盐铺{action}，盐铺余额{balance}两。"
+            self.assertEqual(assess_ledger_delta({}, body, view)["issues"], [], body)
+            delta = _delta(body, value=f"{balance}两", change=change)
+            self.assertEqual(assess_ledger_delta(delta, body, view)["cleanedDelta"], delta, body)
+        for action in ("花时间买米", "付之一笑", "收回目光"):
+            body = f"盐铺{action}，盐铺余额0两。"
+            self.assertEqual([issue["rule"] for issue in assess_ledger_delta({}, body, view)["issues"]],
+                             ["balance_continuity"], body)
+
+    def test_contrast_negation_and_prepositional_account_owner(self):
+        view = {"ledgerBalances": [{"label": label, "value": "100两"} for label in ("盐铺", "布行")]}
+        for action, qualifier in (("进账", "但尚未到账"), ("收到", "然而实际并未入账"), ("支付", "却没划出"),
+                                  ("付", "但实际没付这笔款"), ("付", "但实际尚未支付这30两"),
+                                  ("收", "但尚未收这笔钱"), ("收", "但尚未收到这30两货款")):
+            for separator in ("，", ""):
+                text = f"盐铺{action}30两{separator}{qualifier}，盐铺余额70两。"
+                self.assertEqual([issue["rule"] for issue in assess_ledger_delta({}, text, view)["issues"]],
+                                 ["balance_continuity"], text)
+        for text in ("盐铺付30两，但实际没付另一笔款，盐铺余额70两。",
+                     "盐铺付30两，但实际没付 另一笔款，盐铺余额70两。",
+                     "盐铺支付30两，但实际没支付 另一笔款，盐铺余额70两。",
+                     "盐铺付30两，但实际尚未支付那20两，盐铺余额70两。",
+                     "盐铺付30两，但实际没付 另一笔30两，盐铺余额70两。",
+                     "盐铺收30两，但尚未收其他款项，盐铺余额130两。",
+                     "盐铺收到30两，但尚未收到 其他款项，盐铺余额130两。",
+                     "盐铺付30两，但尚未收这笔钱，盐铺余额70两。"):
+            self.assertEqual(assess_ledger_delta({}, text, view)["issues"], [], text)
+        for movement in ("向布行支付", "替布行支付", "给布行支付", "对布行支付", "从布行收到"):
+            closing = "130两" if movement.endswith("收到") else "70两"
+            text = f"盐铺{movement}30两，盐铺余额{closing}，布行余额0两。"
+            issues = assess_ledger_delta({}, text, view)["issues"]
+            self.assertEqual([issue["ledgerRef"]["key"] for issue in issues], ["布行"], text)
+        named = {"ledgerBalances": [{"label": "向阳盐铺", "value": "100两"}]}
+        for clause in ("向阳盐铺支付30两", "向阳盐铺向布行支付30两"):
+            self.assertEqual(assess_ledger_delta({}, clause + "，向阳盐铺余额70两。", named)["issues"], [])
+        observer = "向阳盐铺向伙计打听布行掌柜收到30两，向阳盐铺余额0两。"
+        self.assertEqual([row["rule"] for row in assess_ledger_delta({}, observer, named)["issues"]],
+                         ["balance_continuity"])
 
     def test_continuity_uses_prior_account_and_actual_transactions(self):
         for body in ("账上只剩 0两。", "盐铺账户摊在案上。账上只剩 0两。", "【盐铺账户：余额0两】"):
@@ -273,6 +349,47 @@ class LedgerTests(unittest.TestCase):
 
 
 class LocalGateTests(unittest.TestCase):
+    def test_injury_actor_after_adverb_or_preposition(self):
+        facts = {"injuries": [{"character": "姚青", "description": "左臂骨折", "sourceChapter": 1}]}
+        for expected, prefixes in (
+            (False, "向 对 冲 朝 给 替 帮 把 被 让 离 跟 同 沈 小 我从未亲眼看 我没看到 我从未亲眼看见 我并没有看见 我看不见 我没能及时看到 我还没来得及看到 我来不及看到 我根本无法清楚地看见 他没能透过浓雾看见 我无法在黑暗中看见 我没能立即看到 他没能就近看见 他没能就近清楚地看见 他没能就地看见 他没能顺便看到 我没能在就寝前看到 我一直不能清楚地看见"),
+            (True, "随后 随即 接着 于是 此时 这时 当下 旋即 转瞬 立刻 马上 当即 忽然 突然 只见 便见 见 只听 转身 回身 我亲眼看 我看见 我看到 我看着 眼看 瞧见 望见 目睹 他没说话，只见 他不禁看见 他不动声色地看着 他一言不发地看着 他一言不发看着 他面无表情地看着 我非但没走反倒亲眼看 他没等灯亮就看见 他没等雾散就看见 他没等雾散就清楚地看见 他没回头便看见 他没回头便清楚地看见 他没说话看着"),
+        ):
+            for prefix in prefixes.split():
+                body = prefix + "姚青用完好无损的左臂推门"
+                issues = run_deterministic_checks(chapter_number=2, chapter_text=body, canonical_facts=facts,
+                                                  min_words=0)["issues"]
+                self.assertEqual(any(row["type"] == "injury_contradiction" for row in issues), expected, body)
+
+    def test_injury_predicates_and_similar_character_names(self):
+        facts = {"injuries": [{"character": "姚青", "description": "左臂骨折", "sourceChapter": 1}],
+                 "characters": {"顾姚青": {}}}
+        for phrase, expected in (("小姚青用完好无损的左臂推门", False), ("顾姚青的左臂完好无损", False),
+                                 ("沈姚青用完好无损的左臂推门", False), ("只见姚青的左臂完好无损", True),
+                                 ("忽然，姚青用完好无损的左臂推门", True), ("唯独姚青的左臂完好无损", True),
+                                 ("姚青的左臂完好无损", True), ("姚青的左臂仍然毫发无伤", True),
+                                 ("姚青用毫发无伤的左臂推门", True), ("姚青的右臂完好无损", False)):
+            issues = run_deterministic_checks(chapter_number=2, chapter_text=phrase, canonical_facts=facts,
+                                              min_words=0)["issues"]
+            self.assertEqual(any(row["type"] == "injury_contradiction" for row in issues), expected, phrase)
+
+    def test_secret_gate_ignores_invalid_lists_and_known_holders(self):
+        for excluded in (23, "甲乙", None, ("甲", "乙")):
+            facts = {"secrets": [{"secret": "门后有暗室", "holders": ["甲"], "revealedTo": ["乙"],
+                                  "excludedCharacters": excluded}]}
+            issues = run_deterministic_checks(chapter_number=2, chapter_text="甲早已知道门后有暗室。",
+                                              canonical_facts=facts, min_words=0)["issues"]
+            self.assertFalse(issues)
+
+    def test_injury_belongs_to_named_actor_and_legacy_secret_is_safe(self):
+        facts = {"injuries": [{"character": "姚青", "description": "左臂骨折", "sourceChapter": 1}],
+                 "secrets": [{"secret": {"旧数据": True}}]}
+        for subject, expected in (("姚青看见林默", False), ("林默", False), ("姚青", True)):
+            issues = run_deterministic_checks(chapter_number=2, chapter_text=subject + "用完好无损的左臂推门。",
+                                              canonical_facts=facts, min_words=0)["issues"]
+            self.assertEqual(any(row["type"] == "injury_contradiction" for row in issues), expected)
+
+
     def test_real_meta_text_is_fatal_in_both_dialogue_and_narration(self):
         for number, body in ((80, "“把第78章大秦五原关樟木箱里……”"),
                              (200, "随着第199章因果闭环达成，他合上箱盖。"),

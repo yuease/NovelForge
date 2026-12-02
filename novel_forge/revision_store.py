@@ -25,6 +25,10 @@ class RevisionStore:
                     snapshot TEXT NOT NULL, metadata TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS revision_jobs ON revision_runs(job_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS targeted_requests (
+                    job_id TEXT NOT NULL, request_id TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES revision_runs(id),
+                    PRIMARY KEY(job_id, request_id)
+                );
                 CREATE TABLE IF NOT EXISTS revision_units (
                     run_id TEXT NOT NULL REFERENCES revision_runs(id),
                     kind TEXT NOT NULL, slot TEXT NOT NULL, payload TEXT NOT NULL,
@@ -41,10 +45,103 @@ class RevisionStore:
         db.execute("PRAGMA foreign_keys=ON")
         return db
 
-    def create(self, run_id, job_id, snapshot, metadata):
+    def targeted_request(self, job_id, request_id):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT run_id FROM targeted_requests WHERE job_id=? AND request_id=?",
+                             (job_id, request_id)).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
+    def _legacy_targeted_matches(db, job_id, *, run_id=None, source, plan, since):
+        rows = db.execute("""
+            SELECT r.id, r.metadata, u.payload FROM revision_runs r
+            LEFT JOIN revision_units u ON u.run_id=r.id AND u.kind='v2-hotfix' AND u.slot='1'
+            WHERE r.job_id=? AND (
+                json_extract(r.metadata, '$.targeted')=1
+                OR (u.run_id IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM revision_units r0 WHERE r0.run_id=r.id AND r0.kind='v2-result' AND r0.slot='0'
+                ))
+            )
+              AND NOT EXISTS (SELECT 1 FROM targeted_requests t WHERE t.run_id=r.id)
+              AND ((? IS NOT NULL AND r.id=?) OR (? IS NULL AND (? IS NULL OR julianday(r.created_at)>=julianday(?))))
+            """, (job_id, run_id, run_id, run_id, since, since))
+        matches, uncertain = set(), set()
+        for key, metadata, product in rows:
+            if run_id == key:
+                matches.add(key)
+                continue
+            record = json.loads(metadata)
+            directive = json.loads(product) if product else {}
+            work = record.get("work") or {}
+            amendment = dict(directive.get("amendment") or {})
+            amendment.pop("chapters", None)
+            if ((source is not None and record.get("sourceVersion") != source) or directive.get("note") != plan.get("note")
+                    or amendment != (plan.get("amendment") or {})):
+                continue
+            if work.get("turn") != 1 or work.get("attempt") != 0:
+                # Repair rounds replace work.targets, so they no longer identify the original scope.
+                uncertain.add(key)
+            elif (work.get("targets") == plan.get("chapters")
+                    and work.get("reviewChapters", []) == plan.get("reviewChapters", [])):
+                matches.add(key)
+        return matches, uncertain
+
+    def has_unclaimed_targeted_run(self, job_id, *, source, plan, since, dispatched_orders):
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            matches, uncertain = self._legacy_targeted_matches(db, job_id, source=source, plan=plan, since=since)
+            unclaimed = matches | uncertain
+            if not unclaimed:
+                return False
+            bound = {row[0] for row in db.execute("SELECT request_id FROM targeted_requests WHERE job_id=?", (job_id,))}
+            for request_id, order in dispatched_orders:
+                if request_id in bound:
+                    continue
+                owned, ambiguous = self._legacy_targeted_matches(db, job_id, **order)
+                if len(owned) == 1 and not ambiguous:
+                    unclaimed -= owned
+            return bool(unclaimed)
+
+    def recover_targeted_request(self, job_id, request_id, *, run_id, source, plan, since):
+        """Bind an old desk order only when its original run can be identified."""
         with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT run_id FROM targeted_requests WHERE job_id=? AND request_id=?",
+                                  (job_id, request_id)).fetchone()
+            if existing:
+                return existing[0]
+            if not run_id and not source:
+                return None
+            matches, uncertain = self._legacy_targeted_matches(db, job_id, run_id=run_id, source=source, plan=plan, since=since)
+            if len(matches) == 1 and not uncertain:
+                match, = matches
+                db.execute("INSERT INTO targeted_requests VALUES (?, ?, ?)", (job_id, request_id, match))
+                return match
+            return None
+
+    def has_other_running(self, job_id, run_id):
+        with closing(self.connect()) as db:
+            return db.execute(
+                """SELECT 1 FROM revision_runs WHERE job_id=? AND id!=? AND status='running'
+                   AND json_extract(metadata, '$.workflowVersion')=2 LIMIT 1""",
+                (job_id, run_id),
+            ).fetchone() is not None
+
+    def create(self, run_id, job_id, snapshot, metadata, *, products=(), request_id=None):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if request_id:
+                existing = db.execute("SELECT run_id FROM targeted_requests WHERE job_id=? AND request_id=?",
+                                      (job_id, request_id)).fetchone()
+                if existing:
+                    return existing[0]
             db.execute("INSERT INTO revision_runs VALUES(?, ?, ?, 'paused', ?, ?)",
                        (run_id, job_id, timestamp(), compact_json(snapshot), compact_json(metadata)))
+            db.executemany("INSERT INTO revision_units VALUES (?, ?, ?, ?)",
+                           [(run_id, kind, str(slot), compact_json(value)) for kind, slot, value in products])
+            if request_id:
+                db.execute("INSERT INTO targeted_requests VALUES (?, ?, ?)", (job_id, request_id, run_id))
+        return run_id
 
     def get(self, run_id):
         with closing(self.connect()) as db:
@@ -158,9 +255,16 @@ class RevisionStore:
         return json.loads(row[0]) if row else None
 
     def save(self, run_id, kind, slot, value):
+        self.save_products(run_id, [(kind, slot, value)])
+
+    def save_products(self, run_id, products):
         with closing(self.connect()) as db, db:
-            db.execute("INSERT OR REPLACE INTO revision_units VALUES(?, ?, ?, ?)",
-                       (run_id, kind, slot, compact_json(value)))
+            self._write_products(db, run_id, products)
+
+    @staticmethod
+    def _write_products(db, run_id, products):
+        db.executemany("INSERT OR REPLACE INTO revision_units VALUES (?, ?, ?, ?)",
+                       [(run_id, kind, str(slot), compact_json(value)) for kind, slot, value in products])
 
     def count(self, run_id, kind):
         with closing(self.connect()) as db:
@@ -181,10 +285,7 @@ class RevisionStore:
             current = json.loads(metadata)
             if expected and any(current.get(key) != value for key, value in expected.items()):
                 return False
-            db.executemany(
-                "INSERT OR REPLACE INTO revision_units VALUES (?, ?, ?, ?)",
-                [(run_id, kind, str(slot), compact_json(value)) for kind, slot, value in products],
-            )
+            self._write_products(db, run_id, products)
             current.update(patch, updatedAt=timestamp())
             db.execute("UPDATE revision_runs SET status=?,metadata=? WHERE id=?",
                        (status or old_status, compact_json(current), run_id))

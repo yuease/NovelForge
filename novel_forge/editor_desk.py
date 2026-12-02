@@ -9,6 +9,7 @@ import os
 import re
 import time
 from collections import Counter
+from contextlib import closing
 from difflib import unified_diff
 from typing import TypedDict
 from uuid import uuid4
@@ -1214,7 +1215,7 @@ class EditorDesk:
                 "role": "assistant", "content": result.get("text") or "",
                 "toolCalls": result.get("toolCalls") or [],
             }
-            tool_calls = [c for c in (result.get("toolCalls") or [])[:MAX_TOOLS_PER_ROUND] if isinstance(c, dict)]
+            tool_calls = [c for c in (result.get("toolCalls") or []) if isinstance(c, dict)]
             if tool_calls and can_retrieve:
                 messages.append(assistant_msg)
                 return {"messages": messages, "compactions": compactions, "lastCompactRound": last_compact_round,
@@ -1272,11 +1273,12 @@ class EditorDesk:
 
             # Process evidence tools first so action tools in the same parallel batch see newly fetched evidence.
             action_names = {"submit_revision_plan", "submit_recovery_plan", "save_conversation_summary"}
+            allowed = pending[:MAX_TOOLS_PER_ROUND]
             ordered_indices = [
-                *[idx for idx, call in enumerate(pending) if call.get("name") not in action_names],
-                *[idx for idx, call in enumerate(pending) if call.get("name") in action_names],
+                *[idx for idx, call in enumerate(allowed) if call.get("name") not in action_names],
+                *[idx for idx, call in enumerate(allowed) if call.get("name") in action_names],
             ]
-            outputs = [None] * len(pending)
+            outputs = [None] * len(allowed) + [{"error": "本轮超限未执行"}] * (len(pending) - len(allowed))
 
             for idx in ordered_indices:
                 call = pending[idx]
@@ -1641,6 +1643,34 @@ class EditorDesk:
             return []
         return sorted(set(values))
 
+    def _other_dispatched_orders(self, job_id, request_id):
+        # A legacy turn may be older than the chat history window and lack a run ID.
+        with closing(self.store.connect()) as db:
+            rows = db.execute("""
+                SELECT request_id, created_at, json_extract(answer, '$.plan'), json_extract(answer, '$.runId')
+                FROM editor_turns WHERE job_id=? AND request_id<>?
+                  AND (json_type(answer, '$.plan.dispatched')='true'
+                       OR json_extract(answer, '$.plan.status')='dispatched')
+                """, (job_id, request_id)).fetchall()
+        for key, created, raw_plan, answer_run in rows:
+            plan = json.loads(raw_plan)
+            claims = {}
+            if plan.get("token"):
+                try:
+                    claims = self._verify(plan["token"], "返修单")
+                except WorkerError:
+                    continue
+                if (claims.get("job") != job_id or claims.get("requestId") != key
+                        or claims.get("mode", "repair") != "targeted"):
+                    continue
+            elif plan.get("mode", "targeted") != "targeted":
+                continue
+            payload = claims.get("payload") or plan
+            guard = claims.get("guard") or plan.get("guard") or {}
+            yield key, {"plan": payload, "source": guard.get("sourceVersion") or plan.get("sourceVersion"), "since": created,
+                        "run_id": plan.get("runId") or answer_run or payload.get("runId")
+                        or claims.get("runId") or claims.get("run")}
+
     async def dispatch(self, job_id, token):
         claims = self._verify(token, "返修单")
         if claims.get("kind", "plan") != "plan" or claims["job"] != job_id or claims["expires"] < time.time():
@@ -1649,10 +1679,18 @@ class EditorDesk:
         if mode == "targeted":
             settings = await asyncio.to_thread(self.store.settings, job_id)
             guard = claims.get("guard") or {}
+            turn = await asyncio.to_thread(self.store.turn, job_id, claims["requestId"])
+            answer = (turn or {}).get("answer", {})
+            plan = answer.get("plan") or {}
             revision = await self.revisions.start_targeted(
                 job_id, claims["payload"],
                 expected_source_version=guard.get("sourceVersion"),
-                preferred_model=settings.get("model"),
+                preferred_model=settings.get("model"), request_id=claims["requestId"],
+                dispatched=plan.get("dispatched") is True or plan.get("status") == "dispatched",
+                issued_at=(turn or {}).get("createdAt"),
+                dispatched_orders=self._other_dispatched_orders(job_id, claims["requestId"]),
+                original_run=(plan.get("runId") or answer.get("runId") or claims["payload"].get("runId")
+                              or claims.get("runId") or claims.get("run")),
             )
         else:
             guard = dict(claims["guard"])

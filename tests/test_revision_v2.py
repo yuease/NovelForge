@@ -14,6 +14,7 @@ from novel_forge.revision_checks import RevisionContentError, audited_evidence, 
 from novel_forge.revision_store import RevisionStore
 from novel_forge.revision_v2 import RevisionWorkflowV2, validated_semantic_outcomes
 from novel_forge.revision_v2_checks import (
+    confirmed_validation_patches, ordinary_decision,
     adjudication_evidence, edit_patches, located_evidence, merge_semantic_delta, recheck_repairs, repair_feedback, scope,
     unique_at, validated_decision_batch, validated_ledger_core, validated_plan, verified_repair,
 )
@@ -480,6 +481,349 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
             later = wf.load(self.run, "v2-result", record["candidateTurn"])
             self.assertEqual([item["chapter"] for item in later["validationPending"]], [4])
         await self.start(manuscript, worker, scenario)
+
+    async def test_independent_deferred_patch_requires_scoped_review_with_current_evidence(self):
+        manuscript = Manuscript()
+
+        class PatchReviewWorker(Worker):
+            proof = "不存在的引文"
+            apply_change = False
+            async def request(self, action, **args):
+                result = await super().request(action, **args)
+                if action == "revision-model":
+                    role, data, _ = self.calls[-1]
+                    if self.apply_change and role == "editor" and 4 in data["editableChapters"]:
+                        response = json.loads(result["text"])
+                        response["patches"].append({"chapter": 4, "field": "content", "mode": "exact",
+                                                    "before": "第4章开头。", "after": "换稿", "reason": "落实原意见"})
+                        return {"text": json.dumps(response)}
+                    if role == "verifier" and data.get("validationChecks"):
+                        check, = data["validationChecks"]
+                        review = {"id": check["id"], "status": "fixed", "chapter": 4, "field": "content",
+                                  "quote": self.proof, "reason": "已核验当前正文，原意见已满足。"}
+                        return {"text": json.dumps({**json.loads(result["text"]), "validationReviews": [review]})}
+                return result
+        worker = PatchReviewWorker(manuscript)
+        worker.break_unit = True
+
+        async def scenario(_, __):
+            wf = self.workflow
+            first = await self.settled()
+            pending, = wf.load(self.run, "v2-result", first["candidateTurn"])["validationPending"]
+            self.assertTrue(pending["id"].startswith("VP-"))
+            worker.break_unit = False
+            for proof, changed, status in (("不存在的引文", False, "needs_review"), ("第4章开头。", False, "needs_review"),
+                                           ("换稿", True, "ready")):
+                worker.proof, worker.apply_change = proof, changed
+                await wf.action("story", self.run, "repair", {"chapters": [4], "note": "核实遗漏的补丁"})
+                record = await self.settled()
+                self.assertEqual(record["status"], status, record)
+            await wf.action("story", self.run, "apply", {k: record[k] for k in ("candidateTurn", "candidateHash")})
+            self.assertEqual(len(worker.applied), 1)
+        await self.start(manuscript, worker, scenario)
+
+    def test_patch_confirmation_rejects_duplicate_conflicting_and_unrelated_quotes(self):
+        target = {"id": "patch", "chapter": 4, "field": "content", "anchor": "旧句", "proposedText": "修改后的句子"}
+        original = {4: {"content": "没被改动的引文。旧句。"}}
+        book = {4: {"content": "没被改动的引文。修改后的句子。"}}
+        reply = {"id": "patch", "status": "fixed", "reason": "已逐字核对", "chapter": 4, "quote": "修改后的句子。"}
+        for replies, expected in (([reply], ["patch"]), ([reply, reply], []),
+                ([{**reply, "status": "open"}, reply], []), ([{**reply, "quote": "没被改动的引文。"}], [])):
+            with self.subTest(replies=replies):
+                self.assertEqual(confirmed_validation_patches({"validationReviews": replies}, [target], book, original), expected)
+
+    def test_validation_patch_rejects_replacement_appended_outside_anchor(self):
+        source = "原来的开场白。走廊静得很。大门再次关上。"
+        target = {"id": "VP-a", "chapter": 1, "field": "content", "anchor": "原来的开场白", "proposedText": "换个开头"}
+        reply = {"id": "VP-a", "status": "fixed", "reason": "检查开场", "chapter": 1, "quote": "换个开头"}
+        for current, expected in ((source + "换个开头", []), (source.replace("原来的开场白", "换个开头"), ["VP-a"])):
+            with self.subTest(current=current):
+                self.assertEqual(confirmed_validation_patches({"validationReviews": [reply]}, [target],
+                                 {1: {"content": current}}, {1: {"content": source}}), expected)
+
+    def test_duplicate_anchor_deletion_requires_local_unique_join(self):
+        source = "楼下传来脚步。灯亮了。他停住脚步。隔壁有些嘈杂。灯亮了。天快亮了。"
+        base = {1: {"content": source}}
+        patch = {"chapter": 1, "field": "content", "mode": "exact", "before": "灯亮了。", "after": "", "reason": "去重"}
+        target, = edit_patches({"patches": [patch], "coverage": []}, base, {1}, [], allow_deferred=True)["deferred"]
+        candidate = {1: {"content": source.replace("灯亮了。", "", 1)}}
+        for quote, expected in (("天快亮了。", []), ("灯亮了。", []), ("脚步。他停住", [target["id"]])):
+            reply = {"id": target["id"], "status": "fixed", "reason": "检查删句", "chapter": 1, "quote": quote}
+            with self.subTest(quote=quote):
+                self.assertEqual(confirmed_validation_patches({"validationReviews": [reply]}, [target], candidate, base), expected)
+
+    def test_legacy_validation_without_proposed_text_requires_changed_target(self):
+        source = "长夜终于过去。隔壁的风停了。"
+        target = {"id": "old", "chapter": 1, "field": "content", "anchor": "长夜终于过去。"}
+        current = {1: {"content": source.replace("长夜终于过去", "晨光爬过窗棂")}}
+        for quote, expected in (("隔壁的风停了。", []), ("晨光爬过窗棂", ["old"])):
+            reply = {"id": "old", "status": "fixed", "reason": "已核实", "chapter": 1, "quote": quote}
+            with self.subTest(quote=quote):
+                self.assertEqual(confirmed_validation_patches({"validationReviews": [reply]}, [target],
+                                 current, {1: {"content": source}}), expected)
+                self.assertEqual(confirmed_validation_patches({"validationReviews": [reply]}, [target], current, {}), [])
+
+    async def test_legacy_pending_body_requires_change_after_failed_candidate(self):
+        manuscript = Manuscript()
+        prior_text, repaired_text = "她在门口停步。", "她推开了门。"
+
+        class LegacyWorker(Worker):
+            repair_body = False
+
+            async def request(self, action, **args):
+                response = await super().request(action, **args)
+                if action != "revision-model":
+                    return response
+                role, data, _ = self.calls[-1]
+                value = json.loads(response["text"])
+                if role == "editor" and 4 in data["editableChapters"]:
+                    if not data["feedback"]:
+                        field, before, after = "content", "第4章开头。", prior_text
+                    elif self.repair_body:
+                        field, before, after = "content", prior_text, repaired_text
+                    else:
+                        field, before, after = "title", "第4章", "门前"
+                    value["patches"].append({"chapter": 4, "field": field, "mode": "exact", "before": before,
+                                             "after": after, "reason": "调整开场"})
+                if role == "verifier" and data.get("validationChecks"):
+                    check, = data["validationChecks"]
+                    value["validationReviews"] = [{"id": check["id"], "chapter": 4, "field": "content",
+                                                   "status": "fixed", "reason": "已核对开场",
+                                                   "quote": repaired_text if self.repair_body else prior_text}]
+                return {"text": json.dumps(value)}
+
+        worker = LegacyWorker(manuscript)
+        async def scenario(_, __):
+            wf = self.workflow
+            first = await self.settled()
+            turn = first["candidateTurn"]
+            result = wf.load(self.run, "v2-result", turn)
+            self.assertIn(prior_text, result["candidate"][3]["content"])
+            legacy = {"id": "VP-old", "stage": "edit", "chapter": 4, "field": "content",
+                      "anchor": "第4章开头。", "reason": "原意见待核对"}
+            wf.commit(self.run, status="needs_review",
+                      products=[("v2-result", turn, {**result, "validationPending": [legacy]})])
+            for repair_body, expected in ((False, "needs_review"), (True, "ready")):
+                worker.repair_body = repair_body
+                await wf.action("story", self.run, "repair", {"chapters": [4], "note": "调整开场"})
+                record = await self.settled()
+                updated = wf.load(self.run, "v2-result", record["candidateTurn"])
+                self.assertEqual(record["status"], expected, record)
+                self.assertEqual(updated["candidate"][3]["title"], "门前")
+                if not worker.repair_body:
+                    self.assertEqual(updated["candidate"][3]["content"], result["candidate"][3]["content"])
+                    self.assertEqual([row["id"] for row in updated["validationPending"]], ["VP-old"])
+        await self.start(manuscript, worker, scenario)
+
+    def test_repair_quote_must_cover_changed_target_field(self):
+        base = {6: {"title": "蓝灯仍指向东边", "content": LINK_OLD + "旅人早已离开码头。"}}
+        ledger = {"rules": [], "authorAmendments": [{"after": LINK_RULE, "chapters": [6]}]}
+        finding = verified_repair({"chapter": 6, "quote": LINK_OLD, "priority": "P1", "requiresDecision": False,
+                                   "problem": "方位错误", "fix": "改为东侧", "affectedChapters": [6],
+                                   "basis": [{"authorQuote": LINK_RULE}]}, base, {6}, {6}, ledger, "终审")
+        candidate = {6: {"title": "换了章名的新正文", "content": base[6]["content"].replace(LINK_OLD, LINK_FIXED)}}
+        for field, quote, expected in (("title", candidate[6]["title"], "open"), ("content", "旅人早已离开码头。", "open"),
+                                       ("content", LINK_FIXED, "fixed")):
+            with self.subTest(field=field, quote=quote):
+                reply = {"id": finding["repair"]["id"], "status": "fixed", "reason": "已核对", "chapter": 6,
+                         "field": field, "quote": quote}
+                _, reviews = recheck_repairs({"repairChecks": [reply]}, [finding], candidate, {6}, ledger, base)
+                self.assertEqual(reviews[0]["status"], expected)
+
+    async def test_title_only_edit_cannot_close_deferred_content_repair(self):
+        manuscript = Manuscript()
+
+        class TitleWorker(ReviewWorker):
+            async def request(self, action, **args):
+                response = await super().request(action, **args)
+                if action != "revision-model":
+                    return response
+                role, data, _ = self.calls[-1]
+                value = json.loads(response["text"])
+                if role == "editor" and 6 in data["editableChapters"] and data["feedback"]:
+                    change, = value["patches"]
+                    change.update(before="不存在的正文锚点", repairIds=[data["feedback"][0]["repair"]["id"]])
+                    title = next(row["title"] for row in data["chapters"] if row["chapterNumber"] == 6)
+                    value["patches"].append({"chapter": 6, "field": "title", "mode": "exact", "before": title,
+                                             "after": title + " 灯下", "reason": "只改章名"})
+                if role == "verifier" and data.get("repairChecks"):
+                    value["repairChecks"][0]["quote"] = LINK_OLD
+                return {"text": json.dumps(value)}
+
+        async def scenario(_, __):
+            record = await self.settled()
+            self.assertEqual(record["status"], "needs_review", record)
+            result = self.workflow.load(self.run, "v2-result", record["candidateTurn"])
+            self.assertTrue(result["validationPending"])
+            self.assertEqual({row["status"] for row in result["repairReviews"]}, {"open"})
+        await self.start(manuscript, TitleWorker(manuscript), scenario)
+
+    async def test_patch_confirmation_survives_remote_repair_until_field_changes(self):
+        manuscript = Manuscript()
+
+        class IncrementalWorker(ReviewWorker):
+            editing = False
+            undo = False
+
+            async def request(self, action, **args):
+                response = await super().request(action, **args)
+                if action != "revision-model":
+                    return response
+                role, data, _ = self.calls[-1]
+                value = json.loads(response["text"])
+                if role == "verifier" and not self.editing:
+                    value["findings"] = []
+                if self.editing and role == "editor" and 4 in data["editableChapters"]:
+                    before, after = ("换稿", "另写开头") if self.undo else ("第4章开头。", "换稿")
+                    value["patches"].append({"chapter": 4, "field": "content", "mode": "exact",
+                                             "before": before, "after": after, "reason": "重写开头"})
+                if (self.editing and role == "editor" and 6 in data["editableChapters"]
+                        and not any(item.get("repair") for item in data["feedback"])):
+                    value["patches"].append({"chapter": 6, "field": "content", "mode": "exact",
+                                             "before": "第6章开头。", "after": "她停下脚步。", "reason": "调整开场"})
+                if role == "verifier" and data.get("validationChecks"):
+                    check, = data["validationChecks"]
+                    value["validationReviews"] = [{**check, "status": "fixed", "reason": "改文可见", "quote": "换稿"}]
+                return {"text": json.dumps(value)}
+
+        worker = IncrementalWorker(manuscript)
+        worker.break_unit = True
+        async def scenario(_, __):
+            wf = self.workflow
+            self.assertEqual((await self.settled())["status"], "needs_review")
+            worker.break_unit, worker.editing = False, True
+            await wf.action("story", self.run, "repair", {"chapters": [4, 6], "note": "调整开头及方位"})
+            record = await self.settled()
+            self.assertEqual(record["status"], "ready", record)
+            self.assertEqual(record["work"]["attempt"], 1)
+            self.assertNotIn(4, record["affectedChapters"])
+            worker.undo = True
+            await wf.action("story", self.run, "repair", {"chapters": [4], "note": "重新修改该字段"})
+            record = await self.settled()
+            self.assertEqual(record["status"], "needs_review", record)
+            self.assertEqual(wf.load(self.run, "v2-result", record["candidateTurn"])["validationPending"][0]["chapter"], 4)
+        await self.start(manuscript, worker, scenario)
+
+    async def test_deferred_feedback_patch_closes_on_verified_rf_repair(self):
+        manuscript = Manuscript()
+        class FeedbackWorker(ReviewWorker):
+            async def request(self, action, **args):
+                response = await super().request(action, **args)
+                if action != "revision-model":
+                    return response
+                role, data, _ = self.calls[-1]
+                value = json.loads(response["text"])
+                if role == "editor" and data["feedback"] and 6 in data["editableChapters"]:
+                    change, = value["patches"]
+                    change["repairIds"] = [data["feedback"][0]["repair"]["id"]]
+                    if data["feedback"][0]["problem"] != "需要再次修改":
+                        change["before"] = "未能找到的原句"
+                if role == "verifier" and data.get("repairChecks") and any(
+                        LINK_OLD in row["content"] for row in data["candidate"]):
+                    value["repairChecks"][0].update(status="open", reason="需要再次修改")
+                return {"text": json.dumps(value)}
+        worker = FeedbackWorker(manuscript)
+        async def scenario(_, __):
+            record = await self.settled()
+            self.assertEqual(record["status"], "ready", record)
+            pending, = self.workflow.load(self.run, "v2-validation-edit", "v2-edit-0-1")
+            self.assertEqual(pending["issueIds"], [])
+            fixed, = self.workflow.load(self.run, "v2-repair-review", "0-2")
+            self.assertEqual((pending["repairIds"], fixed["status"]), ([fixed["id"]], "fixed"))
+        await self.start(manuscript, worker, scenario)
+
+    def test_repair_ids_require_matching_feedback_chapter_and_field(self):
+        raw = {"patches": [{"chapter": 1, "field": "content", "mode": "exact", "before": "错引",
+                            "after": "改文", "reason": "修正", "issueIds": [], "repairIds": ["RF-1"]}], "coverage": []}
+        for targets in ({}, {"RF-1": {"chapter": 2, "field": "content"}}, {"RF-1": {"chapter": 1, "field": "title"}}):
+            with self.subTest(targets=targets), self.assertRaises(RevisionContentError):
+                edit_patches(raw, {1: {"content": "原文"}}, {1}, [], allow_deferred=True, repairs=targets)
+
+    def test_global_author_amendment_protects_and_supplies_repair_basis(self):
+        ledger = {"rules": [], "authorAmendments": [{"after": LINK_RULE, "chapters": []}]}
+        finding = {"chapter": 6, "quote": LINK_OLD, "priority": "P1", "problem": "方位错误", "fix": "改为东侧",
+                   "requiresDecision": False, "basis": [{"authorQuote": LINK_RULE}], "affectedChapters": [6]}
+        self.assertIsNotNone(verified_repair(finding, {6: {"content": LINK_OLD}}, {6}, {6}, ledger, "终审"))
+        self.assertFalse(ordinary_decision({**finding, "id": "R1", "category": "plot"}, {}, ledger))
+
+    async def test_initial_targeted_empty_remote_chapter_can_be_restored(self):
+        manuscript = Manuscript()
+        manuscript.rows[-1]["content"] = ""
+        worker = Worker(manuscript)
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
+            async with AsyncSqliteSaver.from_conn_string(str(path / "graph.sqlite3")) as saver:
+                wf = RevisionWorkflowV2(path, manuscript, worker, saver)
+                self.run = (await wf.start_targeted("story", {"note": "核对道具", "chapters": [8]}))["id"]
+                try:
+                    record = await self.settled(wf)
+                    self.assertEqual(record["status"], "waiting_source", record)
+                    defect, = record["sourceDefects"]
+                    self.assertEqual((defect["chapter"], defect["field"]), (12, "content"))
+                    self.assertEqual(wf.load(self.run, "v2-audit-summary")["defects"], [defect])
+                    await wf.action("story", self.run, "restore", {"chapter": 12, "field": "content",
+                                    "text": "作者提供的完整原文。", "evidence": "原始备份"})
+                    record = await self.settled(wf)
+                    self.assertEqual((record["status"], record["sourceDefects"]), ("ready", []))
+                    self.assertEqual(wf.load(self.run, "v2-audit-summary")["defects"], [])
+                    self.assertEqual(wf.draft(self.run)[12]["content"], "作者提供的完整原文。")
+                    self.assertEqual({n for role, data, _ in worker.calls if role == "editor"
+                                      for n in data["editableChapters"]}, {8})
+                finally:
+                    await wf.close()
+
+    async def test_partial_amendment_preserves_other_chapters(self):
+        manuscript = Manuscript()
+        worker = Worker(manuscript)
+        async def scenario(_, __):
+            wf = self.workflow
+            record = await self.settled()
+            ledger = wf.v2_ledger(self.run, record)
+            worker.calls.clear()
+            prior = {"before": "道具", "after": OLD_TOOL, "evidence": "旧作者意见", "chapters": [7, 8]}
+            wf.store.save(self.run, "v2-ledger", str(record["ledgerVersion"]), {**ledger, "authorAmendments": [prior]})
+            await wf.action("story", self.run, "repair", {"chapters": [8], "note": "更新第八章道具",
+                            "amendment": {"before": OLD_TOOL, "after": NEW_TOOL, "evidence": "新作者意见"}})
+            record = await self.settled()
+            self.assertEqual(record["status"], "ready", record)
+            old, new = wf.v2_ledger(self.run, record)["authorAmendments"]
+            self.assertEqual(old, {**prior, "chapters": [7]})
+            self.assertEqual(new["chapters"], [8])
+            self.assertNotIn(7, [n for role, data, _ in worker.calls if role == "editor" for n in data["editableChapters"]])
+        await self.start(manuscript, worker, scenario)
+
+    async def test_targeted_continuation_reaudits_full_book_and_restores_cycle_base(self):
+        manuscript = Manuscript()
+        worker = Worker(manuscript)
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
+            async with AsyncSqliteSaver.from_conn_string(str(path / "graph.sqlite3")) as saver:
+                wf = RevisionWorkflowV2(path, manuscript, worker, saver)
+                run = (await wf.start_targeted("story", {"note": "核实道具", "chapters": [8]}))["id"]
+                self.run = run
+                record = await self.settled(wf)
+                self.assertEqual(record["status"], "ready", record)
+                turn = record["candidateTurn"]
+                # Simulate a candidate saved before initial targeted preflight was introduced.
+                legacy = wf.load(run, "v2-result", turn)
+                legacy["candidate"][-1]["content"] = ""
+                legacy["candidateHash"] = fingerprint(legacy["candidate"])
+                wf.commit(run, products=[("v2-result", turn, legacy)], candidateHash=legacy["candidateHash"])
+                wf.store.save(run, "candidate-evaluation", str(turn), {"status": "completed", "report": manuscript.report,
+                              "candidateHash": legacy["candidateHash"], "isMock": False})
+                await wf.action("story", run, "continue-round", {"turn": turn})
+                record = await self.settled(wf)
+                self.assertEqual(record["status"], "waiting_source", record)
+                self.assertTrue(wf.load(run, "v2-audit-summary")["issues"])
+                restored = "可靠的十二章完整正文。"
+                await wf.action("story", run, "restore", {"chapter": 12, "field": "content", "text": restored, "evidence": "备份"})
+                record = await self.settled(wf)
+                self.assertEqual(record["status"], "ready", record)
+                self.assertEqual(wf.load(run, "v2-base")[-1]["content"], restored)
+                self.assertEqual(wf.draft(run)[12]["content"], restored)
+                reviewed = {n for role, data, _ in worker.calls if role == "verifier" for n in data["numbers"]}
+                self.assertEqual(reviewed, set(range(1, 13)))
+                await wf.close()
 
     async def test_missing_soft_outcome_persists_open_and_strict_mode_retries_only_that_receipt(self):
         manuscript = Manuscript()
@@ -1052,18 +1396,14 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
                     tool_msgs = [m for m in msgs if m.get("role") == "tool"]
                     if role == "verifier" and 8 in data["numbers"] and not data.get("repairChecks") and not tool_msgs:
                         self.verifier_tool_events.append(("requested_tools", [t["name"] for t in body["tools"]]))
-                        return {
-                            "text": "",
-                            "toolCalls": [{"id": "vc_1", "name": "read_chapter",
-                                           "arguments": {"version": "candidate", "chapter": 1}}],
-                            "assistantMessage": {
-                                "role": "assistant", "content": "",
-                                "toolCalls": [{"id": "vc_1", "name": "read_chapter",
-                                               "arguments": {"version": "candidate", "chapter": 1}}],
-                            },
-                        }
+                        calls = [{"id": f"vc_{n}", "name": "read_chapter",
+                                  "arguments": {"version": "candidate", "chapter": n}} for n in range(1, 8)]
+                        return {"text": "", "toolCalls": calls, "assistantMessage": {
+                            "role": "assistant", "content": "", "toolCalls": calls}}
                     if role == "verifier" and 8 in data["numbers"] and not data.get("repairChecks") and tool_msgs:
                         self.verifier_tool_events.append(("received_tool_output", tool_msgs[0]["content"]))
+                        self.verifier_tool_events.append(("paired", [m["toolCallId"] for m in tool_msgs],
+                                                          tool_msgs[-1]["content"]))
                         # Cite Chapter 1 as repair basis (only valid if read_chapter expanded `visible` with {1}!)
                         return {"text": json.dumps({
                             "outcomes": [{"id": item["id"], "status": "not_applicable", "reason": "无关"}
@@ -1101,6 +1441,8 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(worker.verifier_tool_events[0][0], "requested_tools")
             self.assertIn("read_chapter", worker.verifier_tool_events[0][1])
             self.assertIn("青铜钥匙藏在灯塔顶层", worker.verifier_tool_events[1][1])
+            self.assertEqual(worker.verifier_tool_events[2][1], [f"vc_{n}" for n in range(1, 8)])
+            self.assertIn("超限未执行", worker.verifier_tool_events[2][2])
             # Confirm the cross-chapter basis (chapter 1) passed verified_repair and drove automatic repair + recheck!
             repaired_items = record["work"].get("repairChecks") or []
             self.assertTrue(repaired_items)
@@ -1110,6 +1452,12 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
                             worker.prompt_key_orders["editor"].index("chapters"))
             self.assertLess(worker.prompt_key_orders["verifier"].index("ledger"),
                             worker.prompt_key_orders["verifier"].index("candidate"))
+            receipt = wf.load(self.run, "v2-soft", "batch:1")
+            draft = list(wf.draft(self.run).values())
+            draft[-1]["content"] += "最远章节的新信息。"
+            wf.store.save(self.run, "v2-draft", "all", draft)
+            await wf.soft_v2({"run_id": self.run, "review_scope": "incremental", "affected_chapters": [12]})
+            self.assertNotEqual(wf.load(self.run, "v2-soft", "batch:1")["inputHash"], receipt["inputHash"])
         await self.start(manuscript, worker, scenario)
 
     async def test_soft_v2_verifier_falls_back_cleanly_on_tools_unsupported(self):

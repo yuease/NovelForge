@@ -90,6 +90,15 @@ class StagePolicyUnitTests(unittest.TestCase):
         self.assertEqual(normalize_stage_thinking({"book_plan": "HIGH", "archive": "auto", "bad": "high"}),
                          {"book_plan": "high"})
 
+    def test_siwc_explicit_stage_effort(self):
+        cfg = {"provider": "openai-siwc", "model": "gpt-5", "stageThinking": {
+            "chapter_writing": "low", "archive": "medium", "full_audit": "high", "book_plan": "off",
+        }}
+        for stage, effort in (("chapter_repair", "low"), ("fact_extraction", "medium"), ("full_audit", "high"),
+                              ("book_plan", None), ("chapter_verify", None)):
+            with self.subTest(stage=stage):
+                self.assertEqual(resolve_stage_thinking(stage, cfg)["reasoningEffort"], effort)
+
     def test_stage_budget_profiles_and_precedence(self):
         clean_env = {
             "NOVEL_FORGE_CHAPTER_INPUT_BUDGET": "",

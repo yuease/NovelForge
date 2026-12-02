@@ -25,6 +25,194 @@ INITIAL_MEMORY = {"memory": {
 
 
 class PythonStorageTests(unittest.TestCase):
+    def test_legacy_injury_rollback_recovers_pre_healing_state(self):
+        job_id = self.store.create_job()["id"]
+        injury = {"character": "姚青", "id": "arm", "description": "左臂骨折"}
+        self.store.commit_chapter_facts(job_id, 1, {"injuries": [injury]})
+        saved = self.store.commit_chapter_facts(job_id, 5, {"injuries": [{**injury, "active": False}]})
+        saved.pop("injuryReplayBase")
+        for row in saved["factHistory"]:
+            row.pop("injuryMergeVersion", None)
+        saved["injuries"].append({"character": "甲", "description": "右腿受伤", "sourceChapter": 2, "id": "old"})
+        self.store.update_job(job_id, {"canonicalFacts": saved})
+        restored = Store(self.store.directory).delete_uncommitted_facts(job_id, 5)
+        by_id = {row["id"]: row for row in restored["injuries"]}
+        self.assertEqual(set(by_id), {"arm", "old"})
+        self.assertTrue(by_id["arm"]["active"])
+        self.assertIsNone(by_id["arm"]["healedChapter"])
+        self.assertEqual(by_id["arm"]["updatedAtChapter"], 1)
+
+    def test_unversioned_full_row_replay_base_migrates_before_replacement(self):
+        job_id = self.store.create_job()["id"]
+        facts = self.store.commit_chapter_facts(job_id, 1, {"items": {"钥匙": {"owner": "A"}}})
+        item = facts["items"]["钥匙"]
+        item.update(status="open", updatedAtChapter=5)
+        facts.pop("factReplayVersion")
+        facts["factReplayBase"] = [{"kind": "items", "chapter": 5, "key": "钥匙", "record": dict(item)}]
+        self.store.update_job(job_id, {"canonicalFacts": facts})
+        replaced = self.store.commit_chapter_facts(job_id, 1, {"items": {"钥匙": {"owner": "B"}}})
+        self.assertEqual((replaced["items"]["钥匙"]["owner"], replaced["items"]["钥匙"]["status"]), ("B", "open"))
+        self.assertNotIn("status", self.store.delete_uncommitted_facts(job_id, 5)["items"]["钥匙"])
+
+    def test_sparse_snapshots_merge_only_unjournaled_fields_and_events(self):
+        for legacy_chapter in (1, 5):
+            with self.subTest(legacy_chapter=legacy_chapter):
+                job_id = self.store.create_job()["id"]
+                delta = {"characters": {"甲": {"role": "A"}}, "items": {"钥匙": {"owner": "A"}},
+                         "locations": {"甲": {"location": "A"}}, "timeline": ["日志事件"]}
+                saved = self.store.commit_chapter_facts(job_id, 1, delta)
+                saved.pop("factReplayBase")
+                for kind, key in (("characters", "甲"), ("items", "钥匙"), ("locations", "甲")):
+                    saved[kind][key]["status"] = "open"
+                    saved[kind][key]["sourceChapter" if kind == "locations" else "updatedAtChapter"] = legacy_chapter
+                saved["timeline"].append({"event": "无日志事件", "sourceChapter": 1})
+                self.store.update_job(job_id, {"canonicalFacts": saved})
+                facts = self.store.commit_chapter_facts(job_id, 1, {
+                    "characters": {"甲": {"role": "B"}}, "items": {"钥匙": {"owner": "B"}},
+                    "locations": {"甲": {"location": "B"}}, "timeline": ["新事件"],
+                })
+                for kind, key, field in (("characters", "甲", "role"), ("items", "钥匙", "owner"),
+                                         ("locations", "甲", "location")):
+                    self.assertEqual((facts[kind][key][field], facts[kind][key]["status"]), ("B", "open"))
+                self.assertEqual({row["event"] for row in facts["timeline"]}, {"新事件", "无日志事件"})
+
+    def test_legacy_clue_rollback_uses_plant_and_payoff_chapters(self):
+        job_id = self.store.create_job()["id"]
+        clue = {"id": "door", "clue": "门锁", "plantedChapter": 2, "payoffChapter": 5, "status": "paid_off"}
+        self.store.update_job(job_id, {"canonicalFacts": {"foreshadowing": [clue]}})
+        for cutoff, state in ((6, "paid_off"), (5, "planted"), (2, None)):
+            clues = self.store.delete_uncommitted_facts(job_id, cutoff)["foreshadowing"]
+            self.assertEqual(len(clues), int(state is not None))
+            if state:
+                self.assertEqual((clues[0]["status"], clues[0]["plantedChapter"]), (state, 2))
+                self.assertEqual(clues[0]["payoffChapter"], 5 if cutoff == 6 else None)
+
+    def test_clue_replay_preserves_snapshot_fields_and_implicit_payoff(self):
+        job_id = self.store.create_job()["id"]
+        clue = {"clue": "门锁", "status": "paid_off", "details": "旧钥匙"}
+        facts = self.store.commit_chapter_facts(job_id, 1, {"foreshadowing": [clue]}, long_memory=True)
+        self.assertEqual(facts["foreshadowing"][0]["payoffChapter"], 1)
+        facts["foreshadowing"][0]["keeper"] = "姚青"
+        facts["factReplayVersion"] = 2
+        self.store.update_job(job_id, {"canonicalFacts": facts})
+        revised = self.store.commit_chapter_facts(job_id, 1, {"foreshadowing": [{**clue, "details": "新钥匙"}]})
+        restored = Store(self.store.directory).delete_uncommitted_facts(job_id, 2)
+        for result in (revised, restored):
+            row, = result["foreshadowing"]
+            self.assertEqual((row["details"], row["keeper"], row["status"], row["payoffChapter"]),
+                             ("新钥匙", "姚青", "paid_off", 1))
+
+    def test_rollback_preserves_legacy_clue_fields_across_first_logged_chapter(self):
+        for planted, cutoff in ((1, 3), (4, 5)):
+            with self.subTest(planted=planted, cutoff=cutoff):
+                job_id = self.store.create_job()["id"]
+                clue = {"clue": "门锁", "plantedChapter": planted, "relatedChapters": [2, 5],
+                        "status": "paid_off", "payoffChapter": 5}
+                saved = self.store.commit_chapter_facts(job_id, 2, {"foreshadowing": [clue]})
+                saved.pop("factReplayBase")
+                saved["foreshadowing"][0]["keeper"] = "姚青"
+                self.store.update_job(job_id, {"canonicalFacts": saved})
+                for _ in range(2):
+                    result = self.store.delete_uncommitted_facts(job_id, cutoff)
+                    base, = result["factReplayBase"]
+                    self.assertEqual(base["chapter"], min(2, planted))
+                    row, = result["foreshadowing"]
+                    self.assertEqual((row.get("keeper"), row["plantedChapter"], row["relatedChapters"],
+                                      row["status"], row["payoffChapter"]), ("姚青", planted, [2], "planted", None))
+
+    def test_rollback_prunes_future_clue_references_from_retained_history(self):
+        job_id = self.store.create_job()["id"]
+        self.store.commit_chapter_facts(job_id, 1, {"foreshadowing": [
+            {"clue": "门锁", "status": "paid_off", "payoffChapter": 5, "relatedChapters": [1, 5]},
+            {"clue": "钟楼", "plantedChapter": 5}]})
+        self.store.commit_chapter_facts(job_id, 2, {"foreshadowing": [{"clue": "钟楼", "details": "挂钟"}]})
+        restored = self.store.delete_uncommitted_facts(job_id, 5)
+        replayed = self.store.commit_chapter_facts(job_id, 2, {})
+        for result in (restored, replayed):
+            row, = result["foreshadowing"]
+            self.assertEqual((row["clue"], row["payoffChapter"], row["status"], row["relatedChapters"]),
+                             ("门锁", None, "planted", [1]))
+            self.assertEqual(result["factHistory"][0]["delta"]["foreshadowing"][0]["relatedChapters"], [1])
+
+    def test_timeline_retains_distinct_times_and_replaces_rewritten_chapter(self):
+        job_id = self.store.create_job()["id"]
+        def patrol(*times):
+            return {"timeline": [{"event": "巡逻", "time": t} for t in times]}
+        for times in (("早晨", "傍晚"), ("正午", "傍晚")):
+            facts = self.store.commit_chapter_facts(job_id, 1, patrol(*times))
+            self.assertEqual([row["dayOrTime"] for row in facts["timeline"]], list(times))
+
+    def test_string_history_chapters_normalize_before_append_and_rollback(self):
+        job_id = self.store.create_job()["id"]
+        facts = self.store.commit_chapter_facts(job_id, 1, {"items": {"门锁": {"owner": "甲"}}})
+        facts["factHistory"][0]["chapter"] = "1"
+        facts["factHistory"].extend({"chapter": bad, "delta": {"timeline": ["无效"]}}
+                                    for bad in (True, 0, "0", -1, "x", 2.5, None))
+        self.store.update_job(job_id, {"canonicalFacts": facts})
+        added = self.store.commit_chapter_facts(job_id, 2, {"items": {"门锁": {"owner": "乙"}}})
+        self.assertEqual([row["chapter"] for row in added["factHistory"]], [1, 2])
+        added["factHistory"][0]["chapter"] = "1"
+        self.store.update_job(job_id, {"canonicalFacts": added})
+        restored = self.store.delete_uncommitted_facts(job_id, 2)
+        self.assertEqual(restored["items"]["门锁"]["owner"], "甲")
+        self.assertIs(type(restored["factHistory"][0]["chapter"]), int)
+        self.assertFalse(restored["timeline"])
+
+    def test_secret_lists_normalize_in_snapshots_and_journals(self):
+        job_id = self.store.create_job()["id"]
+        for value in (23, "甲乙", None):
+            row = {"secret": "旧账", "excludedCharacters": value, "holders": value, "revealedTo": value}
+            self.store.update_job(job_id, {"canonicalFacts": {"secrets": [row]}})
+            read = self.store.get_canonical_facts(job_id)["secrets"][0]
+            written = self.store.commit_chapter_facts(job_id, 1, {"secrets": [row]})
+            for entry in (read, written["secrets"][0], written["factHistory"][0]["delta"]["secrets"][0]):
+                for field in ("excludedCharacters", "holders", "revealedTo"):
+                    self.assertEqual(entry[field], [])
+        facts = self.store.commit_chapter_facts(job_id, 2, {"secrets": [{
+            "secret": "旧账", "excludedCharacters": ("甲", "乙", "丙", "丙", 23), "holders": ("甲",), "revealedTo": ["乙"]
+        }]})
+        self.assertEqual(facts["secrets"][0]["excludedCharacters"], ["丙"])
+
+    def test_rollback_replays_items_and_locations_after_reopen(self):
+        job_id = self.store.create_job()["id"]
+        for number, status, place in ((1, "封存", "城门"), (3, "打开", "江边"), (7, "销毁", "山顶")):
+            self.store.commit_chapter_facts(job_id, number, {
+                "items": {"信封": {"status": status, **({"ashes": True} if number == 7 else {})}},
+                "locations": {"姚青": place},
+            })
+        restored = Store(self.store.directory).delete_uncommitted_facts(job_id, 7)
+        self.assertEqual(restored["items"]["信封"], {"name": "信封", "status": "打开", "sourceChapter": 1, "updatedAtChapter": 3})
+        self.assertEqual(restored["locations"]["姚青"], {"entity": "姚青", "location": "江边", "sourceChapter": 3})
+
+    def test_corrupt_or_unreadable_provider_config_aborts_save(self):
+        path = self.store.config_path
+        path.write_text('{"providers":', encoding="utf-8")
+        original = path.read_bytes()
+        with self.assertRaises(json.JSONDecodeError):
+            self.store.save_provider_config({"provider": "openai", "model": "replacement"})
+        with patch.object(Path, "read_text", side_effect=PermissionError("locked")), self.assertRaises(PermissionError):
+            self.store.save_provider_config({"provider": "openai", "model": "replacement"})
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_invalid_secrets_are_filtered_on_read_and_commit(self):
+        job_id = self.store.create_job()["id"]
+        malformed = [{"secret": value} for value in (23, {"truth": 1}, [], " ")]
+        self.store.update_job(job_id, {"canonicalFacts": {"secrets": malformed}})
+        self.assertEqual(self.store.get_canonical_facts(job_id)["secrets"], [])
+        saved = self.store.commit_chapter_facts(job_id, 1, {"secrets": [*malformed, {"secret": "门后有暗室"}]})
+        self.assertEqual([row["secret"] for row in saved["secrets"]], ["门后有暗室"])
+        self.assertEqual(saved["factHistory"][0]["delta"]["secrets"], [{"secret": "门后有暗室"}])
+
+    def test_new_secret_holders_and_recipients_leave_exclusion_list(self):
+        job_id = self.store.create_job()["id"]
+        self.store.commit_chapter_facts(job_id, 1, {"secrets": [{"secret": "门后有暗室", "excludedCharacters": ["甲", "乙", "丙"]}]})
+        saved = self.store.commit_chapter_facts(job_id, 3, {"secrets": [
+            {"secret": "门后有暗室", "holders": ["乙"], "revealedTo": ["甲"]},
+        ]})
+        self.assertEqual(saved["secrets"][0]["excludedCharacters"], ["丙"])
+        self.assertEqual(self.store.delete_uncommitted_facts(job_id, 3)["secrets"][0]["excludedCharacters"], ["甲", "乙", "丙"])
+
+
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.store = Store(Path(directory))

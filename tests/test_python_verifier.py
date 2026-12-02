@@ -41,6 +41,20 @@ class VerifierParserTests(unittest.TestCase):
 
 
 class VerifierTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_fact_callback_aborts_verification(self):
+        client = await self.client(lambda _: _reply({"passed": True, "issues": [], "aiIssues": []}))
+
+        async def invalid(_body):
+            return None
+
+        with self.assertRaises(LLMError) as caught:
+            await verifier.verify_and_repair_chapter(
+                chapter_number=1, chapter_text="渡口风急，船工放下了缆绳。", min_words=0, llm_config=_MODEL, client=client,
+                max_retries=0, story_ledger=True, extract_missing_facts=invalid,
+            )
+        self.assertEqual(caught.exception.code, "FACT_EXTRACTION_INVALID")
+
+
     def setUp(self):
         reset_provider_circuit_state()
         reset_mock_state()

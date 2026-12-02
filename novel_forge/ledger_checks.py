@@ -29,9 +29,19 @@ _SENTENCE = re.compile(r"[。！？!?\n；;]+|(?<!\d)\.|\.(?!\d)")
 _BALANCE = re.compile(r"(?:余额|只剩|仅剩|现余|账户里剩|账上余|共有)[ \t]*(?:为|是|还有|只剩|仅剩|下|了)?[ \t]*[:=]?[ \t]*")
 _ACCOUNT = re.compile(r"账上|账面|账里|账户里|账户余额")
 _NET = re.compile(r"(?:本章|本轮|本次)?(?:合计|累计)?净(?:变动|收入|支出|额)[ \t]*[:=]?[ \t]*")
-_OUTFLOW = re.compile(r"支出|花费|扣除|支付|买入|赔付|付出|花了|花掉|扣了|缴纳|消耗|给了")
-_INFLOW = re.compile(r"收入|进账|卖得|到账|入账|收了|收到|赚得|赚了")
+_OUTFLOW = re.compile(r"转出|划出|汇出|取出|支出|花费|扣除|支付|买入|赔付|付出|花了|花掉|扣了|缴纳|消耗|给了")
+_INFLOW = re.compile(r"转入|划入|汇入|存入|收入|进账|卖得|到账|入账|收了|收到|赚得|赚了")
+_MOVEMENT_GAP = r"[ \t]*(?:[了过掉出去回共为是][ \t]*)*[:=]?[ \t]*"
+_QUANTIFIED_VERB = rf"(?:(?P<debit>{_OUTFLOW.pattern}|花|付|扣)|{_INFLOW.pattern}|收)"
+_QUANTIFIED_MOVEMENT = re.compile(_QUANTIFIED_VERB + _MOVEMENT_GAP)
 _TRANSACTION = re.compile(r"净变动|净额|入账|进账|卖[^，,。.!！？;\n]{0,12}进账|花|付|扣|买|转|收|入|卖|借|还|赔|损|缴|耗|给了")
+_ACCOUNT_MOVEMENT = re.compile(
+    r"(?:(?:入账|进账|到账)(?!本|册|簿|房)|缴(?:了|清|纳)?(?:罚款|税款|货款)|(?:支付|付|收到)(?:清|了)?(?:货款|罚款|尾款)|还(?:清|了)?欠款"
+    rf"|(?P<quantified>{_NET.pattern}|{_QUANTIFIED_VERB})){_MOVEMENT_GAP}"
+)
+_NEGATED_MOVEMENT = re.compile(r"(?:尚未|并未|还未|没有|从未|未曾|并没|还没|没|未)")
+_SUBJECT_GAP = re.compile(r"(?:账户|账上|账面|本次|本轮|本章|今日|当天|随后|又|已|刚刚|刚|共|合计|累计|已经|[:：\s])*"
+                          r"(?:卖(?:出|了)?[\u3400-\u9fff]{1,4})?")
 _QUALIFIED = re.compile(r"如果|假如|倘若|若是|预计|预估|至少|超过|约莫|大约|原本|当初|此前|期初|起初|先前|曾经|并非|不是")
 _TOTAL = re.compile(r"(?:加起来|一共|合计|总计|共)[ \t]*(?:为|是)?[ \t]*[:=]?[ \t]*")
 _RATE = re.compile(r"每|单价|×|\*|倍|折|约|余|上下|左右|至少|超过")
@@ -233,21 +243,110 @@ def _clause_prefix(text, end):
     return re.split(r"[，,。！？!?；;\n]|(?<!\d)\.|\.(?!\d)", text[max(0, end - 30):end])[-1]
 
 
-def _transaction_amounts(text, amounts, conversions):
+_COUNTERPARTY = re.compile(r"(?:向|给|对|从|替)[\u3400-\u9fff]{1,12}$")
+_CONTRAST = re.compile(r"^\s*[,，]?\s*(?:但是|但|却|不过|然而)\s*")
+_SAME_PAYMENT_PREFIX = re.compile(r"^(?:出去|了|过|掉|出|去|回|清)?[ \t]*")
+_SAME_PAYMENT_NOUN = re.compile(
+    r"^(?:(?:这|该|那|此)笔?(?:款项|货款|银两|银子|欠款|尾款|钱|款)|(?:款项|货款|银两|银子|欠款|尾款|钱|款))?$"
+)
+_SAME_PAYMENT_DEMONSTRATIVE = re.compile(r"^(?:(?:这|该|那|此)笔?[ \t]*)?")
+_SAME_PAYMENT_SUFFIX = re.compile(r"^[ \t]*(?:的)?(?:款项|货款|银两|银子|欠款|尾款|钱|款)?$")
+_SHORT_OUTFLOW_VERB = re.compile(r"花|付|扣")
+_SHORT_INFLOW_VERB = re.compile(r"收")
+
+
+def _same_payment_object(text, *, expected_amount=None, amounts=None, conversions=None):
+    rest = _SAME_PAYMENT_PREFIX.sub("", text.strip(), count=1)
+    if _SAME_PAYMENT_NOUN.fullmatch(rest):
+        return True
+    if expected_amount is not None and amounts is not None:
+        demo = _SAME_PAYMENT_DEMONSTRATIVE.match(rest)
+        if amount := amounts.match(rest, demo.end()):
+            if _SAME_PAYMENT_SUFFIX.fullmatch(rest[amount.end():]):
+                negated = _parsed(amount, conversions or {})
+                if negated is not None and abs(negated[0]) == abs(expected_amount[0]) and negated[1] == expected_amount[1]:
+                    return True
+    return False
+
+
+def _movement_owner(prefix, suffix, accounts, *, outflow, expected_amount=None, amounts=None, conversions=None):
+    if (_QUALIFIED.search(prefix) or re.search(_NEGATED_MOVEMENT.pattern + r"$", prefix.rstrip())
+            or _NEGATED_MOVEMENT.match(suffix.lstrip())):
+        return None
+    # Resolve the subject before the preposition even if the object is another registered account.
+    counterparty = _COUNTERPARTY.search(prefix)
+    while counterparty:
+        # A character such as 向 inside an account's own name is not a preposition.
+        name_end = max((hit.end() for pattern in accounts.values() for hit in pattern.finditer(prefix)
+                        if hit.start() <= counterparty.start() < hit.end()), default=None)
+        if name_end is None:
+            break
+        counterparty = _COUNTERPARTY.search(prefix, name_end)
+    if counterparty:
+        if (_NEGATED_MOVEMENT.search(counterparty[0])
+                or re.search(r"看着|听闻|看见|目睹|听说|打听|告诉|转述|表示|得知", counterparty[0])):
+            return None
+        prefix = prefix[:counterparty.start()]
+    owner = _nearest_account(prefix, len(prefix), accounts)
+    if owner:
+        subject = list(accounts[owner].finditer(prefix))[-1]
+        if not _SUBJECT_GAP.fullmatch(prefix[subject.end():]):
+            return None
+    elif len(accounts) == 1 and any(_SUBJECT_GAP.fullmatch(prefix[hit.end():]) for hit in _ACCOUNT.finditer(prefix)):
+        owner = next(iter(accounts))
+    else:
+        return None
+    if contrast := _CONTRAST.match(suffix):
+        clause = re.split(r"[，,。！？!?；;\n]", suffix[contrast.end():], maxsplit=1)[0]
+        if repeated := accounts[owner].match(clause):
+            clause = clause[repeated.end():]
+        negative = re.match(r"(?:款项|货款|银两|实际(?:上)?|至今|仍然|仍|还|却|其实|最终|一直|\s)*"
+                            + _NEGATED_MOVEMENT.pattern + r"(?:能|真正)?", clause)
+        if negative:
+            direction = _OUTFLOW if outflow else _INFLOW
+            short_verb = _SHORT_OUTFLOW_VERB if outflow else _SHORT_INFLOW_VERB
+            verb_match = direction.match(clause, negative.end()) or short_verb.match(clause, negative.end())
+            if verb_match and _same_payment_object(
+                clause[verb_match.end():], expected_amount=expected_amount, amounts=amounts, conversions=conversions,
+            ):
+                return None
+    return owner
+
+
+def _transaction_amounts(text, amounts, conversions, accounts, key):
     for marker in _NET.finditer(text):
         amount = amounts.match(text, marker.end())
-        if amount and amount["number"].lstrip().startswith(("+", "-")) and not _QUALIFIED.search(_clause_prefix(text, marker.start())):
-            if value := _parsed(amount, conversions):
-                yield value, True
-    for verb in re.finditer(rf"{_OUTFLOW.pattern}|{_INFLOW.pattern}", text):
+        prefix = _clause_prefix(text, marker.start())
+        value = _parsed(amount, conversions) if amount and amount["number"].lstrip().startswith(("+", "-")) else None
+        if (value is not None
+                and _movement_owner(prefix, text[amount.end():], accounts, outflow="支出" in marker[0],
+                                    expected_amount=value, amounts=amounts, conversions=conversions) == key):
+            yield value, True
+    for verb in _QUANTIFIED_MOVEMENT.finditer(text):
         prefix = _clause_prefix(text, verb.start())
-        if _QUALIFIED.search(prefix) or re.search(r"(?:没有|从未|未曾|尚未|并未|没|未)$", prefix):
-            continue
-        gap = re.match(r"[ \t]*(?:了|共|为|是)?[ \t]*[:=]?[ \t]*", text[verb.end():])
-        amount = amounts.match(text, verb.end() + gap.end())
-        if value := _parsed(amount, conversions):
+        amount = amounts.match(text, verb.end())
+        value = _parsed(amount, conversions) if amount else None
+        if (value is not None
+                and _movement_owner(prefix, text[amount.end():], accounts, outflow=bool(verb["debit"]),
+                                    expected_amount=value, amounts=amounts, conversions=conversions) == key):
             number, unit = value
-            yield (-abs(number) if _OUTFLOW.fullmatch(verb[0]) else abs(number), unit), False
+            yield (-abs(number) if verb["debit"] else abs(number), unit), False
+
+
+def _transaction_accounts(prose, accounts, amounts, conversions):
+    affected = set()
+    for _, sentence in prose:
+        for match in _ACCOUNT_MOVEMENT.finditer(sentence):
+            amount = amounts.match(sentence, match.end())
+            if match["quantified"] and (not amount or _number(amount["number"]) is None):
+                continue
+            suffix = sentence[amount.end() if amount else match.end():]
+            outflow = bool(match["debit"]) or match[0].startswith(("缴", "支", "付", "还")) or "净支出" in match[0]
+            value = _parsed(amount, conversions) if amount else None
+            if owner := _movement_owner(_clause_prefix(sentence, match.start()), suffix, accounts, outflow=outflow,
+                                        expected_amount=value, amounts=amounts, conversions=conversions):
+                affected.add(owner)
+    return affected
 
 
 def _dialogue_spans(text):
@@ -370,7 +469,7 @@ def assess_ledger_delta(delta, chapter_text, view, *, book_plan=None) -> dict:
             closings = {amount for start, _, amount in _balance_mentions(proof or "", amounts, conversions)
                         if _nearest_account(proof, start, quote_accounts) == key or len(quote_accounts) == 1}
             tied = proof and (account.search(proof) or before and len(prior) == 1 and _ACCOUNT.search(proof))
-            movements = list(_transaction_amounts(proof or "", amounts, conversions))
+            movements = list(_transaction_amounts(proof or "", amounts, conversions, quote_accounts, key))
             net = [amount for amount, explicit in movements if explicit]
             # A single stated transaction plus a result can ground a net only when no other
             # movement is described for this account, including unquantified partial movements.
@@ -403,12 +502,11 @@ def assess_ledger_delta(delta, chapter_text, view, *, book_plan=None) -> dict:
                     changes.add(key)
         memory["ledgerBalances"] = retained
 
+    transaction_accounts = _transaction_accounts(prose, accounts, amounts, conversions)
     for key, before in prior.items():
         opening = parse_amount(before.get("value"), conversions)
         if not opening or key in changes:
             continue
-        account = accounts[key]
-        account_has_transaction = any(account.search(line) and _TRANSACTION.search(account.sub("", line)) for _, line in prose)
         for offset, raw in _passages(chapter_text):
             sentence = unicodedata.normalize("NFKC", raw)
             for start, end, value in _balance_mentions(sentence, amounts, conversions):
@@ -420,8 +518,7 @@ def assess_ledger_delta(delta, chapter_text, view, *, book_plan=None) -> dict:
                 if account_key != key and not (len(prior) == 1 and _near(_ACCOUNT, sentence, start, 40)):
                     continue
                 spoken = any(offset + start < right and left < offset + end for left, right in raw_dialogue)
-                context = narration[max(0, offset + start - 80):offset + end + 80]
-                if account_has_transaction or _TRANSACTION.search(account.sub("", context)):
+                if key in transaction_accounts:
                     continue
                 report(raw.strip()[:160], f"「{before['label']}」章前余额为 {before['value']}，正文余额变化缺少交代。",
                        before=before, rule="balance_continuity", hard=not spoken)
