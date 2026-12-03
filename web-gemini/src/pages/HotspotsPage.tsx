@@ -45,10 +45,47 @@ const MEME_PAGE_SIZE = 50
 type Source = 'tropes' | 'live' | 'memes'
 type MemeFilter = 'active' | 'pending_verification' | 'rejected_old' | 'expired' | 'all'
 
+interface ConceptInputSignature {
+  tropeId: string
+  platform: Platform
+  keywords: string
+  provider: LLMProvider
+  model: string
+}
+
+interface StoredConceptState {
+  concept: GeneratedConcept
+  trope: HotspotTrope | null
+  platform?: string
+  genre?: string
+  keywords?: string
+  provider?: LLMProvider
+  model?: string
+  inputSignature?: ConceptInputSignature
+}
+
+function sameInputSignature(a: ConceptInputSignature | undefined, b: ConceptInputSignature): boolean {
+  if (!a) return false
+  return a.tropeId === b.tropeId
+    && a.platform === b.platform
+    && a.keywords === b.keywords
+    && a.provider === b.provider
+    && a.model === b.model
+}
+
+function normalizeStoredConcept(value: StoredConceptState | GeneratedConcept | null): StoredConceptState | null {
+  if (!value) return null
+  if ('concept' in value && value.concept && typeof value.concept === 'object') {
+    return value as StoredConceptState
+  }
+  return { concept: value as GeneratedConcept, trope: null }
+}
+
 export default function HotspotsPage() {
   const { sendConceptToCreate } = useStudio()
   const toast = useToast()
-  const { catalog } = useModelCatalog()
+  const { catalog, loading: catalogLoading, refreshing: catalogRefreshing } = useModelCatalog()
+  const catalogReady = Boolean(catalog && !catalogLoading && !catalogRefreshing)
   const [manualModel, setManualModel] = useSessionState<{ provider: LLMProvider; model: string } | null>('nf_hot_model_choice', null)
   const fallbackChoice = resolveDefaultRealModel(catalog)
   const manualValid = Boolean(manualModel && findProvider(catalog, manualModel.provider)?.configured)
@@ -77,8 +114,81 @@ export default function HotspotsPage() {
   const [selectedTrope, setSelectedTrope] = useSessionState<HotspotTrope | null>('nf_hot_trope', null)
   const [keywords, setKeywords] = useSessionState('nf_hot_keywords', '')
   const [generating, setGenerating] = useState(false)
-  const [concept, setConcept] = useSessionState<GeneratedConcept | null>('nf_hot_concept', null)
+  const [rawConcept, setRawConcept] = useSessionState<StoredConceptState | GeneratedConcept | null>('nf_hot_concept', null)
+  const currentInputSignature: ConceptInputSignature = {
+    tropeId: selectedTrope?.id ?? '',
+    platform,
+    keywords: keywords.trim(),
+    provider: conceptProvider,
+    model: conceptModel,
+  }
+  const normalizedConcept = normalizeStoredConcept(rawConcept)
+  const conceptState = catalogReady
+    && normalizedConcept
+    && (!normalizedConcept.inputSignature || sameInputSignature(normalizedConcept.inputSignature, currentInputSignature))
+    ? normalizedConcept
+    : null
+  const concept = conceptState?.concept ?? null
   const resultRef = useRef<HTMLDivElement>(null)
+  const mountedRef = useRef(true)
+  const generatingRef = useRef(false)
+  const generateSeqRef = useRef(0)
+  const activeLockSeqRef = useRef<number | null>(null)
+  const inFlightSignatureRef = useRef<ConceptInputSignature | null>(null)
+  const currentSignatureKey = JSON.stringify(currentInputSignature)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      generateSeqRef.current += 1
+      generatingRef.current = false
+      activeLockSeqRef.current = null
+      inFlightSignatureRef.current = null
+    }
+  }, [])
+
+  // Invalidate in-flight requests on any effective input change; only prune persisted preview after catalog identity settles.
+  useEffect(() => {
+    const parsed = JSON.parse(currentSignatureKey) as ConceptInputSignature
+    if (generatingRef.current && inFlightSignatureRef.current && !sameInputSignature(inFlightSignatureRef.current, parsed)) {
+      generateSeqRef.current += 1
+      inFlightSignatureRef.current = null
+    }
+    if (!catalogReady) return
+    setRawConcept((prev) => {
+      const norm = normalizeStoredConcept(prev)
+      if (!norm) return prev
+      if (norm.inputSignature && !sameInputSignature(norm.inputSignature, parsed)) {
+        return null
+      }
+      return prev
+    })
+  }, [currentSignatureKey, catalogReady, setRawConcept])
+
+  const invalidateConcept = (clearPreview = true) => {
+    generateSeqRef.current += 1
+    inFlightSignatureRef.current = null
+    if (clearPreview) setRawConcept(null)
+  }
+
+  const handlePlatformChange = (nextPlatform: Platform) => {
+    if (nextPlatform === platform) return
+    invalidateConcept(true)
+    setPlatform(nextPlatform)
+  }
+
+  const handleSelectTrope = (nextTrope: HotspotTrope) => {
+    if (nextTrope.id === selectedTrope?.id) return
+    invalidateConcept(true)
+    setSelectedTrope(nextTrope)
+  }
+
+  const handleModelChange = (nextProvider: LLMProvider, nextModel: string) => {
+    if (nextProvider === conceptProvider && nextModel === conceptModel) return
+    invalidateConcept(true)
+    setManualModel({ provider: nextProvider, model: nextModel })
+  }
 
   const loadHotspots = async () => {
     setLoading(true)
@@ -148,8 +258,30 @@ export default function HotspotsPage() {
   }
 
   const handleGenerate = async (opts?: { trope?: HotspotTrope; keywords?: string }) => {
+    if (!catalogReady || generatingRef.current) return
+    generatingRef.current = true
+    const seq = ++generateSeqRef.current
+    activeLockSeqRef.current = seq
+
     const target = opts?.trope ?? selectedTrope
     const kw = opts?.keywords ?? keywords
+    const inputSignature: ConceptInputSignature = {
+      tropeId: target?.id ?? '',
+      platform,
+      keywords: kw.trim(),
+      provider: conceptProvider,
+      model: conceptModel,
+    }
+    inFlightSignatureRef.current = inputSignature
+    const requestSnapshot = {
+      trope: target ?? null,
+      platform: target?.platform ?? (platform !== 'all' ? platform : undefined),
+      genre: target?.genre,
+      keywords: kw.trim() || undefined,
+      provider: conceptProvider,
+      model: conceptModel,
+      inputSignature,
+    }
     if (opts?.trope) setSelectedTrope(opts.trope)
     if (opts?.keywords !== undefined) setKeywords(opts.keywords)
     setGenerating(true)
@@ -157,19 +289,37 @@ export default function HotspotsPage() {
     resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     try {
       const parsed = await api.generateConcept({
-        tropeId: target?.id,
-        platform: target?.platform ?? (platform !== 'all' ? platform : undefined),
-        genre: target?.genre,
-        keywords: kw.trim() || undefined,
-        llmConfig: { provider: conceptProvider, model: conceptModel },
+        tropeId: requestSnapshot.trope?.id,
+        platform: requestSnapshot.platform,
+        genre: requestSnapshot.genre,
+        keywords: requestSnapshot.keywords,
+        llmConfig: { provider: requestSnapshot.provider, model: requestSnapshot.model },
       })
-      setConcept(parsed)
+      if (!mountedRef.current || generateSeqRef.current !== seq) return
+      setRawConcept({
+        concept: parsed,
+        trope: requestSnapshot.trope,
+        platform: requestSnapshot.platform,
+        genre: requestSnapshot.genre,
+        keywords: requestSnapshot.keywords,
+        provider: requestSnapshot.provider,
+        model: requestSnapshot.model,
+        inputSignature: requestSnapshot.inputSignature,
+      })
     } catch (err) {
+      if (!mountedRef.current || generateSeqRef.current !== seq) return
       setError(messageOf(err, '生成高概念失败'))
     } finally {
-      setGenerating(false)
+      if (activeLockSeqRef.current === seq) {
+        activeLockSeqRef.current = null
+        inFlightSignatureRef.current = null
+        generatingRef.current = false
+        if (mountedRef.current) setGenerating(false)
+      }
     }
   }
+
+  const generateDisabled = generating || !catalogReady
 
   return (
     <>
@@ -185,12 +335,15 @@ export default function HotspotsPage() {
             <Wand2 className="size-5 shrink-0 text-primary" />
             <input
               value={keywords}
-              onChange={(e) => setKeywords(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') void handleGenerate() }}
+              onChange={(e) => {
+                invalidateConcept(true)
+                setKeywords(e.target.value)
+              }}
+              onKeyDown={(e) => { if (e.key === 'Enter' && catalogReady && !generatingRef.current) void handleGenerate() }}
               placeholder="补充你的脑洞关键词，如：古董钥匙、时间回溯、真假千金…"
               className="h-10 min-w-0 flex-1 bg-transparent text-body text-ink placeholder:text-muted focus:outline-none"
             />
-            <Button variant="gradient" loading={generating} icon={<Sparkles className="size-4" />} onClick={() => void handleGenerate()}>
+            <Button variant="gradient" loading={generating} disabled={generateDisabled} icon={<Sparkles className="size-4" />} onClick={() => void handleGenerate()}>
               生成选题
             </Button>
           </div>
@@ -240,13 +393,14 @@ export default function HotspotsPage() {
               {source === 'tropes' && (
                 <>
                   <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                    <Segmented size="sm" value={platform} onChange={setPlatform} options={PLATFORMS} ariaLabel="按平台筛选模板" />
+                    <Segmented size="sm" value={platform} onChange={handlePlatformChange} options={PLATFORMS} ariaLabel="按平台筛选模板" />
                   </div>
                   <TropeGrid
                     tropes={tropes}
                     loading={loading}
+                    generating={generateDisabled}
                     selectedId={selectedTrope?.id}
-                    onSelect={setSelectedTrope}
+                    onSelect={handleSelectTrope}
                     onApply={(t) => void handleGenerate({ trope: t })}
                   />
                 </>
@@ -254,7 +408,7 @@ export default function HotspotsPage() {
               {source === 'live' && (
                 <>
                   <FeedMetaBar meta={feedMeta} count={liveItems.length} />
-                  <LiveList items={liveItems} onUse={(it) => void handleGenerate({ keywords: `${it.title} ${it.genre || ''}`.trim() })} />
+                  <LiveList items={liveItems} generating={generateDisabled} onUse={(it) => void handleGenerate({ keywords: `${it.title} ${it.genre || ''}`.trim() })} />
                 </>
               )}
               {source === 'memes' && (
@@ -267,6 +421,7 @@ export default function HotspotsPage() {
                   offset={memeOffset}
                   total={memeTotal}
                   onPage={setMemeOffset}
+                  generating={generateDisabled}
                   onUse={(m) => void handleGenerate({ keywords: `${m.title} ${m.summary || ''}`.slice(0, 80) })}
                 />
               )}
@@ -279,7 +434,9 @@ export default function HotspotsPage() {
           <Card variant={generating ? 'glow' : 'default'} padding="lg">
             <div className="mb-4 flex items-center justify-between gap-2">
               <h3 className="flex items-center gap-2 text-title font-medium text-ink"><BookOpen className="size-[18px] text-primary" />选题预览</h3>
-              {selectedTrope && <span className="max-w-[55%] truncate text-caption text-muted">模板 · {selectedTrope.title}</span>}
+              {(conceptState?.trope ?? selectedTrope) && (
+                <span className="max-w-[55%] truncate text-caption text-muted">模板 · {(conceptState?.trope ?? selectedTrope)?.title}</span>
+              )}
             </div>
             <ModelPicker
               label="灵感模型"
@@ -287,7 +444,7 @@ export default function HotspotsPage() {
               model={conceptModel}
               catalog={catalog}
               disabled={generating}
-              onChange={(p, m) => setManualModel({ provider: p, model: m })}
+              onChange={handleModelChange}
             />
             <div className="mt-5 border-t border-line pt-5">
               <AnimatePresence mode="wait" initial={false}>
@@ -301,12 +458,15 @@ export default function HotspotsPage() {
                   <ConceptView
                     key={concept.title}
                     concept={concept}
-                    onSend={() => sendConceptToCreate({
-                      title: concept.title,
-                      premise: concept.premise || concept.logline || concept.hook || '',
-                      genre: concept.genre || selectedTrope?.genre || '都市脑洞',
-                      hotspotContext: { trope: selectedTrope, concept },
-                    })}
+                    onSend={() => {
+                      const sourceTrope = conceptState?.trope ?? null
+                      sendConceptToCreate({
+                        title: concept.title,
+                        premise: concept.premise || concept.logline || concept.hook || '',
+                        genre: concept.genre || sourceTrope?.genre || '都市脑洞',
+                        hotspotContext: { trope: sourceTrope, concept },
+                      })
+                    }}
                   />
                 ) : (
                   <motion.div key="empty" {...TAB_MOTION} className="py-10 text-center">
@@ -385,7 +545,11 @@ function ConceptView({ concept, onSend }: { concept: GeneratedConcept; onSend: (
 
 /* ---------------- Sources ---------------- */
 
-function TropeGrid({ tropes, loading, selectedId, onSelect, onApply }: { tropes: HotspotTrope[]; loading: boolean; selectedId?: string; onSelect: (t: HotspotTrope) => void; onApply: (t: HotspotTrope) => void }) {
+function TropeGrid({
+  tropes, loading, generating, selectedId, onSelect, onApply,
+}: {
+  tropes: HotspotTrope[]; loading: boolean; generating: boolean; selectedId?: string; onSelect: (t: HotspotTrope) => void; onApply: (t: HotspotTrope) => void
+}) {
   if (loading && tropes.length === 0) {
     return <div className="grid gap-4 sm:grid-cols-2">{Array.from({ length: 6 }, (_, i) => <Skeleton key={i} className="h-44 rounded-lg" />)}</div>
   }
@@ -418,7 +582,7 @@ function TropeGrid({ tropes, loading, selectedId, onSelect, onApply }: { tropes:
               </button>
               <div className="mt-4 flex items-center justify-between">
                 <Tag>{t.genre}</Tag>
-                <Button size="sm" variant="ghost" iconRight={<ArrowRight className="size-3.5" />} onClick={() => onApply(t)}>套用生成</Button>
+                <Button size="sm" variant="ghost" disabled={generating} iconRight={<ArrowRight className="size-3.5" />} onClick={() => onApply(t)}>套用生成</Button>
               </div>
             </div>
           </StaggerItem>
@@ -441,7 +605,7 @@ function FeedMetaBar({ meta, count }: { meta: HotspotFeedMeta | null; count: num
   )
 }
 
-function LiveList({ items, onUse }: { items: LiveHotspotItem[]; onUse: (it: LiveHotspotItem) => void }) {
+function LiveList({ items, generating, onUse }: { items: LiveHotspotItem[]; generating: boolean; onUse: (it: LiveHotspotItem) => void }) {
   if (items.length === 0) return <EmptyState icon={<Flame />} title="暂无实时榜单" description="点击「刷新榜单」采集最新热点。" />
   return (
     <Card padding="none">
@@ -464,7 +628,7 @@ function LiveList({ items, onUse }: { items: LiveHotspotItem[]; onUse: (it: Live
                   {it.sourceUrl ? (
                     <a href={it.sourceUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary hover:underline">{it.sourceName || '来源'}<ExternalLink className="size-3" /></a>
                   ) : it.sourceName && <span>{it.sourceName}</span>}
-                  <button type="button" onClick={() => onUse(it)} className="ml-auto inline-flex items-center gap-1 font-medium text-primary opacity-80 transition-opacity hover:opacity-100 group-hover:opacity-100">
+                  <button type="button" disabled={generating} onClick={() => onUse(it)} className="ml-auto inline-flex items-center gap-1 font-medium text-primary opacity-80 transition-opacity hover:opacity-100 group-hover:opacity-100 disabled:pointer-events-none disabled:opacity-40">
                     以此生成<ArrowRight className="size-3.5" />
                   </button>
                 </div>
@@ -478,10 +642,10 @@ function LiveList({ items, onUse }: { items: LiveHotspotItem[]; onUse: (it: Live
 }
 
 function MemeList({
-  memes, meta, counts, filter, onFilter, offset, total, onPage, onUse,
+  memes, meta, counts, filter, onFilter, offset, total, onPage, generating, onUse,
 }: {
   memes: MemeEntry[]; meta: MemeSyncMeta | null; counts: MemeCounts; filter: MemeFilter; onFilter: (f: MemeFilter) => void
-  offset: number; total: number; onPage: (o: number) => void; onUse: (m: MemeEntry) => void
+  offset: number; total: number; onPage: (o: number) => void; generating: boolean; onUse: (m: MemeEntry) => void
 }) {
   return (
     <div className="grid gap-4">
@@ -529,7 +693,7 @@ function MemeList({
                     <Meta label="独立创作者">{m.independentCreatorsCount ?? 0} 位</Meta>
                     <Meta label="热榜证据">{m.hasHotListRecord ? '有' : '无'}</Meta>
                     {m.status === 'active' && (
-                      <button type="button" onClick={() => onUse(m)} className="ml-auto inline-flex items-center gap-1 font-medium text-primary hover:underline">以此新梗生成<ArrowRight className="size-3.5" /></button>
+                      <button type="button" disabled={generating} onClick={() => onUse(m)} className="ml-auto inline-flex items-center gap-1 font-medium text-primary hover:underline disabled:pointer-events-none disabled:opacity-40">以此新梗生成<ArrowRight className="size-3.5" /></button>
                     )}
                   </div>
                 </Card>

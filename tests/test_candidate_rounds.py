@@ -47,7 +47,7 @@ class CandidateRoundsTests(unittest.IsolatedAsyncioTestCase):
                                      "volumeSize": 10, "isMock": False,
                                      "verifier": {"provider": "openai", "model": "fixture"}})
         self.publish(0, self.v1)
-        self.revisions.schedule = lambda run: self.revisions.store.update(run, "running")
+        self.revisions.schedule = lambda run: None
 
     def publish(self, turn, rows):
         self.revisions.commit("run", status="ready", hasCandidate=True, candidateTurn=turn, ledgerVersion=1,

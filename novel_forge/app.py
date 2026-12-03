@@ -11,7 +11,6 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
@@ -23,8 +22,11 @@ from .evaluator import (
     EvaluationError, de_ai_rewrite_chapters, export_evaluation_report, is_book_evaluation_running,
     recover_interrupted_evaluations, start_book_evaluation,
 )
-from .hotspots import generate_concept
+from .feed_transport import PUBLIC_FEEDS, FeedURLForbidden
+from .hotspots import HotspotsFeed, generate_concept
 from .llm import LLMError, test_connection
+from .local_access import LocalAccessMiddleware, dev_ports, listen_settings
+from .memes import MemeStore, MemeSyncBusy, SyncOptionsError
 from .openai_siwc import OpenAISiwc, SiwcError
 from .pipeline import PipelineError, PipelineRuntime, _write
 from .prompt_budget import read_review_input_budget
@@ -40,8 +42,18 @@ from .workflow import Worker, WorkerError, build_graph
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web-gemini" / "dist"
 log = logging.getLogger(__name__)
-_LOCAL_ORIGIN = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$", re.I)
-_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_CHAPTER_VERSION = re.compile(r"[0-9a-f]{64}")
+_CHAPTER_CONFLICT = "该章节已被其他页面或任务更新，请刷新核对后再保存，你的草稿已保留。"
+_DOWNSTREAM_ERRORS = {
+    "INVALID_CHAPTER_VERSION": (400, "请提供有效的章节版本。", False),
+    "INVALID_DOWNSTREAM_REQUEST": (400, "后续检查仅接受 expectedVersion。", False),
+    "NOT_FOUND": (404, "找不到作品或章节。", False),
+    "CHAPTER_CONFLICT": (409, "章节版本已变更，请刷新后核对新版。", False),
+    "DOWNSTREAM_CONTEXT_CHANGED": (409, "检查期间后续章节或事实上下文发生变化，请重新检查。", True),
+    "FACTS_STALE": (409, "请先复核待更新的章节事实。", True),
+    "DOWNSTREAM_TIMEOUT": (504, "后续一致性检查超时，请稍后重试。", True),
+    "DOWNSTREAM_CHECK_FAILED": (502, "后续一致性检查失败，请稍后重试。", True),
+}
 EVALUATION_OPTIONS = (
     "mode batchSize forceRescan restartEvaluation resumeEvaluation repairFailedBatches provider flashProvider "
     "flashModel proProvider proModel useSavedConnection useSavedFlashConnection useSavedProConnection "
@@ -51,6 +63,25 @@ EVALUATION_OPTIONS = (
 
 def error_response(message: str, status: int):
     return JSONResponse({"error": message}, status_code=status)
+
+
+def downstream_check(status, version, error=None):
+    return {"status": status, "chapterVersion": version, "error": error}
+
+
+def downstream_failure(exc, version):
+    code = exc.code if isinstance(exc, (WorkerError, StorageError)) else None
+    if isinstance(exc, TimeoutError) or (
+        isinstance(exc, LLMError) and (exc.code == "TIMEOUT" or exc.status in {408, 504})
+    ):
+        code = "DOWNSTREAM_TIMEOUT"
+    if code not in _DOWNSTREAM_ERRORS:
+        code = "DOWNSTREAM_CHECK_FAILED"
+    status, message, retryable = _DOWNSTREAM_ERRORS[code]
+    error = {"code": code, "message": message, "retryable": retryable}
+    if code == "FACTS_STALE" and isinstance(exc, StorageError) and isinstance(exc.details, dict):
+        error["staleChapters"] = [number for number in exc.details.get("staleChapters", []) if type(number) is int]
+    return status, downstream_check("failed", version, error)
 
 
 async def bounded_body(request: Request):
@@ -96,6 +127,8 @@ async def refresh_periodically(refresh, interval, *, first=None):
     while True:
         try:
             await operation()
+        except MemeSyncBusy:
+            pass
         except Exception:
             log.exception("Background feed refresh failed")
         operation = refresh
@@ -103,14 +136,19 @@ async def refresh_periodically(refresh, interval, *, first=None):
 
 
 def create_app(data_dir: Path | None = None, *, client=None):
-    directory = Path(data_dir or os.getenv("NOVEL_FORGE_DATA_DIR", ROOT / "data")).resolve()
+    directory = Path(data_dir or os.getenv("NOVEL_FORGE_DATA_DIR", ROOT / "data"))
+    _, configured_port = listen_settings()
+    development_ports = dev_ports()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         with claim_data_dir(directory):
             store = app.state.store = Store(directory)
             store.openai_siwc = OpenAISiwc(directory, client)
-            pipeline = app.state.pipeline = PipelineRuntime(store, client=client)
+            pipeline = app.state.pipeline = PipelineRuntime(
+                store, client=client, hotspots_feed=HotspotsFeed(store.directory, feed_policy=PUBLIC_FEEDS),
+                meme_store=MemeStore(store.directory, feed_policy=PUBLIC_FEEDS),
+            )
             worker = app.state.worker = Worker(pipeline)
             async with AsyncSqliteSaver.from_conn_string(str(directory / "workflow.sqlite3")) as saver:
                 worker.graph = build_graph(worker, saver)
@@ -120,6 +158,8 @@ def create_app(data_dir: Path | None = None, *, client=None):
                 background = app.state.background = set()
                 app.state.de_ai_jobs = worker.de_ai_jobs
                 try:
+                    await pipeline.meme_store.warm_cache()
+                    await asyncio.to_thread(revisions.store.recover_interrupted_runs)
                     await recover_interrupted_evaluations(store)
                     if os.getenv("NOVEL_FORGE_AUTO_RECOVER") != "0":
                         await pipeline.recover_interrupted_jobs()
@@ -146,24 +186,8 @@ def create_app(data_dir: Path | None = None, *, client=None):
 
     app = FastAPI(title="Novel Forge", lifespan=lifespan)
     app.include_router(siwc_router(job_payload))
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origin_regex=_LOCAL_ORIGIN.pattern,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-
-    @app.middleware("http")
-    async def enforce_local_origin(request: Request, call_next):
-        path = request.url.path
-        if path == "/api" or path.startswith("/api/"):
-            origin = (request.headers.get("origin") or "").strip()
-            if origin and not _LOCAL_ORIGIN.fullmatch(origin):
-                return error_response("Cross-origin API requests are not allowed.", 403)
-            if (not origin and request.method in _MUTATING_METHODS
-                    and (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site"):
-                return error_response("Cross-site API requests are not allowed.", 403)
-        return await call_next(request)
+    app.state.development_ports = development_ports
+    app.add_middleware(LocalAccessMiddleware, development_ports=development_ports, test_port=configured_port)
 
     def track(task):
         app.state.background.add(task)
@@ -179,9 +203,12 @@ def create_app(data_dir: Path | None = None, *, client=None):
         body = {"error": str(exc), "code": exc.code}
         if isinstance(exc, (LLMError, SiwcError)) and exc.retry_at:
             body["retryAt"] = exc.retry_at
+        if isinstance(exc, StorageError) and exc.details is not None:
+            body["details"] = exc.details
         return JSONResponse(body, status_code=exc.status)
 
-    for error_type in (WorkerError, PipelineError, LLMError, StorageError, EvaluationError, ProviderCatalogError, SiwcError):
+    for error_type in (WorkerError, PipelineError, LLMError, StorageError, EvaluationError, ProviderCatalogError,
+                       SiwcError, FeedURLForbidden, SyncOptionsError, MemeSyncBusy):
         app.add_exception_handler(error_type, service_error)
 
     @app.get("/api/health")
@@ -244,34 +271,23 @@ def create_app(data_dir: Path | None = None, *, client=None):
         return await generate_concept(**options(payload, "tropeId platform genre keywords llmConfig"),
                                       store=app.state.store, client=client)
 
-    async def meme_counts(now):
-        store = await app.state.pipeline.meme_store.reverify_cached_memes(now=now)
-        counts = dict.fromkeys(("all", "active", "pending_verification", "rejected_old", "expired"), 0)
-        counts["all"] = len(store["entries"])
-        for item in store["entries"].values():
-            status = item.get("status")
-            if status in counts and status != "all":
-                counts[status] += 1
-        return counts
-
     @app.get("/api/memes")
     async def memes(status: str = "", q: str = "", tag: str = "", now: str | None = None,
                     limit: str | None = None, offset: str | None = None):
         size = page_number(limit, 50, min_value=1, max_value=500)
         start = page_number(offset, 0)
         result = await app.state.pipeline.meme_store.get_memes(status=status, q=q, tag=tag, now=now, limit=size, offset=start)
-        return {**result, "limit": size, "offset": start, "counts": await meme_counts(now)}
+        return {**result, "limit": size, "offset": start}
 
     @app.post("/api/memes/sync")
     async def sync_memes(request: Request):
         payload = await job_payload(request)
-        size = page_number(payload.get("limit"), 50, min_value=1, max_value=500)
         config = options(payload, "baseUrl now overlapMs maxPages limit verifyDetails customItems simulateFailure backoffBaseMs maxRetries")
-        if "limit" in config:
-            config["limit"] = page_number(config["limit"], 30, min_value=1, max_value=500)
         result = await app.state.pipeline.meme_store.sync_memes(**config)
-        return {**result, "items": result["items"][:size], "total": len(result["items"]),
-                "limit": size, "offset": 0, "counts": await meme_counts(payload.get("now"))}
+        size = config.get("limit", 50)
+        total = None if result["counts"] is None else len(result["items"])
+        return {**result, "items": result["items"][:size], "total": total,
+                "limit": size, "offset": 0}
 
     @app.get("/api/memes/{slug}")
     async def meme_detail(slug: str):
@@ -464,66 +480,137 @@ def create_app(data_dir: Path | None = None, *, client=None):
             "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
         })
 
+    def review_settings(job):
+        return {"pov": job.get("pov") or "第三人称限知", "target_words": job.get("wordsPerChapter") or 2000,
+                "llm_config": job.get("llmConfig"), "test_scenario": job.get("testScenario"),
+                "store": app.state.store, "client": client, "book_plan": job.get("bookPlan"),
+                "long_memory": os.getenv("NOVEL_FORGE_LONG_MEMORY") != "0",
+                "rolling_arc_outlines": os.getenv("NOVEL_FORGE_ROLLING_ARC_OUTLINES") != "0",
+                "story_ledger": os.getenv("NOVEL_FORGE_STORY_LEDGER") != "0"}
+
+    async def check_downstream(job_id, number, version):
+        store = app.state.store
+        original = await asyncio.to_thread(store.downstream_snapshot, job_id, number)
+        if original["chapter"]["version"] != version:
+            raise WorkerError(_CHAPTER_CONFLICT, 409, "CHAPTER_CONFLICT")
+        last_chapter = max(chapter["chapterNumber"] for chapter in original["chapters"])
+        if last_chapter > number:
+            stale = [chapter for chapter in original["staleChapters"] if chapter < last_chapter]
+            if stale:
+                raise StorageError("Prior chapter facts are stale.", 409, "FACTS_STALE", {"staleChapters": stale})
+            job = original["job"]
+            audit = await recheck_downstream_chapters(
+                changed_from_chapter=number, chapters=original["chapters"], outlines=job.get("outlines") or [],
+                canonical_facts=original["facts"], strict_review_result=True, **review_settings(job),
+            )
+        else:
+            audit = {"changedFromChapter": number, "checkedCount": 0, "affectedChapters": []}
+        current = await asyncio.to_thread(store.downstream_snapshot, job_id, number)
+        if current["chapter"]["version"] != version:
+            raise WorkerError(_CHAPTER_CONFLICT, 409, "CHAPTER_CONFLICT")
+        if current["contextHash"] != original["contextHash"]:
+            raise WorkerError("Downstream context changed.", 409, "DOWNSTREAM_CONTEXT_CHANGED")
+        return audit
+
     @app.put("/api/jobs/{job_id}/chapters/{number}")
     async def save_chapter(job_id: str, number: str, request: Request):
         store = app.state.store
-        job = await asyncio.to_thread(store.get_job_record, job_id)
-        if job is None:
-            return error_response("Job not found", 404)
+        payload = await job_payload(request)
         try:
             chapter_number = int(number)
-            existing = await asyncio.to_thread(store.get_chapter, job_id, chapter_number)
-        except (ValueError, OverflowError):
-            existing = None
-        if existing is None:
+            if not 0 < chapter_number < 2**63:
+                raise ValueError
+        except ValueError:
             return error_response("Chapter not found", 404)
 
-        payload = await job_payload(request)
-        conflict_message = "该章节已被其他页面或任务更新，请刷新核对后再保存，你的草稿已保留。"
+        context = None
+        if payload.get("reverify"):
+            context = await asyncio.to_thread(store.chapter_review_context, job_id, chapter_number)
+            existing = context["chapter"]
+        else:
+            existing = await asyncio.to_thread(store.get_chapter, job_id, chapter_number)
+            if existing is None:
+                return error_response("Chapter not found", 404)
+
         if (("expectedVersion" in payload and payload["expectedVersion"] != existing["version"])
                 or ("expectedUpdatedAt" in payload and payload["expectedUpdatedAt"] != existing.get("updatedAt"))
                 or ("expectedTitle" in payload and (payload["expectedTitle"] or "") != (existing.get("title") or ""))
                 or ("expectedContent" in payload and (payload["expectedContent"] or "") != (existing.get("content") or ""))):
-            raise WorkerError(conflict_message, 409, "CHAPTER_CONFLICT")
+            raise WorkerError(_CHAPTER_CONFLICT, 409, "CHAPTER_CONFLICT")
         draft = {**existing, **{key: str(payload[key]) for key in ("title", "content", "summary") if key in payload}}
         if "content" in payload:
             draft.pop("wordCount", None)
         verification = existing.get("verification")
-        outlines = job.get("outlines") or []
-        settings = {"pov": job.get("pov") or "第三人称限知", "target_words": job.get("wordsPerChapter") or 2000,
-                    "llm_config": job.get("llmConfig"), "test_scenario": job.get("testScenario"),
-                    "store": store, "client": client, "book_plan": job.get("bookPlan"),
-                    "long_memory": os.getenv("NOVEL_FORGE_LONG_MEMORY") != "0",
-                    "rolling_arc_outlines": os.getenv("NOVEL_FORGE_ROLLING_ARC_OUTLINES") != "0",
-                    "story_ledger": os.getenv("NOVEL_FORGE_STORY_LEDGER") != "0"}
-        if payload.get("reverify"):
-            facts = await asyncio.to_thread(store.get_canonical_facts, job_id)
+        save_options = {"expected_chapter": existing}
+        if context is not None:
+            job = context["job"]
+            settings = review_settings(job)
             pending = existing.get("status") == "needs_review"
-            outline = next((item for item in outlines if str(item.get("chapterNumber")) == str(chapter_number)), {})
+            outline = next((item for item in job.get("outlines") or []
+                            if str(item.get("chapterNumber")) == str(chapter_number)), {})
             boundary_state = ()
             if is_v2_book_plan(job.get("bookPlan")) and chapter_number > 1:
-                prior = await asyncio.to_thread(store.get_chapters, job_id, end_chapter=chapter_number - 1)
-                boundary_state = collect_boundary_state(prior, before_chapter=chapter_number, book_plan=job.get("bookPlan"))
+                boundary_state = collect_boundary_state(
+                    context["priorChapters"], before_chapter=chapter_number, book_plan=job.get("bookPlan"),
+                )
             verification = await verify_chapter(
-                chapter_number=chapter_number, chapter_text=draft["content"], outline=outline, canonical_facts=facts,
-                strict_review_result=pending, chapter_ai_gate=pending and os.getenv("NOVEL_FORGE_WRITE_AI_GATE") != "0",
+                chapter_number=chapter_number, chapter_text=draft["content"], outline=outline,
+                canonical_facts=context["factsBefore"], strict_review_result=pending,
+                chapter_ai_gate=pending and os.getenv("NOVEL_FORGE_WRITE_AI_GATE") != "0",
                 boundary_state=boundary_state, chapter_title=draft.get("title"),
                 input_budget=read_review_input_budget(), **settings,
             )
-            if pending and verification["passed"]:
+            delta = verification.get("factsDelta")
+            passed = verification["passed"]
+            save_options.update(expected_facts_generation=context["factsGeneration"],
+                                expected_input_versions=context["inputVersions"],
+                                facts_delta=delta if passed and isinstance(delta, dict) else None,
+                                long_memory=settings["long_memory"], story_ledger=settings["story_ledger"])
+            if pending and passed:
                 draft["status"] = "verified"
         saved = await _write(partial(store.save_chapter, job_id, chapter_number, {**draft, "verification": verification},
-                                     expected_chapter=existing))
+                                     **save_options))
         if saved is None:
-            raise WorkerError(conflict_message, 409, "CHAPTER_CONFLICT")
-        downstream = None
+            raise WorkerError(_CHAPTER_CONFLICT, 409, "CHAPTER_CONFLICT")
+        result = {"chapter": saved, "verification": saved.get("verification"), "downstreamAudit": None,
+                  "downstreamCheck": downstream_check("not_requested", saved["version"])}
         if payload.get("recheckDownstream"):
-            chapters, facts = await asyncio.gather(asyncio.to_thread(store.get_chapters, job_id),
-                                                  asyncio.to_thread(store.get_canonical_facts, job_id))
-            downstream = await recheck_downstream_chapters(
-                changed_from_chapter=chapter_number, chapters=chapters, outlines=outlines, canonical_facts=facts, **settings,
-            )
-        return {"chapter": saved, "verification": verification, "downstreamAudit": downstream}
+            try:
+                result["downstreamAudit"] = await check_downstream(job_id, chapter_number, saved["version"])
+            except Exception as error:
+                _, result["downstreamCheck"] = downstream_failure(error, saved["version"])
+            else:
+                result["downstreamCheck"] = downstream_check("succeeded", saved["version"])
+        return result
+
+    @app.post("/api/jobs/{job_id}/chapters/{number}/downstream-audit")
+    async def audit_chapter_downstream(job_id: str, number: str, request: Request):
+        try:
+            payload = await job_payload(request)
+        except WorkerError as error:
+            if error.status != 400:
+                raise
+            payload = {}
+        version = payload.get("expectedVersion")
+        valid_version = isinstance(version, str) and _CHAPTER_VERSION.fullmatch(version) is not None
+        try:
+            if not valid_version:
+                raise WorkerError("Invalid chapter version.", 400, "INVALID_CHAPTER_VERSION")
+            if payload.keys() != {"expectedVersion"}:
+                raise WorkerError("Only expectedVersion is accepted.", 400, "INVALID_DOWNSTREAM_REQUEST")
+            try:
+                chapter_number = int(number)
+            except ValueError:
+                raise WorkerError("Chapter not found.", 404, "NOT_FOUND") from None
+            audit = await check_downstream(job_id, chapter_number, version)
+        except Exception as error:
+            status, check = downstream_failure(error, version if valid_version else None)
+            problem = check["error"]
+            result = {"error": problem["message"], "code": problem["code"], "downstreamCheck": check}
+            if "staleChapters" in problem:
+                result["details"] = {"staleChapters": problem["staleChapters"]}
+            return JSONResponse(result, status_code=status)
+        return {"downstreamCheck": downstream_check("succeeded", version), "downstreamAudit": audit}
 
     def evaluation_busy(job_id, job):
         return (job.get("evaluationStatus") == "running" or job_id in app.state.de_ai_jobs

@@ -1,10 +1,11 @@
 import logging
-import os
 import re
 from copy import deepcopy
 
 import uvicorn
 from uvicorn.config import LOGGING_CONFIG
+
+from .local_access import dev_ports, listen_settings
 
 
 class QuietPollingAccessFilter(logging.Filter):
@@ -39,10 +40,16 @@ def logging_config():
 
 
 if __name__ == "__main__":
+    try:
+        host, port = listen_settings()
+        dev_ports()
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     uvicorn.run(
         "novel_forge.app:app",
-        host=os.getenv("NOVEL_FORGE_HOST", "127.0.0.1"),
-        port=int(os.getenv("PORT", "3457")),
+        host=host,
+        port=port,
+        proxy_headers=False,
         timeout_graceful_shutdown=5,
         log_config=logging_config(),
     )

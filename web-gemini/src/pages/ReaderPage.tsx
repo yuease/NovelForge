@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useScroll, useSpring } from 'motion/react'
 import {
-  ArrowLeft, ArrowRight, BookOpen, CheckCircle2, ChevronDown, Download, Edit3, FileText, Maximize2, Minimize2,
-  Save, Search, Type, X,
+  AlertTriangle, ArrowLeft, ArrowRight, BookOpen, CheckCircle2, ChevronDown, Download, Edit3, FileText, Maximize2, Minimize2,
+  RefreshCw, Save, Search, Type, X,
 } from 'lucide-react'
 import { api, ApiError } from '../lib/api'
 import { cn } from '../lib/cn'
@@ -11,7 +11,7 @@ import { downloadFile } from '../lib/download'
 import { COLLAPSE_MOTION, EASE_EXIT, EASE_OUT, SPRING_INDICATOR, TAB_MOTION } from '../lib/motion'
 import { navigate } from '../lib/router'
 import { formatNumber, messageOf } from '../lib/format'
-import type { ChapterRecord } from '../lib/types'
+import type { ChapterRecord, DownstreamAuditIssue, DownstreamAuditResult, DownstreamCheckState } from '../lib/types'
 import { useStudio } from '../state/studio'
 import {
   Alert, Badge, Button, Card, Checkbox, EmptyState, IconButton, Input, PageHeader, Segmented, Select, useToast,
@@ -22,6 +22,65 @@ const FONT: Record<FontSize, string> = { sm: 'text-[15px] leading-[1.9]', md: 't
 const FONT_KEY = 'novel_forge_reader_font'
 
 const chapterHeading = (c: ChapterRecord) => (c.title && /^第\s*\d+\s*章/.test(c.title) ? c.title : `第 ${c.chapterNumber} 章 ${c.title || ''}`.trim())
+
+interface DownstreamPanelState {
+  jobId: string
+  chapterNumber: number
+  chapterVersion: string
+  source: 'save' | 'recheck'
+  check: DownstreamCheckState
+  audit: DownstreamAuditResult | null
+}
+
+function extractStaleChapters(data: Record<string, unknown> | undefined): number[] {
+  const details = data?.details
+  const raw = Array.isArray((details as { staleChapters?: unknown } | undefined)?.staleChapters)
+    ? (details as { staleChapters: unknown[] }).staleChapters
+    : Array.isArray((data?.downstreamCheck as { error?: { staleChapters?: unknown[] } } | undefined)?.error?.staleChapters)
+      ? ((data?.downstreamCheck as { error: { staleChapters: unknown[] } }).error.staleChapters)
+      : []
+  return raw.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+}
+
+function parseServerDownstreamCheck(raw: unknown): DownstreamCheckState | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  const status = obj.status
+  const version = typeof obj.chapterVersion === 'string' ? obj.chapterVersion : null
+  if (status === 'not_requested' || status === 'succeeded') {
+    if (!version) return null
+    return { status, chapterVersion: version, error: null }
+  }
+  if (status === 'failed') {
+    const errObj = obj.error && typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : null
+    const code = typeof errObj?.code === 'string' && errObj.code ? errObj.code : 'DOWNSTREAM_CHECK_FAILED'
+    const message = typeof errObj?.message === 'string' && errObj.message ? errObj.message : '后续章节一致性检查未完成'
+    const retryable = typeof errObj?.retryable === 'boolean' ? errObj.retryable : code !== 'CHAPTER_CONFLICT'
+    const staleRaw = Array.isArray(errObj?.staleChapters) ? errObj.staleChapters : []
+    const staleChapters = staleRaw.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+    return {
+      status: 'failed',
+      chapterVersion: version,
+      error: { code, message, retryable, ...(staleChapters.length > 0 ? { staleChapters } : {}) },
+    }
+  }
+  return null
+}
+
+function downstreamSlotKey(jobId: string, chapterNumber: number, chapterVersion: string): string {
+  return `${jobId}:${chapterNumber}:${chapterVersion}`
+}
+
+function formatDownstreamIssue(issue: DownstreamAuditIssue): { title: string; quote?: string; suggestion?: string; severity?: string } {
+  if (typeof issue === 'string') return { title: issue }
+  const parts = [issue.category, issue.message].filter((v): v is string => Boolean(v && v.trim()))
+  return {
+    title: parts.join('：') || '发现潜在一致性问题',
+    quote: issue.quote,
+    suggestion: issue.suggestion,
+    severity: issue.severity,
+  }
+}
 
 export default function ReaderPage() {
   const { activeJob: job, chapters, replaceChapter, loadJobDetails } = useStudio()
@@ -38,9 +97,19 @@ export default function ReaderPage() {
   const [conflictDetected, setConflictDetected] = useState(false)
   const [conflictLatest, setConflictLatest] = useState<ChapterRecord | null>(null)
   const [syncingConflict, setSyncingConflict] = useState(false)
+  const [downstreamByKey, setDownstreamByKey] = useState<Map<string, DownstreamPanelState>>(() => new Map())
+  const [recheckingDownstream, setRecheckingDownstream] = useState(false)
   const [fontSize, setFontSize] = useState<FontSize>(() => (localStorage.getItem(FONT_KEY) as FontSize) || 'md')
   const [focus, setFocus] = useState(false)
   const [direction, setDirection] = useState(1)
+  const mountedRef = useRef(true)
+  const activeContextRef = useRef<{ jobId: string | null; chapterNumber: number; version?: string; updatedAt?: string }>({
+    jobId: null,
+    chapterNumber: 1,
+    version: undefined,
+    updatedAt: undefined,
+  })
+  const downstreamSeqRef = useRef(0)
   const editSeqRef = useRef(0)
   const draftRevRef = useRef(0)
   const editSessionRef = useRef<{
@@ -61,17 +130,54 @@ export default function ReaderPage() {
   }, [sorted, selectedNum])
   const active = sorted.find((c) => c.chapterNumber === selectedNum) ?? null
   const position = sorted.findIndex((c) => c.chapterNumber === selectedNum)
+  activeContextRef.current = {
+    jobId: job?.id ?? null,
+    chapterNumber: selectedNum,
+    version: active?.version,
+    updatedAt: active?.updatedAt,
+  }
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      downstreamSeqRef.current += 1
+    }
+  }, [])
 
   useEffect(() => {
     editSessionRef.current = null
+    downstreamSeqRef.current += 1
     setEditing(false)
     setSaving(false)
+    setRecheckingDownstream(false)
     setError(null)
     setConflictDetected(false)
     setConflictLatest(null)
     setSyncingConflict(false)
   }, [job?.id, selectedNum])
   useEffect(() => { setFocus(false) }, [job?.id])
+
+  const downstreamKey = job && active ? downstreamSlotKey(job.id, active.chapterNumber, active.version ?? '') : ''
+  const rawDownstreamPanel = downstreamKey ? downstreamByKey.get(downstreamKey) ?? null : null
+  const downstreamPanel = rawDownstreamPanel
+    && job
+    && active
+    && rawDownstreamPanel.jobId === job.id
+    && rawDownstreamPanel.chapterNumber === active.chapterNumber
+    && (!active.version || rawDownstreamPanel.chapterVersion === active.version)
+    ? rawDownstreamPanel
+    : null
+
+  const setDownstreamPanelFor = (panel: DownstreamPanelState | null, key = downstreamKey) => {
+    if (!key) return
+    setDownstreamByKey((old) => {
+      const next = new Map(old)
+      if (!panel) next.delete(key)
+      else next.set(key, panel)
+      return next
+    })
+  }
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -156,7 +262,7 @@ export default function ReaderPage() {
         replaceChapter(targetJobId, latest)
         setConflictLatest(latest)
       } else {
-        await loadJobDetails(targetJobId)
+        await loadJobDetails(targetJobId, { afterEvent: true })
       }
     } catch (err) {
       if (editSessionRef.current?.id === sessionId) {
@@ -215,9 +321,44 @@ export default function ReaderPage() {
             }),
       })
       replaceChapter(targetJobId, res.chapter)
+      if (!mountedRef.current) return
+      const cur = activeContextRef.current
+      const savedVersion = res.chapter.version ?? res.downstreamCheck?.chapterVersion ?? ''
+      const supersededByNewer = Boolean(
+        cur.jobId === targetJobId
+        && cur.chapterNumber === targetChapter
+        && cur.version
+        && savedVersion
+        && cur.version !== savedVersion
+        && cur.updatedAt
+        && res.chapter.updatedAt
+        && cur.updatedAt > res.chapter.updatedAt,
+      )
+      const key = downstreamSlotKey(targetJobId, targetChapter, savedVersion)
+      const parsedCheck = parseServerDownstreamCheck(res.downstreamCheck)
+      const effectiveCheck: DownstreamCheckState | null = parsedCheck
+        ? parsedCheck
+        : res.downstreamAudit
+          ? { status: 'succeeded', chapterVersion: savedVersion, error: null }
+          : null
+      if (!supersededByNewer) {
+        if (effectiveCheck && effectiveCheck.status !== 'not_requested') {
+          setDownstreamPanelFor({
+            jobId: targetJobId,
+            chapterNumber: targetChapter,
+            chapterVersion: effectiveCheck.chapterVersion || savedVersion,
+            source: 'save',
+            check: effectiveCheck,
+            audit: effectiveCheck.status === 'succeeded' ? (res.downstreamAudit ?? null) : null,
+          }, key)
+        } else {
+          setDownstreamPanelFor(null, key)
+        }
+      }
       if (editSessionRef.current?.id === sessionId) {
         setConflictLatest(null)
-        if (draftRevRef.current !== savedDraftRev) {
+        const editedDuringSave = draftRevRef.current !== savedDraftRev
+        if (editedDuringSave) {
           editSessionRef.current = {
             ...editSessionRef.current,
             version: res.chapter.version,
@@ -225,22 +366,126 @@ export default function ReaderPage() {
             title: res.chapter.title ?? '',
             content: res.chapter.content ?? '',
           }
-          toast('先前版本已保存，编辑框中刚输入的新修改已为你保留', 'success')
         } else {
           editSessionRef.current = null
           setEditing(false)
-          toast('章节已保存', 'success')
+        }
+        if (supersededByNewer) {
+          toast('章节在检查期间已被更新的版本替换，已为你保留最新正文', 'info')
+        } else if (effectiveCheck?.status === 'failed') {
+          toast(
+            editedDuringSave
+              ? '先前版本正文已保存（新输入已保留），但后续章节一致性检查未完成'
+              : '章节正文已保存，但后续章节一致性检查未完成',
+            'info',
+          )
+        } else if (effectiveCheck?.status === 'succeeded' && (res.downstreamAudit?.affectedChapters?.length ?? 0) > 0) {
+          const affectedCount = res.downstreamAudit?.affectedChapters?.length ?? 0
+          toast(
+            editedDuringSave
+              ? `先前版本已保存（新输入已保留），后续检查发现 ${affectedCount} 章可能受影响`
+              : `章节已保存，后续检查发现 ${affectedCount} 章可能受影响`,
+            'info',
+          )
+        } else {
+          toast(editedDuringSave ? '先前版本已保存，编辑框中刚输入的新修改已为你保留' : '章节已保存', 'success')
         }
       }
     } catch (err) {
       if (editSessionRef.current?.id === sessionId) {
-        const isConflict = err instanceof ApiError && (err.status === 409 || err.code === 'CHAPTER_CONFLICT')
+        const isConflict = err instanceof ApiError && (err.status === 409 && err.code !== 'FACTS_STALE')
+        const staleChapters = err instanceof ApiError && err.code === 'FACTS_STALE' ? extractStaleChapters(err.data) : []
         setConflictDetected(isConflict)
-        setError(messageOf(err, isConflict ? '该章节已被其他页面或任务更新，请先核对最新正文后再决定是否以新版为基线保存，你的草稿已保留。' : '保存失败'))
+        if (staleChapters.length > 0) {
+          setError(`前序第 ${staleChapters.join('、')} 章事实尚未核验，请先复核这些章节后再保存并复核本章。`)
+        } else {
+          setError(messageOf(err, isConflict ? '该章节已被其他页面或任务更新，请先核对最新正文后再决定是否以新版为基线保存，你的草稿已保留。' : '保存失败'))
+        }
       }
     } finally {
       if (editSessionRef.current?.id === sessionId || !editSessionRef.current) {
         setSaving(false)
+      }
+    }
+  }
+
+  const retryDownstreamCheck = async () => {
+    if (!job || !active || recheckingDownstream) return
+    const targetJobId = job.id
+    const targetChapter = active.chapterNumber
+    const targetVersion = active.version ?? downstreamPanel?.chapterVersion ?? ''
+    if (!targetVersion) {
+      await loadJobDetails(targetJobId, { afterEvent: true })
+      toast('已刷新章节版本信息，请再试一次', 'info')
+      return
+    }
+    const seq = ++downstreamSeqRef.current
+    setRecheckingDownstream(true)
+    try {
+      const res = await api.recheckChapterDownstream(targetJobId, targetChapter, targetVersion)
+      if (!mountedRef.current || downstreamSeqRef.current !== seq) return
+      const cur = activeContextRef.current
+      if (cur.jobId !== targetJobId || cur.chapterNumber !== targetChapter) return
+      const responseVersion = res.downstreamCheck.chapterVersion || targetVersion
+      if (cur.version && cur.version !== responseVersion) return
+      const key = downstreamSlotKey(targetJobId, targetChapter, responseVersion)
+      setDownstreamPanelFor({
+        jobId: targetJobId,
+        chapterNumber: targetChapter,
+        chapterVersion: responseVersion,
+        source: 'recheck',
+        check: res.downstreamCheck,
+        audit: res.downstreamAudit ?? null,
+      }, key)
+      const affectedCount = res.downstreamAudit?.affectedChapters?.length ?? 0
+      toast(
+        affectedCount > 0
+          ? `后续一致性检查完成，发现 ${affectedCount} 章可能受影响`
+          : '后续章节一致性检查已完成',
+        affectedCount > 0 ? 'info' : 'success',
+      )
+    } catch (err) {
+      if (!mountedRef.current || downstreamSeqRef.current !== seq) return
+      const cur = activeContextRef.current
+      if (cur.jobId !== targetJobId || cur.chapterNumber !== targetChapter) return
+      if (cur.version && cur.version !== targetVersion) return
+      const apiErr = err instanceof ApiError ? err : null
+      const serverCheck = parseServerDownstreamCheck(apiErr?.data?.downstreamCheck)
+      const serverErr = serverCheck?.status === 'failed' ? serverCheck.error : null
+      const staleChapters = serverErr?.staleChapters ?? extractStaleChapters(apiErr?.data)
+      const code = serverErr?.code || apiErr?.code || 'DOWNSTREAM_CHECK_FAILED'
+      const retryable = serverErr?.retryable ?? (code !== 'CHAPTER_CONFLICT')
+      const boundVersion = serverCheck?.chapterVersion || targetVersion
+      if (cur.version && boundVersion !== cur.version) return
+      const message = serverErr?.message
+        || (code === 'CHAPTER_CONFLICT'
+          ? '当前章节正文已在其他位置更新，请先刷新最新正文后再检查。'
+          : code === 'DOWNSTREAM_CONTEXT_CHANGED'
+            ? '检查期间后续章节或事实已变更，请先刷新最新内容后再重新检查。'
+            : code === 'FACTS_STALE' && staleChapters.length > 0
+              ? `第 ${staleChapters.join('、')} 章事实尚未核验，请先完成核验后再运行后续一致性检查。`
+              : messageOf(err, '后续章节一致性检查失败，请稍后重试'))
+      const key = downstreamSlotKey(targetJobId, targetChapter, boundVersion)
+      setDownstreamPanelFor({
+        jobId: targetJobId,
+        chapterNumber: targetChapter,
+        chapterVersion: boundVersion,
+        source: 'recheck',
+        check: {
+          status: 'failed',
+          chapterVersion: serverCheck ? serverCheck.chapterVersion : targetVersion,
+          error: {
+            code,
+            message,
+            retryable,
+            ...(staleChapters.length > 0 ? { staleChapters } : {}),
+          },
+        },
+        audit: null,
+      }, key)
+    } finally {
+      if (mountedRef.current && downstreamSeqRef.current === seq) {
+        setRecheckingDownstream(false)
       }
     }
   }
@@ -381,6 +626,18 @@ export default function ReaderPage() {
                       </div>
                     </motion.div>
                   )}
+                  {downstreamPanel && (
+                    <motion.div {...COLLAPSE_MOTION} className="overflow-hidden">
+                      <DownstreamAuditCard
+                        panel={downstreamPanel}
+                        rechecking={recheckingDownstream}
+                        onRetry={() => void retryDownstreamCheck()}
+                        onRefreshLatest={() => { if (job) void loadJobDetails(job.id, { afterEvent: true }) }}
+                        onJumpChapter={select}
+                        onClose={() => setDownstreamPanelFor(null)}
+                      />
+                    </motion.div>
+                  )}
                 </AnimatePresence>
                 <AnimatePresence mode="wait" initial={false}>
                   {editing ? (
@@ -447,6 +704,133 @@ export default function ReaderPage() {
         onSelect={select}
       />
     </>
+  )
+}
+
+function DownstreamAuditCard({
+  panel,
+  rechecking,
+  onRetry,
+  onRefreshLatest,
+  onJumpChapter,
+  onClose,
+}: {
+  panel: DownstreamPanelState
+  rechecking: boolean
+  onRetry: () => void
+  onRefreshLatest: () => void
+  onJumpChapter: (chapterNumber: number) => void
+  onClose: () => void
+}) {
+  const { check, audit, source } = panel
+  if (check.status === 'failed') {
+    const err = check.error
+    const code = err.code || 'DOWNSTREAM_CHECK_FAILED'
+    const isSourceConflict = code === 'CHAPTER_CONFLICT'
+    const isVersionConflict = isSourceConflict || code === 'DOWNSTREAM_CONTEXT_CHANGED'
+    const staleChapters = err.staleChapters ?? []
+    const canRetry = Boolean(!isSourceConflict && err.retryable !== false)
+    return (
+      <div className="mb-6 rounded-xl border border-warning/35 bg-warning-soft/50 p-4" role="status">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
+            <div className="min-w-0 flex-1">
+              <p className="text-body font-medium text-ink">
+                {source === 'save' ? '章节正文已保存，但后续章节一致性检查未完成' : '后续章节一致性检查未完成（章节正文保持已保存状态）'}
+              </p>
+              <p className="mt-1 text-caption text-body">{err?.message || '检查过程出现异常，你可以直接重试检查，无需重复保存正文。'}</p>
+              {staleChapters.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-caption text-muted">
+                  <span>需先核验章节：</span>
+                  {staleChapters.map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => onJumpChapter(n)}
+                      className="rounded-md border border-line bg-surface px-2 py-0.5 font-medium text-primary transition-colors hover:bg-surface-2"
+                    >
+                      第 {n} 章
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {canRetry && (
+              <Button size="sm" variant="primary" loading={rechecking} icon={<RefreshCw className="size-3.5" />} onClick={onRetry}>
+                重试后续一致性检查
+              </Button>
+            )}
+            {isVersionConflict && (
+              <Button size="sm" variant="secondary" icon={<RefreshCw className="size-3.5" />} onClick={onRefreshLatest}>
+                刷新最新正文
+              </Button>
+            )}
+            <IconButton label="关闭提示" size="sm" onClick={onClose}><X className="size-3.5" /></IconButton>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const checkedCount = audit?.checkedCount ?? 0
+  const affected = Array.isArray(audit?.affectedChapters) ? audit.affectedChapters : []
+  if (affected.length === 0) {
+    return (
+      <Alert tone="success" className="mb-6" onClose={onClose}>
+        {checkedCount > 0
+          ? `后续章节一致性检查通过：已核验后续 ${checkedCount} 章，未发现冲突。`
+          : '章节已保存：本章之后暂无后续章节需要检查。'}
+      </Alert>
+    )
+  }
+
+  return (
+    <div className="mb-6 rounded-xl border border-warning/35 bg-warning-soft/40 p-4" role="status">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-2.5">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
+          <div>
+            <p className="text-body font-medium text-ink">
+              后续章节一致性检查完成：已核验 {checkedCount} 章，发现 {affected.length} 章可能受影响
+            </p>
+            <p className="mt-0.5 text-caption text-muted">本章正文已保存；以下后续章节可能与新修改存在设定或剧情出入，建议按需核对。</p>
+          </div>
+        </div>
+        <IconButton label="关闭结果" size="sm" onClick={onClose}><X className="size-3.5" /></IconButton>
+      </div>
+      <div className="mt-3 grid gap-2.5">
+        {affected.map((item) => (
+          <div key={item.chapterNumber} className="rounded-lg border border-line bg-surface p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Badge tone="warning">第 {item.chapterNumber} 章</Badge>
+                {item.summary && <span className="text-caption font-medium text-ink">{item.summary}</span>}
+              </div>
+              <Button size="sm" variant="ghost" iconRight={<ArrowRight className="size-3.5" />} onClick={() => onJumpChapter(item.chapterNumber)}>
+                前往第 {item.chapterNumber} 章
+              </Button>
+            </div>
+            {Array.isArray(item.issues) && item.issues.length > 0 && (
+              <ul className="mt-2 grid gap-1.5 text-caption text-body">
+                {item.issues.map((rawIssue, idx) => {
+                  const formatted = formatDownstreamIssue(rawIssue)
+                  return (
+                    <li key={idx} className="rounded-md bg-surface-2/70 px-2.5 py-1.5">
+                      <p className="font-medium text-ink">{formatted.title}</p>
+                      {formatted.quote && <p className="mt-0.5 text-muted">原文：「{formatted.quote}」</p>}
+                      {formatted.suggestion && <p className="mt-0.5 text-muted">建议：{formatted.suggestion}</p>}
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
   )
 }
 

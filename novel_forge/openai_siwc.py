@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -18,6 +17,7 @@ from uuid import uuid4
 import httpx
 import jwt
 
+from .http_bounds import ERROR, MODELS, OAUTH, BodyTooLarge, InvalidBodyEncoding, read_bounded, send_bounded
 from .rate_limits import long_quota_threshold, parse_reset_hint, quota_retry_at, retry_at_iso, seconds_until
 from .siwc_vault import SiwcVault
 
@@ -70,37 +70,9 @@ def all_stages():
     return enabled() and os.environ.get("NOVEL_FORGE_OPENAI_SIWC_ALL_STAGES") == "1"
 
 
-def is_loopback(host):
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host or "").is_loopback
-    except ValueError:
-        return False
-
-
-def listen_port(server):
-    configured = os.environ.get("PORT")
-    if configured and configured != "0":
-        return int(configured)
-    if server and is_loopback(server[0]) and type(server[1]) is int and 0 < server[1] <= 65535:
-        return server[1]
-    return 3457
-
-
-def allowed_return_origin(value, port):
-    if not isinstance(value, str) or not re.fullmatch(
-        r"http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}", value,
-    ):
-        raise SiwcError("SIWC_RETURN_ORIGIN", 400, "登录只能返回本机工作台。")
-    if urlsplit(value).port not in {port, 5173, 5174}:
-        raise SiwcError("SIWC_RETURN_ORIGIN", 400, "登录返回端口不在本机工作台白名单内。")
-    return value
-
-
 def _decode(response):
     try:
-        result = response.json()
+        result = json.loads(response) if isinstance(response, bytes) else response.json()
     except (ValueError, UnicodeError, RecursionError):
         result = None
     return result if isinstance(result, dict) else {}
@@ -328,7 +300,12 @@ class OpenAISiwc:
     async def _send(self, method, url, **kwargs):
         try:
             async with asyncio.timeout(15), self.http(url) as client:
-                return await client.send(httpx.Request(method, url, **kwargs), auth=None, follow_redirects=False)
+                return await send_bounded(client, httpx.Request(method, url, **kwargs), limits=OAUTH,
+                                          classify_statuses={401, 429})
+        except BodyTooLarge:
+            raise SiwcError("UPSTREAM_BODY_TOO_LARGE", 502, "ChatGPT 响应体超过大小限制。") from None
+        except InvalidBodyEncoding:
+            raise SiwcError("UPSTREAM_BODY_INVALID", 502, "ChatGPT 响应使用了无效或不支持的内容编码。") from None
         except (httpx.TimeoutException, TimeoutError):
             raise SiwcError("TIMEOUT", 408, "ChatGPT 请求超时。", retryable=True) from None
         except httpx.RequestError:
@@ -528,7 +505,7 @@ class OpenAISiwc:
         failed_version = None
         for attempt in range(2):
             bearer, version = await self.bearer(epoch, failed_version=failed_version)
-            headers = {"Authorization": "Bearer " + bearer}
+            headers = {"Authorization": "Bearer " + bearer, "Accept-Encoding": "identity"}
             if body is not None:
                 headers["Accept"] = "text/event-stream"
             accepted = False
@@ -543,11 +520,16 @@ class OpenAISiwc:
                     try:
                         self.require_epoch(epoch)
                         if not response.is_success:
-                            chunks = bytearray()
-                            async for chunk in response.aiter_bytes():
-                                chunks.extend(chunk[:65_536 - len(chunks)])
-                                if len(chunks) >= 65_536:
-                                    break
+                            discarded = False
+                            try:
+                                chunks = await read_bounded(
+                                    response, max_wire_bytes=ERROR.wire, max_decoded_bytes=ERROR.decoded,
+                                )
+                            except (BodyTooLarge, InvalidBodyEncoding):
+                                if response.status_code not in {401, 429}:
+                                    raise
+                                chunks = b""
+                                discarded = True
                             text = chunks.decode("utf-8", errors="replace").replace(bearer, "[已隐藏密钥]")
                             try:
                                 payload = json.loads(chunks)
@@ -557,6 +539,8 @@ class OpenAISiwc:
                                 response.status_code, payload if isinstance(payload, dict) else {},
                                 headers=response.headers, text=text,
                             )
+                            if discarded and response.status_code == 429:
+                                error.retryable = False
                             if error.code == "SIWC_LOGIN_REQUIRED" and response.status_code == 401 and not attempt:
                                 failed_version = version
                                 continue
@@ -586,6 +570,12 @@ class OpenAISiwc:
                     # asyncio.timeout chains this cancellation as the cause of its TimeoutError.
                     cancelled.no_replay = True
                 raise
+            except BodyTooLarge:
+                raise SiwcError("UPSTREAM_BODY_TOO_LARGE", 502, "ChatGPT 响应体超过大小限制。",
+                                no_replay=method == "POST") from None
+            except InvalidBodyEncoding:
+                raise SiwcError("UPSTREAM_BODY_INVALID", 502, "ChatGPT 响应使用了无效或不支持的内容编码。",
+                                no_replay=method == "POST") from None
             except (TimeoutError, httpx.TimeoutException):
                 raise SiwcError("TIMEOUT", 408, "ChatGPT 请求超时。", retryable=True,
                                 no_replay=accepted and method == "POST") from None
@@ -609,8 +599,9 @@ class OpenAISiwc:
             raise SiwcError("SIWC_PERMISSION_REQUIRED", 403)
         try:
             async with asyncio.timeout(20), self.authorized("GET", RESOURCE + "/models", epoch=epoch) as response:
-                await response.aread()
-                entries = _decode(response).get("models")
+                body = await read_bounded(response, max_wire_bytes=MODELS.wire, max_decoded_bytes=MODELS.decoded)
+                self.require_epoch(epoch)
+                entries = _decode(body).get("models")
                 if not isinstance(entries, list):
                     raise SiwcError("SIWC_MODEL_CATALOG", 502, "ChatGPT 返回的模型目录格式无效。")
         except TimeoutError:

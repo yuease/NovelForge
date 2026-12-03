@@ -18,11 +18,11 @@ from novel_forge.entity_salience import active_subplots_view, entity_index, enti
 from novel_forge.long_memory import normalize_arc_summary, relevant_memory_characters
 from novel_forge.pipeline import PipelineRuntime
 from novel_forge.prompts import (
-    build_arc_outlines_prompt, build_arc_summary_prompt, build_chapter_write_prompt, build_fact_extraction_prompt,
+    build_arc_outlines_prompt, build_chapter_write_prompt, build_fact_extraction_prompt,
     build_retitle_prompt, extract_relevant_facts,
 )
 from novel_forge.providers import thinking_capability
-from novel_forge.storage import Store, count_chinese_words, volume_source_hash
+from novel_forge.storage import Store, arc_archive_request, count_chinese_words
 from novel_forge.thinking_policy import resolve_writing_thinking, writing_profile
 
 
@@ -167,10 +167,11 @@ class EntitySalienceTests(unittest.TestCase):
             }, long_memory=True)
             for chapter in (48, 49):
                 store.save_verified_chapter(key, chapter, {"content": ARCHIVE_QUOTE, "status": "verified"})
-            chapters = store.get_chapters(key, start_chapter=48, end_chapter=49)
-            facts = store.get_canonical_facts(key)
+            snapshot = store.job_detail(key, public=False)
+            chapters = [row for row in snapshot["chapters"] if 48 <= row["chapterNumber"] <= 49]
+            facts = snapshot["job"]["canonicalFacts"]
             ids = [row["id"] for row in facts["subplots"]]
-            archive_prompt = build_arc_summary_prompt(arc, chapters, canonical_facts=facts)
+            source, fingerprint, archive_prompt = arc_archive_request(snapshot["job"], arc, snapshot["chapters"])
             self.assertIn("subplotClosures", archive_prompt["system"])
             self.assertIn(ids[5], archive_prompt["prompt"])
             raw = {"mainline": "密室钥匙交割", "subplotClosures": [
@@ -183,7 +184,7 @@ class EntitySalienceTests(unittest.TestCase):
             ]}
             self.assertEqual([row["id"] for row in normalize_arc_summary(raw, chapters)["subplotClosures"]], ids[:2])
             self.assertNotIn("subplotClosures", normalize_arc_summary({"mainline": raw["mainline"]}, chapters))
-            self.assertTrue(store.save_arc_summary(key, arc, volume_source_hash(chapters), raw))
+            self.assertTrue(store.save_arc_summary(key, arc, source, raw, expected_input_hash=fingerprint))
             facts = store.get_canonical_facts(key)
             self.assertEqual(len(facts["subplots"]), 6)
             visible, stale = active_subplots_view(facts, current_chapter=50)

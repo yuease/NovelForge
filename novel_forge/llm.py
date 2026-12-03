@@ -22,6 +22,7 @@ import httpx
 
 from .arc_planning import CANON_LOCKS_MARKER
 from .book_plan import PLAN_VERSION_V2, PLAN_V2_MARKER
+from .http_bounds import GENERATION, BodyTooLarge, InvalidBodyEncoding, send_bounded
 from .openai_responses import call_responses
 from .openai_siwc import PROVIDER as SIWC, RESOURCE as SIWC_RESOURCE, SiwcError, all_stages as siwc_all_stages
 from .providers import (
@@ -472,7 +473,8 @@ def _http_error(label, response, api_key, retry_rate_limit):
                         code="QUOTA_EXCEEDED", status=429, retry_at=quota_retry_at(hint), **metadata)
     return LLMError(f"{label} 触发限流 (429): {snippet}",
                     code="HTTP_429" if retry_rate_limit else "OPENAI_RATE_LIMIT",
-                    status=429, retryable=retry_rate_limit, **metadata)
+                    status=429, retryable=retry_rate_limit and not response.extensions.get("bounded_body_discarded"),
+                    **metadata)
 
 
 def _rejects_output_limit(error):
@@ -540,7 +542,13 @@ async def _post(client, endpoint, body, headers):
     try:
         request = httpx.Request("POST", endpoint, json=body, headers=headers,
                                 extensions={"timeout": httpx.Timeout(None).as_dict()})
-        return await client.send(request, auth=None, follow_redirects=False)
+        return await send_bounded(client, request, limits=GENERATION, classify_statuses={401, 429})
+    except BodyTooLarge:
+        raise LLMError("供应商响应体超过大小限制。", code="UPSTREAM_BODY_TOO_LARGE", status=502,
+                       no_replay=True) from None
+    except InvalidBodyEncoding:
+        raise LLMError("供应商响应使用了无效或不支持的内容编码。", code="UPSTREAM_BODY_INVALID", status=502,
+                       no_replay=True) from None
     except httpx.TimeoutException:
         raise LLMError("LLM 网络请求超时。", code="TIMEOUT", status=408, retryable=True) from None
     except httpx.RequestError as error:
@@ -936,7 +944,7 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
         raise _http_error(label, response, api_key, provider != "openai")
     try:
         data = _object(response.json())
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
         raise LLMError(f"{label} 返回了无效的 JSON。", code="INVALID_RESPONSE", status=502) from None
 
     if transport in ("openai", "deepseek"):

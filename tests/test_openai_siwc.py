@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import gzip
 import hashlib
 import json
 import logging
@@ -18,9 +19,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from novel_forge.__main__ import RedactingAccessFilter
 from novel_forge.app import create_app
 from novel_forge.editor_desk import EditorDesk
+from novel_forge.http_bounds import BodyLimits
 from novel_forge.llm import LLMError, call_llm, reset_provider_circuit_state, reset_quota_blocks
 from novel_forge import openai_responses
-from novel_forge.openai_siwc import COOKIE, DISCOVERY, ENDPOINTS, ISSUER, PREFIX, RESOURCE, SCOPES
+from novel_forge.openai_siwc import COOKIE, DISCOVERY, ENDPOINTS, ISSUER, PREFIX, RESOURCE, SCOPES, SiwcError
 from novel_forge.revision_checks import fingerprint
 from novel_forge.workflow import WorkerError
 
@@ -102,8 +104,13 @@ class SiwcTests(unittest.IsolatedAsyncioTestCase):
         self.upstream = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(self.upstream_request)))
         self.app = create_app(self.directory, client=self.upstream)
         await self.enterAsyncContext(self.app.router.lifespan_context(self.app))
+
+        async def local_socket(scope, receive, send):
+            # HTTPX's in-process transport fills the server field with the URL host.
+            await self.app({**scope, "server": ("127.0.0.1", PORT)}, receive, send)
+
         self.http = await self.enterAsyncContext(httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app, client=("127.0.0.1", 51870)),
+            transport=httpx.ASGITransport(app=local_socket, client=("127.0.0.1", 51870)),
             base_url=BASE, follow_redirects=False,
         ))
         self.store = self.app.state.store
@@ -209,6 +216,50 @@ class SiwcTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.json()["provider"]["models"], [MODEL])
         return auth
 
+    async def test_oauth_metadata_and_authorized_catalog_bound_decoded_streams(self):
+        await self.connect()
+        streams = []
+
+        def oversized(request):
+            self.assertIn(str(request.url), (DISCOVERY, RESOURCE + "/models"))
+            self.assertEqual(request.headers["Accept-Encoding"], "identity")
+            stream = SegmentedStream(gzip.compress(b"token-like-fixture" * 12_000))
+            streams.append(stream)
+            return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=stream)
+
+        upstream = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(oversized)))
+        with (patch.object(self.service, "client", upstream),
+              patch("novel_forge.openai_siwc.OAUTH", BodyLimits(2048, 128)),
+              patch("novel_forge.openai_siwc.MODELS", BodyLimits(2048, 128))):
+            with self.assertRaises(SiwcError) as metadata:
+                await self.service._send("GET", DISCOVERY)
+            catalog = await self.http.post("/api/model-catalog/openai-siwc/discover")
+        self.assertEqual(metadata.exception.code, "UPSTREAM_BODY_TOO_LARGE")
+        self.assertEqual((catalog.status_code, catalog.json()["code"]), (502, "UPSTREAM_BODY_TOO_LARGE"))
+        self.assertNotIn("token-like-fixture", catalog.text)
+        self.assertEqual(self.service.models, {MODEL: "Writing Model"})
+        self.assertEqual(len(streams), 2)
+        self.assertTrue(all(stream.closed for stream in streams))
+        self.assertFalse(upstream.is_closed)
+
+    async def test_authorized_error_amplification_preserves_rate_classification(self):
+        await self.connect()
+        stream = SegmentedStream(gzip.compress((self.access * 15_000).encode()))
+
+        def rate_limited(request):
+            self.assertEqual(request.headers["Accept-Encoding"], "identity")
+            return httpx.Response(429, headers={"Content-Encoding": "gzip", "Retry-After": "8"}, stream=stream)
+
+        upstream = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(rate_limited)))
+        with patch.object(self.service, "client", upstream), self.assertRaises(SiwcError) as limited:
+            async with self.service.authorized("POST", RESOURCE + "/responses",
+                                               epoch=self.service.epoch, body={"stream": True}):
+                self.fail("Rejected responses must never reach the SSE parser.")
+        self.assertEqual((limited.exception.code, limited.exception.retry_after_ms), ("SIWC_RATE_LIMIT", 8000))
+        self.assertFalse(limited.exception.retryable)
+        self.assertNotIn(self.access, str(limited.exception))
+        self.assertTrue(stream.closed)
+
     async def test_dcr_pkce_cookie_return_and_logout_are_bound_to_local_host(self):
         before = await self.http.post(UI + PREFIX + "/start", headers={"Origin": "https://example.test"}, json={})
         self.assertEqual(before.status_code, 403)
@@ -217,6 +268,9 @@ class SiwcTests(unittest.IsolatedAsyncioTestCase):
         }, json={})).status_code, 403)
         self.assertEqual((await self.http.post(UI + PREFIX + "/start", json={
             "returnOrigin": "http://localhost:9999",
+        })).status_code, 400)
+        self.assertEqual((await self.http.post(UI + PREFIX + "/start", headers={"Origin": "http://localhost:5173"}, json={
+            "returnOrigin": "http://localhost:5174",
         })).status_code, 400)
         auth = await self.begin()
         self.assertEqual(auth["client_id"], ["dynamic_agent_client"])

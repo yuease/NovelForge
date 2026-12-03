@@ -1,11 +1,13 @@
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -18,6 +20,8 @@ import httpx
 from fastapi.testclient import TestClient
 
 from novel_forge.app import create_app
+from novel_forge.llm import LLMError
+from novel_forge.storage import claim_data_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,11 +37,13 @@ class FastApiBackendTests(unittest.TestCase):
         self.log = self.directory / "backend.log"
         self.addCleanup(self.stop_server)
 
-    def start_server(self):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        self.base = f"http://127.0.0.1:{port}"
+    def start_server(self, *, ephemeral=False):
+        port = 0
+        if not ephemeral:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+        self.base = f"http://127.0.0.1:{port}" if port else None
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(
                 [sys.executable, "-B", "-m", "novel_forge"], cwd=ROOT, stdout=log, stderr=log,
@@ -48,6 +54,13 @@ class FastApiBackendTests(unittest.TestCase):
         for _ in range(400):
             if self.process.poll() is not None:
                 break
+            if self.base is None:
+                bound = re.search(r"Uvicorn running on (http://127\.0\.0\.1:[0-9]+)",
+                                  self.log.read_text(encoding="utf-8", errors="replace"))
+                if not bound:
+                    time.sleep(0.05)
+                    continue
+                self.base = bound[1]
             try:
                 health = self.client.get(self.base + "/api/health", timeout=0.3)
                 if health.headers.get("x-novel-forge-backend") == "fastapi":
@@ -164,7 +177,7 @@ class FastApiBackendTests(unittest.TestCase):
             response = client.put(route, json={"expectedVersion": original["version"], "summary": "新摘要"})
             self.assertEqual(response.status_code, 200, response.text)
             updated = response.json()["chapter"]
-            self.assertEqual(updated["updatedAt"], original["updatedAt"])
+            self.assertGreater(updated["updatedAt"], original["updatedAt"])
             self.assertNotEqual(updated["version"], original["version"])
             response = client.put(route, json={"expectedVersion": original["version"], "content": "迟到的正文"})
             self.assertEqual(response.status_code, 409)
@@ -206,6 +219,206 @@ class FastApiBackendTests(unittest.TestCase):
             self.assertEqual(saved.status_code, 200, saved.text)
             self.assertEqual(store.get_chapter(job_id, 1)["title"], "补上的章名")
             self.assertEqual(store.get_chapter(job_id, 1)["content"], "改后的正文")
+
+    def test_reverify_projects_only_prior_facts_and_commits_explicit_empty_delta(self):
+        with TestClient(create_app(self.directory)) as client:
+            store = client.app.state.store
+            job_id = store.create_job()["id"]
+            for number, item in enumerate(("旧章道具", "本章道具", "未来道具"), 1):
+                store.save_chapter(job_id, number, {"content": f"旧稿 {number}", "status": "verified"},
+                                   facts_delta={"items": {item: {"owner": "甲"}}})
+            previous = store.get_job_record(job_id)["factsGeneration"]
+            original = store.get_chapter(job_id, 2)
+            route = f"/api/jobs/{job_id}/chapters/2"
+            with patch("novel_forge.app.verify_chapter", return_value={"passed": True, "factsDelta": {}}) as verify:
+                result = client.put(route, json={
+                    "content": "新的正文", "expectedVersion": original["version"], "reverify": True,
+                })
+            self.assertEqual(result.status_code, 200, result.text)
+            view = result.json()
+            self.assertEqual(view["downstreamCheck"], {
+                "status": "not_requested", "chapterVersion": view["chapter"]["version"], "error": None,
+            })
+            self.assertNotIn("factsStale", view["chapter"])
+            self.assertEqual(set(verify.call_args.kwargs["canonical_facts"]["items"]), {"旧章道具"})
+            self.assertEqual(set(store.get_canonical_facts(job_id)["items"]), {"旧章道具", "未来道具"})
+            self.assertEqual(store.get_job_record(job_id)["factsGeneration"], previous + 1)
+
+            async def concurrent_facts(**_kwargs):
+                other = store.get_chapter(job_id, 1)
+                store.save_chapter(job_id, 1, {**other, "content": "并发更改一章"}, facts_delta={})
+                return {"passed": True, "factsDelta": {}}
+
+            with patch("novel_forge.app.verify_chapter", side_effect=concurrent_facts):
+                conflict = client.put(route, json={"reverify": True, "content": "不能提交的陈旧草稿"})
+            self.assertEqual((conflict.status_code, conflict.json()["code"]), (409, "CHAPTER_CONFLICT"))
+            self.assertEqual(store.get_chapter(job_id, 2), view["chapter"])
+
+    def test_downstream_failure_after_commit_and_readonly_retry(self):
+        with TestClient(create_app(self.directory)) as client:
+            store = client.app.state.store
+            job_id = store.create_job()["id"]
+            source = store.save_chapter(job_id, 1, {"content": "旧正文"})
+            store.save_chapter(job_id, 2, {"content": "后续章"})
+            route = f"/api/jobs/{job_id}/chapters/1"
+            retry = route + "/downstream-audit"
+            with (patch("novel_forge.app.verify_chapter", return_value={"passed": True, "factsDelta": {}}),
+                  patch("novel_forge.app.recheck_downstream_chapters", side_effect=LLMError("SENSITIVE upstream body"))):
+                response = client.put(route, json={"content": "新正文", "expectedVersion": source["version"],
+                                                   "reverify": True, "recheckDownstream": True})
+            self.assertEqual(response.status_code, 200, response.text)
+            result = response.json()
+            self.assertEqual(result["downstreamCheck"]["status"], "failed")
+            self.assertEqual(result["downstreamCheck"]["error"]["code"], "DOWNSTREAM_CHECK_FAILED")
+            self.assertIsNone(result["downstreamAudit"])
+            self.assertNotIn("SENSITIVE", response.text)
+            self.assertEqual(store.get_chapter(job_id, 1)["content"], "新正文")
+            version = result["chapter"]["version"]
+            self.assertEqual(result["downstreamCheck"]["chapterVersion"], version)
+            before = store.job_detail(job_id, public=False)
+            audit = {"changedFromChapter": 1, "checkedCount": 1,
+                     "affectedChapters": [{"chapterNumber": 2, "issues": ["前后冲突"], "summary": "需核对"}]}
+            with patch("novel_forge.app.recheck_downstream_chapters", return_value=audit):
+                checked = client.post(retry, json={"expectedVersion": version})
+            self.assertEqual(checked.json(), {"downstreamCheck": {
+                "status": "succeeded", "chapterVersion": version, "error": None,
+            }, "downstreamAudit": audit})
+            self.assertEqual(store.job_detail(job_id, public=False), before)
+
+    def test_real_downstream_verifier_rejects_plain_text_for_post_and_after_put(self):
+        with TestClient(create_app(self.directory)) as client:
+            store = client.app.state.store
+            job_id = store.create_job()["id"]
+            source = store.save_chapter(job_id, 1, {"content": "旧正文", "status": "verified"})
+            store.save_chapter(job_id, 2, {"content": "后续章", "status": "verified"})
+            route = f"/api/jobs/{job_id}/chapters/1"
+            with patch("novel_forge.verifier.call_llm", return_value={"text": "invalid review"}) as model:
+                rejected = client.post(route + "/downstream-audit", json={"expectedVersion": source["version"]})
+                with patch("novel_forge.app.verify_chapter", return_value={"passed": True, "factsDelta": {}}):
+                    saved = client.put(route, json={
+                        "content": "新正文", "expectedVersion": source["version"], "reverify": True, "recheckDownstream": True,
+                    })
+            self.assertEqual(model.await_count, 2)
+            self.assertEqual((rejected.status_code, rejected.json()["downstreamCheck"]["status"]), (502, "failed"))
+            self.assertNotIn("invalid review", rejected.text)
+            self.assertEqual((saved.status_code, saved.json()["downstreamCheck"]["status"]), (200, "failed"))
+            self.assertIsNone(saved.json()["downstreamAudit"])
+            self.assertEqual(saved.json()["downstreamCheck"]["chapterVersion"], store.get_chapter(job_id, 1)["version"])
+            self.assertEqual(store.get_chapter(job_id, 1)["content"], "新正文")
+
+    def test_save_without_review_returns_only_persisted_verification(self):
+        with TestClient(create_app(self.directory)) as client:
+            store = client.app.state.store
+            job_id = store.create_job()["id"]
+            delta = {"items": {"旧道具": {"owner": "甲"}}}
+            previous = store.save_chapter(job_id, 1, {
+                "content": "此前正文", "status": "verified",
+                "verification": {"passed": True, "issues": [], "factsDelta": delta, "boundaryChanges": [{"id": "old"}]},
+            }, facts_delta=delta)
+            self.assertIn("factsDelta", previous["verification"])
+            self.assertIn("boundaryChanges", previous["verification"])
+            result = client.put(f"/api/jobs/{job_id}/chapters/1", json={
+                "content": "修订后的正文", "expectedVersion": previous["version"],
+            })
+            self.assertEqual(result.status_code, 200, result.text)
+            body = result.json()
+            self.assertEqual(body["verification"], body["chapter"]["verification"])
+            self.assertEqual(body["verification"], store.get_chapter(job_id, 1)["verification"])
+            self.assertNotIn("factsDelta", body["verification"])
+            self.assertNotIn("boundaryChanges", body["verification"])
+
+    def test_downstream_route_statuses_and_context_change(self):
+        with TestClient(create_app(self.directory)) as client:
+            store = client.app.state.store
+            job_id = store.create_job()["id"]
+            source = store.save_chapter(job_id, 1, {"content": "原正文"})
+            later = store.save_chapter(job_id, 2, {"content": "后续章"})
+            route = f"/api/jobs/{job_id}/chapters/1/downstream-audit"
+            version = source["version"]
+            for url, payload, status, code in (
+                (route, {}, 400, "INVALID_CHAPTER_VERSION"),
+                (route, {"expectedVersion": True}, 400, "INVALID_CHAPTER_VERSION"),
+                (route, {"expectedVersion": version, "content": "不会写入"}, 400, "INVALID_DOWNSTREAM_REQUEST"),
+                (route, {"expectedVersion": "0" * 64}, 409, "CHAPTER_CONFLICT"),
+                (route.replace("/1/", "/99/"), {"expectedVersion": version}, 404, "NOT_FOUND"),
+            ):
+                with self.subTest(status=status, code=code):
+                    response = client.post(url, json=payload)
+                    self.assertEqual((response.status_code, response.json()["code"]), (status, code))
+                    self.assertEqual(response.json()["downstreamCheck"]["error"]["code"], code)
+            with patch("novel_forge.app.recheck_downstream_chapters", side_effect=TimeoutError("sensitive")):
+                timed_out = client.post(route, json={"expectedVersion": version})
+            self.assertEqual((timed_out.status_code, timed_out.json()["code"]), (504, "DOWNSTREAM_TIMEOUT"))
+            self.assertNotIn("sensitive", timed_out.text)
+
+            async def edit_later(**_kwargs):
+                store.save_chapter(job_id, 2, {**later, "title": "并发修改后一章"})
+                return {"checkedCount": 1}
+
+            with patch("novel_forge.app.recheck_downstream_chapters", side_effect=edit_later):
+                changed = client.post(route, json={"expectedVersion": version})
+            self.assertEqual((changed.status_code, changed.json()["code"]), (409, "DOWNSTREAM_CONTEXT_CHANGED"))
+            dirty = store.save_chapter(job_id, 1, {**source, "content": "未经复核"})
+            stale = client.post(route, json={"expectedVersion": dirty["version"]})
+            self.assertEqual((stale.status_code, stale.json()["code"]), (409, "FACTS_STALE"))
+            self.assertEqual(stale.json()["details"], {"staleChapters": [1]})
+            self.assertEqual(stale.json()["downstreamCheck"]["error"]["staleChapters"], [1])
+            last = client.post(route.replace("/1/", "/2/"), json={"expectedVersion": store.get_chapter(job_id, 2)["version"]})
+            self.assertEqual(last.status_code, 200)
+            self.assertEqual(last.json()["downstreamAudit"]["checkedCount"], 0)
+
+    def test_revision_recovery_runs_after_claim_and_before_background_consumers(self):
+        events = []
+        app = create_app(self.directory)
+
+        def recover(_store):
+            with self.assertRaisesRegex(RuntimeError, "already using"):
+                with claim_data_dir(self.directory):
+                    self.fail("Startup data-directory lock was not held.")
+            events.append(("recover", threading.get_ident()))
+
+        async def evaluations(_store):
+            events.append(("evaluations", threading.get_ident()))
+
+        with (patch("novel_forge.revision_store.RevisionStore.recover_interrupted_runs", recover),
+              patch("novel_forge.app.recover_interrupted_evaluations", evaluations),
+              TestClient(app)):
+            self.assertEqual([name for name, _ in events], ["recover", "evaluations"])
+            self.assertNotEqual(events[0][1], events[1][1])
+
+    def test_feed_routes_enforce_public_policy_even_with_injected_model_client(self):
+        def unexpected(_):
+            self.fail("Feed routes must never use the model client.")
+
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(unexpected))
+        with TestClient(create_app(self.directory, client=upstream)) as client:
+            for route, field in (("/api/hotspots/refresh", "sourceUrl"), ("/api/memes/sync", "baseUrl")):
+                local = {field: "http://127.0.0.1"}
+                denied = client.post(route, json=local)
+                self.assertEqual((denied.status_code, denied.json()["code"]), (400, "FEED_URL_FORBIDDEN"))
+                offline = client.post(route, json={**local, "customItems": [{"title": "离线条目", "slug": "offline"}]})
+                self.assertTrue(offline.json()["ok"])
+            for field, value in (("limit", True), ("limit", "2"), ("maxPages", 0), ("maxRetries", 6),
+                                 ("backoffBaseMs", -1), ("overlapMs", 7 * 86_400_000 + 1), ("customItems", [0] * 501)):
+                response = client.post("/api/memes/sync", json={"customItems": [], field: value})
+                self.assertEqual((response.status_code, response.json()["code"]), (400, "INVALID_SYNC_OPTIONS"))
+            for value in (True, 99, 30_001, "4000"):
+                response = client.post("/api/hotspots/refresh", json={"timeoutMs": value, "customItems": []})
+                self.assertEqual((response.status_code, response.json()["code"]), (400, "INVALID_SYNC_OPTIONS"))
+
+    def test_meme_timeout_returns_last_committed_counts_and_page(self):
+        route = "/api/memes/sync"
+        with TestClient(create_app(self.directory)) as client:
+            seeded = client.post(route, json={"customItems": [{"slug": "committed"}]})
+            self.assertTrue(seeded.json()["ok"])
+        with TestClient(create_app(self.directory)) as client:
+            client.app.state.pipeline.meme_store.sync_budget = 0
+            timed_out = client.post(route, json={"customItems": [{"slug": "uncommitted"}], "limit": 1})
+            self.assertEqual(timed_out.status_code, 200, timed_out.text)
+            result = timed_out.json()
+            self.assertEqual((result["code"], result["usingCache"], result["counts"]["all"]),
+                             ("MEME_SYNC_TIMEOUT", True, 1))
+            self.assertEqual([item["slug"] for item in result["items"]], ["committed"])
 
     def test_react_api_and_chapter_repair(self):
         self.start_server()
@@ -390,7 +603,7 @@ class FastApiBackendTests(unittest.TestCase):
         self.assertEqual(old_job.read_text(encoding="utf-8"), source)
 
     def test_rejects_cross_origin_and_allows_loopback_cors(self):
-        self.start_server()
+        self.start_server(ephemeral=True)
         evil = {"Origin": "https://evil.example"}
         preflight = self.client.options(
             self.base + "/api/config/providers",
@@ -413,9 +626,17 @@ class FastApiBackendTests(unittest.TestCase):
         )
         self.assertEqual(blocked_fetch.status_code, 403)
 
-        allowed = self.client.get(self.base + "/api/jobs", headers={"Origin": "http://127.0.0.1:3457"})
+        allowed = self.client.get(self.base + "/api/jobs", headers={"Origin": self.base})
         self.assertEqual(allowed.status_code, 200)
-        self.assertEqual(allowed.headers.get("access-control-allow-origin"), "http://127.0.0.1:3457")
+        self.assertEqual(allowed.headers.get("access-control-allow-origin"), self.base)
+        self.assertIn("Origin", allowed.headers["Vary"])
+        for host in ("testserver", "localhost:5173", "127.0.0.1:99999", "someone@localhost", "localhost/api"):
+            invalid = self.client.options(self.base + "/api/jobs", headers={
+                "Host": host, "Origin": self.base, "Access-Control-Request-Method": "GET",
+                "X-Forwarded-Host": self.base.removeprefix("http://"),
+            })
+            self.assertEqual((invalid.status_code, invalid.json()["code"]), (400, "INVALID_HOST"))
+            self.assertNotIn("access-control-allow-origin", invalid.headers)
 
         vite = self.client.options(
             self.base + "/api/jobs",
@@ -423,3 +644,47 @@ class FastApiBackendTests(unittest.TestCase):
         )
         self.assertEqual(vite.status_code, 200)
         self.assertEqual(vite.headers.get("access-control-allow-origin"), "http://localhost:5173")
+
+    def test_asgi_scope_uses_bound_port_and_rejects_nonsocket_claims(self):
+        with patch.dict(os.environ, {"PORT": "0", "NOVEL_FORGE_DEV_PORTS": "5678, 5679"}):
+            app = create_app(self.directory)
+
+        def scopes(server, peer):
+            async def asgi(scope, receive, send):
+                if scope["type"] == "http":
+                    scope = {**scope, "server": server, "client": peer}
+                await app(scope, receive, send)
+            return asgi
+
+        local = "http://127.0.0.1:45709"
+        with TestClient(scopes(("127.0.0.1", 45709), ("::1", 12000)), base_url=local) as client:
+            for origin in (local, "http://localhost:5678", "http://[::1]:5679"):
+                response = client.get("/api/health", headers={"Origin": origin})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.headers["Access-Control-Allow-Origin"], origin)
+            for origin in ("http://localhost:3457", "https://localhost:5678", "", "http://localhost:5678/a"):
+                self.assertEqual(client.get("/api/health", headers={"Origin": origin}).status_code, 403)
+            duplicate = [("Origin", local), ("Origin", local)]
+            self.assertEqual(client.get("/api/health", headers=duplicate).status_code, 403)
+            duplicate = [("Host", "127.0.0.1:45709"), ("Host", "127.0.0.1:45709")]
+            self.assertEqual(client.get("/api/health", headers=duplicate).json()["code"], "INVALID_HOST")
+        for server, peer in ((("127.0.0.1", 45709), ("192.0.2.14", 12000)),
+                             (("0.0.0.0", 45709), ("127.0.0.1", 12000))):
+            with TestClient(scopes(server, peer), base_url=local) as client:
+                response = client.get("/api/health", headers={"X-Forwarded-For": "127.0.0.1"})
+                self.assertEqual(response.status_code, 403)
+        with TestClient(app) as client:
+            self.assertEqual(client.get("/api/health").status_code, 200)
+            self.assertEqual(client.get("/api/auth/openai-siwc/callback").status_code, 403)
+        with patch.dict(os.environ, {"NOVEL_FORGE_DEV_PORTS": "5173,0"}), self.assertRaises(ValueError):
+            create_app(self.directory)
+
+    def test_nonloopback_cli_bind_is_rejected_before_data_directory_creation(self):
+        blocked = self.directory / "should-not-be-created"
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "novel_forge"], cwd=ROOT, capture_output=True, text=True, timeout=10,
+            env={**os.environ, "NOVEL_FORGE_HOST": "0.0.0.0", "NOVEL_FORGE_DATA_DIR": str(blocked)},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NOVEL_FORGE_HOST", result.stderr)
+        self.assertFalse(blocked.exists())

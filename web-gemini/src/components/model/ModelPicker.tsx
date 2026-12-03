@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowUpRight, Check, ChevronDown, RotateCw, Search } from 'lucide-react'
 import { api } from '../../lib/api'
 import { navigate } from '../../lib/router'
@@ -9,6 +9,7 @@ import { PortalPopover } from '../ui/Overlay'
 /* Unified searchable model combobox & shared catalog cache across the studio. */
 
 const MODEL_CATALOG_EVENT = 'novelforge:model-catalog-change'
+const MODEL_CATALOG_STORAGE_KEY = 'novelforge:model-catalog-rev'
 
 export const DEMO_PROVIDER: ProviderCatalogEntry = {
   providerId: 'mock',
@@ -25,26 +26,58 @@ export const DEMO_PROVIDER: ProviderCatalogEntry = {
   description: '使用本地模拟响应预览工作流。',
 }
 
-type ModelRequest =
-  | { status: 'loading' }
+export type ModelRequest =
+  | { status: 'loading'; lastEntry?: ProviderCatalogEntry }
   | { status: 'ready'; entry: ProviderCatalogEntry; until: number }
   | { status: 'fallback'; until: number }
 
 const providerRequests = new Map<string, ModelRequest>()
 const listeners = new Set<() => void>()
+let storeVersion = 0
 const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l) } }
-const publish = () => listeners.forEach((l) => l())
+const publish = () => {
+  storeVersion += 1
+  listeners.forEach((l) => l())
+}
+const getStoreVersion = () => storeVersion
 
 function requestKeyOf(entry: ProviderCatalogEntry | undefined) {
   return entry?.configured && entry.discoverySupported
     ? JSON.stringify([entry.providerId, entry.baseUrl, entry.apiKeyMasked, entry.profileId, entry.catalogVersion]) : ''
 }
 
+function mergeDiscoveredEntry(saved: ProviderCatalogEntry, liveEntry: ProviderCatalogEntry): ProviderCatalogEntry {
+  return {
+    ...saved,
+    configured: liveEntry.configured ?? saved.configured,
+    selectedModel: liveEntry.selectedModel ?? saved.selectedModel,
+    models: Array.isArray(liveEntry.models) ? liveEntry.models : saved.models,
+    modelLabels: liveEntry.modelLabels ?? saved.modelLabels,
+    modelSource: liveEntry.modelSource ?? saved.modelSource,
+    discoveryBlock: liveEntry.discoveryBlock,
+    allStages: liveEntry.allStages ?? saved.allStages,
+    // Keep identity fields from the base catalog so downstream pickers never loop discovery on overlaid catalogVersion.
+    providerId: saved.providerId,
+    baseUrl: saved.baseUrl,
+    apiKeyMasked: saved.apiKeyMasked,
+    profileId: saved.profileId,
+    catalogVersion: saved.catalogVersion,
+  }
+}
+
+function liveEntryOf(req: ModelRequest | undefined): ProviderCatalogEntry | undefined {
+  if (!req) return undefined
+  if (req.status === 'ready') return req.entry
+  if (req.status === 'loading') return req.lastEntry
+  return undefined
+}
+
 function requestProviderModels(key: string, provider: LLMProvider, force = false) {
   if (!key) return
   const prev = providerRequests.get(key)
   if (prev?.status === 'loading' || (!force && prev && prev.until > Date.now())) return
-  const pending = { status: 'loading' } as const
+  const lastEntry = prev?.status === 'ready' ? prev.entry : undefined
+  const pending: ModelRequest = lastEntry ? { status: 'loading', lastEntry } : { status: 'loading' }
   providerRequests.set(key, pending)
   publish()
   const settle = (r: ModelRequest) => {
@@ -58,41 +91,109 @@ function requestProviderModels(key: string, provider: LLMProvider, force = false
   )
 }
 
-/** Call after saving provider settings so every picker refreshes. */
+export function ensureProviderModels(catalog: ModelCatalog | null | undefined, provider: LLMProvider, force = false) {
+  const entry = findProvider(catalog, provider)
+  const key = requestKeyOf(entry)
+  if (key) requestProviderModels(key, provider, force)
+}
+
+export function useProviderDiscoveryState(catalog: ModelCatalog | null | undefined, provider: LLMProvider): ModelRequest | undefined {
+  const entry = findProvider(catalog, provider)
+  const key = requestKeyOf(entry)
+  return useSyncExternalStore(subscribe, () => (key ? providerRequests.get(key) : undefined))
+}
+
+export function useEffectiveModelCatalog(rawCatalog: ModelCatalog | null): ModelCatalog | null {
+  const version = useSyncExternalStore(subscribe, getStoreVersion)
+  return useMemo(() => {
+    if (!rawCatalog) return null
+    let changed = false
+    const providers = rawCatalog.providers.map((saved) => {
+      const key = requestKeyOf(saved)
+      const liveEntry = key ? liveEntryOf(providerRequests.get(key)) : undefined
+      if (!liveEntry) return saved
+      changed = true
+      return mergeDiscoveredEntry(saved, liveEntry)
+    })
+    return changed ? { ...rawCatalog, providers } : rawCatalog
+  }, [rawCatalog, version])
+}
+
+/** Call after saving provider settings so every picker and tab refreshes. */
 export function notifyCatalogChanged() {
   providerRequests.clear()
   publish()
+  try {
+    localStorage.setItem(MODEL_CATALOG_STORAGE_KEY, `${Date.now()}-${Math.random().toString(36).slice(2)}`)
+  } catch { /* storage unavailable */ }
   window.dispatchEvent(new Event(MODEL_CATALOG_EVENT))
 }
 
 export function useModelCatalog() {
-  const [catalog, setCatalog] = useState<ModelCatalog | null>(null)
+  const [rawCatalog, setRawCatalog] = useState<ModelCatalog | null>(null)
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [catalogStale, setCatalogStale] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const gen = useRef(0)
 
-  const refresh = useCallback(async (opts?: { quiet?: boolean }) => {
+  const refresh = useCallback(async (opts?: { quiet?: boolean; invalidate?: boolean }) => {
     const req = ++gen.current
+    if (opts?.invalidate) {
+      setRawCatalog(null)
+      setCatalogStale(true)
+    }
     if (!opts?.quiet) setLoading(true)
+    setRefreshing(true)
     setError(null)
     try {
       const r = await api.getModelCatalog()
-      if (req === gen.current) setCatalog(r)
+      if (req === gen.current) {
+        setRawCatalog(r)
+        setCatalogStale(false)
+      }
     } catch (err) {
-      if (req === gen.current) setError(err instanceof Error ? err.message : '无法读取模型目录')
+      if (req === gen.current) {
+        setRawCatalog(null)
+        setCatalogStale(true)
+        setError(err instanceof Error ? err.message : '无法读取模型目录')
+      }
     } finally {
-      if (req === gen.current) setLoading(false)
+      if (req === gen.current) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
   }, [])
 
   useEffect(() => {
     void refresh()
-    const onChanged = () => { void refresh({ quiet: true }) }
+    const onChanged = () => { void refresh({ quiet: true, invalidate: true }) }
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== MODEL_CATALOG_STORAGE_KEY) return
+      providerRequests.clear()
+      publish()
+      void refresh({ quiet: true, invalidate: true })
+    }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refresh({ quiet: true })
+      }
+    }
     window.addEventListener(MODEL_CATALOG_EVENT, onChanged)
-    return () => { gen.current += 1; window.removeEventListener(MODEL_CATALOG_EVENT, onChanged) }
+    window.addEventListener('storage', onStorage)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      gen.current += 1
+      window.removeEventListener(MODEL_CATALOG_EVENT, onChanged)
+      window.removeEventListener('storage', onStorage)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [refresh])
 
-  return { catalog, loading, error, refresh }
+  const catalog = useEffectiveModelCatalog(rawCatalog)
+
+  return { catalog, rawCatalog, loading, refreshing, catalogStale, error, refresh }
 }
 
 export function findProvider(catalog: ModelCatalog | null | undefined, provider: LLMProvider) {
@@ -195,8 +296,8 @@ export function ModelSelect({
     return () => cancelAnimationFrame(raf)
   }, [open])
 
-  const waiting = Boolean(!disabled && key && (!live || live.status === 'loading'))
-  const entry = live?.status === 'ready' ? live.entry : saved
+  const waiting = Boolean(!disabled && key && (!live || (live.status === 'loading' && !live.lastEntry)))
+  const entry = liveEntryOf(live) ?? saved
   const models = entry?.models ?? []
   const value = emptyLabel ? model : model || entry?.selectedModel || models[0] || ''
   const isLegacy = Boolean(includeLegacy && value && !models.includes(value))
@@ -388,7 +489,7 @@ export function ModelPicker({
     }
   }
 
-  const effectiveEntry = liveSnapshot?.status === 'ready' ? liveSnapshot.entry : entry
+  const effectiveEntry = liveEntryOf(liveSnapshot) ?? entry
   const resolvedModel = resolveSelectedModel(catalog, provider, model) || effectiveEntry?.selectedModel || effectiveEntry?.models[0] || ''
   const needsSetup = !entry?.configured
   const lacksModels = Boolean(entry?.configured && !resolvedModel)
@@ -399,7 +500,7 @@ export function ModelPicker({
     .map((saved) => {
       const k = requestKeyOf(saved)
       const req = k ? providerRequests.get(k) : undefined
-      const current = req?.status === 'ready' ? req.entry : saved
+      const current = liveEntryOf(req) ?? saved
       const baseModels = [current.selectedModel, ...(current.models ?? [])]
       if (includeLegacy && provider === current.providerId && model) baseModels.push(model)
       const dedup = [...new Set(baseModels.filter(Boolean))]

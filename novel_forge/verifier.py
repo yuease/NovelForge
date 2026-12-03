@@ -21,6 +21,7 @@ from .llm import LLMError, call_llm, output_was_truncated
 from .ledger_checks import assess_ledger_delta, is_dialogue_evidence
 from .long_memory import story_ledger_label_key, story_ledger_view
 from .prompts import build_repair_prompt, build_review_context, build_verify_prompt
+from .storage import StorageError, _chapter_fact_view, _fact_body_hashes, _rollback_facts
 from .text_evidence import locate_quote, normalize_quote
 
 
@@ -288,6 +289,7 @@ async def verify_chapter(*, chapter_number, chapter_text, outline=None, canonica
     plan_source = normalize_quote(chapter_text) if v2 else ""
     ledger_view, ledger_source = {}, ""
     delta = parsed.get("factsDelta")
+    delta = delta if isinstance(delta, dict) else None
     if story_ledger:
         ledger_view = (review_context["story_ledger_view"] if review_context is not None
                        else story_ledger_view(facts, chapter_number=chapter_number, book_plan=book_plan))
@@ -295,7 +297,8 @@ async def verify_chapter(*, chapter_number, chapter_text, outline=None, canonica
         local.extend(_confirmed_name_collisions(parsed.get("newCharacterCandidates"), chapter_text, facts, book_plan, chapter_number))
         assessment = assess_ledger_delta(delta, chapter_text, ledger_view, book_plan=book_plan)
         local.extend([*assessment["issues"], *assessment["warnings"]])
-        delta = assessment["cleanedDelta"]
+        if delta is not None:
+            delta = assessment["cleanedDelta"]
 
     def grounded(issue):
         return bool(verified_ai_blockers([{**issue, "priority": "P1"}], chapter_text))
@@ -503,23 +506,35 @@ async def verify_and_repair_chapter(*, book_plan=None, **options):
 async def recheck_downstream_chapters(*, changed_from_chapter, chapters=(), outlines=(), canonical_facts=None,
                                      pov=_DEFAULT_POV, target_words=1500, llm_config=None, test_scenario=None,
                                      store=None, client=None, book_plan=None, long_memory=False, rolling_arc_outlines=False,
-                                     story_ledger=False, boundary_history=None):
+                                     story_ledger=False, boundary_history=None, strict_review_result=False):
     chapter_order = lambda entry: _number(entry.get("chapterNumber")) or 0
     changed = _number(changed_from_chapter)
+    chapters = tuple(chapters)
+    boundary_history = chapters if boundary_history is None else tuple(boundary_history)
     downstream = sorted((chapter for chapter in chapters if chapter_order(chapter) > changed), key=chapter_order)
+    if downstream:
+        hashes = _fact_body_hashes({"canonicalFacts": canonical_facts})
+        stale = sorted({
+            row["chapterNumber"] for row in (*chapters, *boundary_history)
+            if 0 < chapter_order(row) < chapter_order(downstream[-1])
+            and _chapter_fact_view(row, hashes).get("factsStale")
+        })
+        if stale:
+            raise StorageError("请先复核前置章节的事实。", 409, "FACTS_STALE", {"staleChapters": stale})
     by_chapter = {}
     for outline in outlines:
         by_chapter.setdefault(chapter_order(outline), outline)
     affected = []
     for chapter in downstream:
         number = chapter["chapterNumber"]
-        boundary_state = collect_boundary_state(chapters if boundary_history is None else boundary_history,
-                                                before_chapter=number, book_plan=book_plan)
+        boundary_state = collect_boundary_state(boundary_history, before_chapter=number, book_plan=book_plan)
         result = await verify_chapter(
             chapter_number=number, chapter_text=chapter.get("content") or "", outline=by_chapter.get(chapter_order(chapter)),
-            canonical_facts=canonical_facts, pov=pov, target_words=target_words, llm_config=llm_config,
+            canonical_facts=_rollback_facts(canonical_facts, number, book_plan=book_plan),
+            pov=pov, target_words=target_words, llm_config=llm_config,
             test_scenario=test_scenario, store=store, client=client, book_plan=book_plan, long_memory=long_memory,
             rolling_arc_outlines=rolling_arc_outlines, story_ledger=story_ledger, boundary_state=boundary_state,
+            strict_review_result=strict_review_result,
         )
         if not result["passed"]:
             affected.append({"chapterNumber": number, "issues": result["issues"], "summary": result["summary"]})

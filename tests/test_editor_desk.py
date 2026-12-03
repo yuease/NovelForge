@@ -32,6 +32,16 @@ class FakeWorker:
 
 
 class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
+    async def test_evidence_search_uses_shared_regex_budget_and_keeps_label(self):
+        desk = EvidenceDesk(self.detail, self.revision, True)
+        label, data = await asyncio.to_thread(desk.run, {"kind": "search", "regex": True, "query": "[二三]十元"})
+        self.assertIn("批量检索", label)
+        self.assertEqual(data["总命中次数"], 2)
+        self.assertEqual([row["命中"] for row in data["命中片段"]], ["三十元", "二十元"])
+        label, data = await asyncio.to_thread(desk.run, {"kind": "search", "queries": ["甲"] * 41})
+        self.assertIn("检索失败", label)
+        self.assertTrue(data["已截断"])
+
     async def asyncSetUp(self):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -318,7 +328,7 @@ class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
         async def invoke(run):
             result = await self.revision.model_json(run, "ledger", "核实流水", {"chapters": self.rows},
                                                     lambda value: validate_ledger(value, rows))
-            self.revision.store.update(run, "ready")
+            self.revision.commit(run, status="ready")
             self.assertEqual(result["financialFlows"][0]["entries"][0]["balanceCents"], 1000)
             done.set()
 
@@ -449,7 +459,7 @@ class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_proposal_confirmed_once_and_only_for_its_candidate(self):
         self.seed_candidate()
-        self.revision.schedule = lambda run: self.revision.store.update(run, "running")
+        self.revision.schedule = lambda run: None
         self.worker.replies = iter([
             {"tools": [{"kind": "search", "version": "candidate", "query": "三十元"}]},
             {"reply": "我找到了借款的原文。", "citations": ["E1"],
@@ -534,7 +544,7 @@ class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
         direct_dir = Path(self.tmp.name) / "direct"
         direct_dir.mkdir()
         self.revision = RevisionWorkflowV2(direct_dir, self, self.worker, None)
-        self.revision.schedule = lambda run: self.revision.store.update(run, "running")
+        self.revision.schedule = lambda run: None
         self.editor = EditorDesk(self, self.revision, self.worker)
         self.editor.preferences("book", {"model": {"provider": "openai", "model": "editor-only"}})
 
@@ -595,7 +605,7 @@ class EditorDeskTests(unittest.IsolatedAsyncioTestCase):
         native_dir = Path(self.tmp.name) / "native"
         native_dir.mkdir()
         self.revision = RevisionWorkflowV2(native_dir, self, self.worker, None)
-        self.revision.schedule = lambda run: self.revision.store.update(run, "running")
+        self.revision.schedule = lambda run: None
         self.editor = EditorDesk(self, self.revision, self.worker)
         self.editor.preferences("book", {"model": {"provider": "openai", "model": "editor-only"}})
 

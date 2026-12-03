@@ -16,10 +16,11 @@ from .manuscript_tools import readonly_tool_specs, run_readonly_tool
 from .openai_siwc import PROVIDER as SIWC, all_stages as siwc_all_stages
 from .providers import PROVIDERS
 from .revision import (
-    AUDIT, LEDGER, VERIFIER, RevisionRuntime, reviewed_findings, revision_fallback_enabled,
+    AUDIT, LEDGER, VERIFIER, RevisionOwnershipLost, RevisionRuntime, reviewed_findings, revision_fallback_enabled,
     scoped_issues, surroundings, text_sections,
 )
 from .revision_store import timestamp
+from .search_budget import run_cancellable_search
 from .revision_checks import (
     COMMON_PHRASES, RevisionContentError, audited_evidence, broken_ranges, chapter_number, compact_json, fingerprint, partition,
     phrase_counts, required_list, risk, string, validate_audit, windows,
@@ -279,7 +280,10 @@ class RevisionWorkflowV2(RevisionRuntime):
 
     def commit(self, run, *, record=None, products=(), status=None, **patch):
         expected = {key: record.get(key) for key in ("ledgerVersion", "work", "sourceEpoch")} if record else None
-        if not self.store.commit_revision(run, expected=expected, products=products, status=status, **patch):
+        fenced = self.run_expected(run, expected)
+        if not self.store.commit_revision(run, expected=fenced, products=products, status=status, **patch):
+            if fenced is not expected:
+                raise RevisionOwnershipLost
             raise RevisionContentError("原文、台账或返修批次版本已变化，请继续当前断点。")
 
     def source(self, run):
@@ -356,8 +360,8 @@ class RevisionWorkflowV2(RevisionRuntime):
             counts = {"done": progress_offset + completed, "total": total}
             return {**counts, "editProgress": counts} if is_edit else counts
 
-        self.store.update(run, stage=stage, **progress(len(done)),
-                          reprocessBatches=count_pending if record.get("ledgerVersion", 0) > 1 and stage == "edit" else None)
+        self.write_running(run, stage=stage, **progress(len(done)),
+                           reprocessBatches=count_pending if record.get("ledgerVersion", 0) > 1 and stage == "edit" else None)
         queue = iter(pending)
         failures = []
 
@@ -919,7 +923,7 @@ class RevisionWorkflowV2(RevisionRuntime):
             books = {"candidate": candidate, "original": original}
 
             async def run_verifier_tool(name, args):
-                payload, touched = await asyncio.to_thread(run_readonly_tool, books, "candidate", name, args)
+                payload, touched = await run_cancellable_search(run_readonly_tool, books, "candidate", name, args)
                 if payload.get("version") == "candidate":
                     visible.update(touched)
                 return payload
@@ -1172,88 +1176,98 @@ class RevisionWorkflowV2(RevisionRuntime):
         async with self.lock:
             if request_id and (existing := self.store.targeted_request(job_id, request_id)):
                 return self.store.get(existing)
-            if request_id and (dispatched or original_run):
-                existing = self.store.recover_targeted_request(
-                    job_id, request_id, run_id=original_run, source=expected_source_version, plan=payload, since=issued_at,
+            with self.book_operation(job_id):
+                return await self._start_targeted(
+                    job_id, payload, expected_source_version, preferred_model, request_id, dispatched,
+                    issued_at, original_run, dispatched_orders,
                 )
-                if existing:
-                    return self.store.get(existing)
-                raise WorkerError("这张定向单已投递，但无法唯一确认原修订任务。", 409, "EDITOR_PLAN")
-            previous = self.store.latest(job_id)
-            if self.other_run_active(job_id) or (previous and previous.get("workflowVersion") == 2
-                                                 and previous["status"] in ("paused", "error", "waiting_author", "waiting_source")):
-                raise WorkerError("此作品已有进行中的修订任务，请先处理当前修订。", 409, "REVISION_IN_PROGRESS")
-            current = await asyncio.to_thread(self.manuscripts.job_detail, job_id)
-            if not current:
-                raise WorkerError("找不到作品。", 404, "JOB_NOT_FOUND")
-            job, rows = current["job"], current["chapters"]
-            if not rows or [row.get("chapterNumber") for row in rows] != list(range(1, len(rows) + 1)):
-                raise WorkerError("章节编号需要完整连续。", 409, "REVISION_CHAPTERS")
-            chapters = [{key: row[key] for key in ("chapterNumber", "title", "content")} for row in rows]
-            version = fingerprint(chapters)
-            source = await self.worker.request("revision-source", jobId=job_id)
-            self.require_revision_source_ready(source)
-            if source["version"] != version or (expected_source_version and expected_source_version != version):
-                raise WorkerError("正文已更新，请总编重新确认后再发起定向修改。", 409, "EDITOR_PLAN")
-            note = string(payload.get("note"), 2400).strip()
-            targets = payload.get("chapters")
-            review_chapters = payload.get("reviewChapters", [])
-            if (not note or not isinstance(targets, list) or not 1 <= len(targets) <= len(chapters)
-                    or not isinstance(review_chapters, list)
-                    or any(type(n) is not int or not 1 <= n <= len(chapters) for n in [*targets, *review_chapters])):
-                raise WorkerError("请填写要定向修改的章节和修改说明。", 400, "REVISION_SETTINGS")
-            targets = sorted(set(targets))
-            review_chapters = sorted(set(review_chapters) - set(targets))
-            if request_id and self.store.has_unclaimed_targeted_run(
-                job_id, source=version, plan={**payload, "note": note, "chapters": targets, "reviewChapters": review_chapters},
-                since=issued_at, dispatched_orders=dispatched_orders,
-            ):
-                raise WorkerError("已有匹配的定向修订任务，归属尚未确认。请先核对原任务，以免重复创建。", 409, "EDITOR_PLAN")
-            intent = None
-            if amendment := payload.get("amendment"):
-                if not isinstance(amendment, dict) or any(not string(amendment.get(key), 1200)
-                                                         for key in ("before", "after", "evidence")):
-                    raise WorkerError("同步全书口径需填写旧口径、新口径和依据。", 400, "REVISION_SETTINGS")
-                intent = {key: string(amendment[key], 1200) for key in ("before", "after", "evidence")}
-                intent["chapters"] = targets
-            editor, verifier = self._resolve_targeted_models(previous, job, preferred_model)
-            report = job.get("evaluationReport") or {}
-            run = uuid4().hex
-            ledger = {
-                "rules": [], "checks": [], "financialFlows": [], "blueprint": [],
-                "decisions": [], "pending": [],
-                "authorAmendments": [intent] if intent else [],
-            }
-            created = self.store.create(run, job_id, {
-                "title": job["title"], "genre": job.get("genre"), "pov": job.get("pov"),
-                "styleGuide": job.get("styleGuide"), "chapters": chapters, "report": report,
-            }, {
-                "stage": "prepare", "total": 1, "done": 0, "sourceVersion": version,
-                "workflowVersion": 2, "targeted": True, "sourceDefects": [],
-                "evaluationAt": report.get("evaluatedAt") or "", "volumeSize": 20, "concurrency": 3,
-                "chapterCount": len(chapters), "volumes": [], "changedCount": 0, "blockingCount": 0,
-                "editor": editor, "verifier": verifier, "createdAt": timestamp(), "isMock": False,
-                "hasLedger": True, "ledgerVersion": 1, "ledgerIntent": None,
-                "work": {
-                    "turn": 1, "attempt": 0, "roundType": "hotfix",
-                    "targets": targets, "reviewChapters": review_chapters,
-                    "feedback": [{"chapter": n, "problem": note} for n in targets],
-                },
-                "reviewScope": "incremental", "affectedChapters": sorted(set(targets + review_chapters)),
-            }, request_id=request_id, products=[
-                ("v2-audit-summary", "all", {"issues": [], "facts": [], "defects": [], "unsupported": 0}),
-                ("v2-ledger", 1, ledger),
-                ("v2-hotfix", 1, {"note": note, "amendment": intent}),
-            ])
-            if created != run:
-                return self.store.get(created)
-            self.schedule(run)
-            return self.store.get(run)
+
+    async def _start_targeted(self, job_id, payload, expected_source_version, preferred_model, request_id,
+                              dispatched, issued_at, original_run, dispatched_orders):
+        if request_id and (existing := self.store.targeted_request(job_id, request_id)):
+            return self.store.get(existing)
+        if request_id and (dispatched or original_run):
+            existing = self.store.recover_targeted_request(
+                job_id, request_id, run_id=original_run, source=expected_source_version, plan=payload, since=issued_at,
+            )
+            if existing:
+                return self.store.get(existing)
+            raise WorkerError("这张定向单已投递，但无法唯一确认原修订任务。", 409, "EDITOR_PLAN")
+        previous = self.store.latest(job_id)
+        if self.other_run_active(job_id) or (previous and previous.get("workflowVersion") == 2
+                                             and previous["status"] in ("paused", "error", "waiting_author", "waiting_source")):
+            raise WorkerError("此作品已有进行中的修订任务，请先处理当前修订。", 409, "REVISION_IN_PROGRESS")
+        current = await asyncio.to_thread(self.manuscripts.job_detail, job_id)
+        if not current:
+            raise WorkerError("找不到作品。", 404, "JOB_NOT_FOUND")
+        job, rows = current["job"], current["chapters"]
+        if not rows or [row.get("chapterNumber") for row in rows] != list(range(1, len(rows) + 1)):
+            raise WorkerError("章节编号需要完整连续。", 409, "REVISION_CHAPTERS")
+        chapters = [{key: row[key] for key in ("chapterNumber", "title", "content")} for row in rows]
+        version = fingerprint(chapters)
+        source = await self.worker.request("revision-source", jobId=job_id)
+        self.require_revision_source_ready(source)
+        if source["version"] != version or (expected_source_version and expected_source_version != version):
+            raise WorkerError("正文已更新，请总编重新确认后再发起定向修改。", 409, "EDITOR_PLAN")
+        note = string(payload.get("note"), 2400).strip()
+        targets = payload.get("chapters")
+        review_chapters = payload.get("reviewChapters", [])
+        if (not note or not isinstance(targets, list) or not 1 <= len(targets) <= len(chapters)
+                or not isinstance(review_chapters, list)
+                or any(type(n) is not int or not 1 <= n <= len(chapters) for n in [*targets, *review_chapters])):
+            raise WorkerError("请填写要定向修改的章节和修改说明。", 400, "REVISION_SETTINGS")
+        targets = sorted(set(targets))
+        review_chapters = sorted(set(review_chapters) - set(targets))
+        if request_id and self.store.has_unclaimed_targeted_run(
+            job_id, source=version, plan={**payload, "note": note, "chapters": targets, "reviewChapters": review_chapters},
+            since=issued_at, dispatched_orders=dispatched_orders,
+        ):
+            raise WorkerError("已有匹配的定向修订任务，归属尚未确认。请先核对原任务，以免重复创建。", 409, "EDITOR_PLAN")
+        intent = None
+        if amendment := payload.get("amendment"):
+            if not isinstance(amendment, dict) or any(not string(amendment.get(key), 1200)
+                                                     for key in ("before", "after", "evidence")):
+                raise WorkerError("同步全书口径需填写旧口径、新口径和依据。", 400, "REVISION_SETTINGS")
+            intent = {key: string(amendment[key], 1200) for key in ("before", "after", "evidence")}
+            intent["chapters"] = targets
+        editor, verifier = self._resolve_targeted_models(previous, job, preferred_model)
+        report = job.get("evaluationReport") or {}
+        run = uuid4().hex
+        ledger = {
+            "rules": [], "checks": [], "financialFlows": [], "blueprint": [],
+            "decisions": [], "pending": [],
+            "authorAmendments": [intent] if intent else [],
+        }
+        created = self.store.create(run, job_id, {
+            "title": job["title"], "genre": job.get("genre"), "pov": job.get("pov"),
+            "styleGuide": job.get("styleGuide"), "chapters": chapters, "report": report,
+        }, {
+            "stage": "prepare", "total": 1, "done": 0, "sourceVersion": version,
+            "workflowVersion": 2, "targeted": True, "sourceDefects": [],
+            "evaluationAt": report.get("evaluatedAt") or "", "volumeSize": 20, "concurrency": 3,
+            "chapterCount": len(chapters), "volumes": [], "changedCount": 0, "blockingCount": 0,
+            "editor": editor, "verifier": verifier, "createdAt": timestamp(), "isMock": False,
+            "hasLedger": True, "ledgerVersion": 1, "ledgerIntent": None,
+            "work": {
+                "turn": 1, "attempt": 0, "roundType": "hotfix",
+                "targets": targets, "reviewChapters": review_chapters,
+                "feedback": [{"chapter": n, "problem": note} for n in targets],
+            },
+            "reviewScope": "incremental", "affectedChapters": sorted(set(targets + review_chapters)),
+        }, request_id=request_id, products=[
+            ("v2-audit-summary", "all", {"issues": [], "facts": [], "defects": [], "unsupported": 0}),
+            ("v2-ledger", 1, ledger),
+            ("v2-hotfix", 1, {"note": note, "amendment": intent}),
+        ])
+        if created != run:
+            return self.store.get(created)
+        self.schedule(run)
+        return self.store.get(run)
 
     async def special_action(self, job_id, run, action, payload, record):
         status = record["status"]
         if action == "archive" and status in ("waiting_author", "waiting_source") and run not in self.tasks:
-            self.store.update(run, "archived")
+            self.store.update(run, "archived", expected={"status": status, "ownerEpoch": record["ownerEpoch"]})
             return True
         if action not in ("decide", "restore", "repair", "continue-round"):
             return False
@@ -1342,6 +1356,29 @@ class RevisionWorkflowV2(RevisionRuntime):
         return True
 
     async def apply(self, job_id, run, record, payload):
+        if self.in_book_operation(job_id):
+            await self._apply_until_settled(job_id, run, record, payload)
+        else:
+            async with self.lock:
+                with self.book_operation(job_id):
+                    await self._apply_until_settled(job_id, run, self.require(job_id, run), payload)
+
+    async def _apply_until_settled(self, job_id, run, record, payload):
+        # The manuscript worker can outlive cancellation of the HTTP request.
+        task = asyncio.create_task(self._apply(job_id, run, record, payload))
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(task)
+                break
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    raise
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _apply(self, job_id, run, record, payload):
         turn = record.get("candidateTurn")
         result = self.load(run, "v2-result", turn) if turn is not None else None
         confirmed_turn, confirmed_hash = payload.get("candidateTurn"), payload.get("candidateHash")
@@ -1371,7 +1408,7 @@ class RevisionWorkflowV2(RevisionRuntime):
             "candidateTurn": turn, "candidateHash": result["candidateHash"],
             "changes": [row for row in candidate if row != original[row["chapterNumber"]]],
         })
-        self.store.update(run, "applied")
+        self.store.update(run, "applied", expected={"status": status, "ownerEpoch": record["ownerEpoch"]})
 
     def export(self, job_id, run, kind):
         record = self.require(job_id, run)

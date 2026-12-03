@@ -8,6 +8,7 @@ from unittest.mock import patch
 import httpx
 
 from novel_forge import providers
+from novel_forge.http_bounds import BodyLimits
 from novel_forge.providers import (
     ProviderCatalogError, get_provider_definition, is_masked_api_key, list_model_catalog, mask_api_key,
     normalize_model_ids, provider_requires_key, same_endpoint_origin, sync_provider_models, update_model_settings,
@@ -141,6 +142,32 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             entry = await sync_provider_models(self.store, "gemini", client=client)
         self.assertEqual(cursors, [None, "two"])
         self.assertEqual(entry["models"], ["gemini-text-first", "gemini-text-last"])
+
+    async def test_catalog_cumulative_budget_leaves_last_successful_models_intact(self):
+        await update_model_settings(self.store, "gemini", {
+            "baseUrl": "https://fixture.test/v1beta", "apiKey": FIXTURE_KEY,
+        })
+        self.store.save_provider_config({"provider": "gemini", "discoveredModels": ["gemini-cached"]})
+        rows = [{"name": "models/gemini-new", "supportedGenerationMethods": ["generateContent"]}]
+        first = json.dumps({"models": rows, "nextPageToken": "next"}).encode()
+        second = json.dumps({"models": rows}).encode()
+        requests = []
+
+        def handler(request):
+            self.assertEqual(request.headers["Accept-Encoding"], "identity")
+            requests.append(request.url.params.get("pageToken"))
+            return httpx.Response(200, content=first if len(requests) == 1 else second)
+
+        size = len(first) + len(second)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with (patch("novel_forge.providers.MODELS", BodyLimits(512, 512)),
+                  patch("novel_forge.providers.MODELS_TOTAL", BodyLimits(size, size - 1)),
+                  self.assertRaises(ProviderCatalogError) as caught):
+                await sync_provider_models(self.store, "gemini", client=client)
+            self.assertFalse(client.is_closed)
+        self.assertEqual((caught.exception.status, caught.exception.code), (502, "UPSTREAM_BODY_TOO_LARGE"))
+        self.assertEqual(requests, [None, "next"])
+        self.assertEqual(self.store.get_provider_config("gemini")["discoveredModels"], ["gemini-cached"])
 
     async def test_vertex_official_uses_manual_models_and_gateway_preserves_independent_profiles(self):
         official = "https://europe-west1-aiplatform.googleapis.com/v1/projects/example/locations/global/publishers/google/models"

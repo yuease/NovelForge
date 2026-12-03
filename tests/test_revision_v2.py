@@ -10,6 +10,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from novel_forge.__main__ import QuietPollingAccessFilter, logging_config
 from novel_forge.llm import DEFAULT_MAX_TOKENS
+from novel_forge.revision import RevisionOwnershipLost
 from novel_forge.revision_checks import RevisionContentError, audited_evidence, fingerprint, issue_map, structural_review
 from novel_forge.revision_store import RevisionStore
 from novel_forge.revision_v2 import RevisionWorkflowV2, validated_semantic_outcomes
@@ -431,6 +432,133 @@ class EditorialHandoffWorker(Worker):
 
 
 class V2Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_current_owner_business_conflict_is_recoverable_and_releases_book(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = RevisionWorkflowV2(root, None, None, None)
+            runtime.store.create("run", "book", {}, {"workflowVersion": 2, "ledgerVersion": 1})
+
+            async def invoke(run):
+                prior = runtime.store.get(run)
+                runtime.commit(run, record=prior, ledgerVersion=2)
+                runtime.commit(run, record=prior, products=[("v2-result", 0, {"stale": True})])
+
+            with patch.object(runtime, "invoke", side_effect=invoke):
+                runtime.schedule("run")
+                await asyncio.wait_for(runtime.tasks["run"], 5)
+            failed = runtime.store.get("run")
+            self.assertEqual((failed["status"], failed["errorCode"], failed["ownerId"]),
+                             ("error", "REVISION_STATE_CONFLICT", None))
+            self.assertEqual(runtime.store.latest_editor_failure("run")[1]["code"], "REVISION_STATE_CONFLICT")
+            self.assertFalse(runtime.tasks)
+            self.assertIsNone(runtime.load("run", "v2-result", 0))
+            with RevisionStore(runtime.store.path).book_lock("book"):
+                self.assertEqual(runtime.store.recover_interrupted_runs(), 0)
+            with patch.object(runtime, "invoke", return_value=None):
+                runtime.schedule("run")
+                await asyncio.wait_for(runtime.tasks["run"], 5)
+            self.assertEqual(runtime.store.get("run")["status"], "paused")
+
+    async def test_runtime_book_lease_fences_detached_old_task_and_releases_on_close(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = RevisionWorkflowV2(root, None, None, None)
+            peer = RevisionWorkflowV2(root, None, None, None)
+            first.store.create("run", "book", {}, {"workflowVersion": 2})
+            first.store.create("other", "book", {}, {"workflowVersion": 2})
+            entered, old_release, peer_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            detached = None
+
+            async def original(run):
+                nonlocal detached
+
+                async def late_worker():
+                    await old_release.wait()
+                    first.commit(run, products=[("v2-result", "late", {"old": True})])
+
+                detached = asyncio.create_task(late_worker())
+                entered.set()
+                await asyncio.Event().wait()
+
+            async def replacement(run):
+                peer.commit(run, products=[("v2-progress", 0, {"new": True})], stage="edit")
+                peer_entered.set()
+                await asyncio.Event().wait()
+
+            with patch.object(first, "invoke", side_effect=original), patch.object(peer, "invoke", side_effect=replacement):
+                try:
+                    first.schedule("run")
+                    await asyncio.wait_for(entered.wait(), 5)
+                    old_epoch = first.store.get("run")["ownerEpoch"]
+                    self.assertEqual(peer.store.recover_interrupted_runs(), 0)
+                    with self.assertRaises(WorkerError) as busy:
+                        peer.schedule("other")
+                    self.assertEqual(busy.exception.code, "REVISION_OWNER_CONFLICT")
+                    paused = await first.action("book", "run", "pause", {})
+                    self.assertEqual((paused["status"], paused["ownerId"]), ("paused", None))
+                    peer.schedule("run")
+                    await asyncio.wait_for(peer_entered.wait(), 5)
+                    old_release.set()
+                    with self.assertRaises(RevisionOwnershipLost):
+                        await detached
+                    live = peer.store.get("run")
+                    self.assertEqual((live["status"], live["ownerEpoch"], live["ownerId"]),
+                                     ("running", old_epoch + 1, peer.owner_id))
+                    self.assertIsNone(peer.load("run", "v2-result", "late"))
+                    self.assertEqual(peer.load("run", "v2-progress", 0), {"new": True})
+                    self.assertEqual(peer.store.pending_editor_failures(), [])
+                finally:
+                    if detached is not None and not detached.done():
+                        detached.cancel()
+                        await asyncio.gather(detached, return_exceptions=True)
+                    await first.close()
+                    await peer.close()
+            self.assertEqual(first.store.get("run")["status"], "paused")
+            with first.store.book_lock("book"):
+                self.assertEqual(peer.store.recover_interrupted_runs(), 0)
+
+    async def test_apply_holds_book_until_manuscript_receipt_even_after_cancellation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            class ApplyWorker:
+                async def request(self, action, **fields):
+                    if action != "revision-apply":
+                        raise AssertionError(action)
+                    entered.set()
+                    await release.wait()
+
+            runtime = RevisionWorkflowV2(root, None, ApplyWorker(), None)
+            peer = RevisionWorkflowV2(root, None, None, None)
+            original = [{"chapterNumber": 1, "title": "旧标题", "content": "旧文"}]
+            candidate = [{**original[0], "content": "新文"}]
+            source_hash, candidate_hash = fingerprint(original), fingerprint(candidate)
+            runtime.store.create("run", "book", {"chapters": original}, {
+                "workflowVersion": 2, "sourceVersion": source_hash, "isMock": False, "changedCount": 1,
+            })
+            runtime.commit("run", status="ready", ledgerVersion=1, candidateTurn=0, candidateHash=candidate_hash,
+                           products=[("v2-draft", "all", candidate), ("v2-result", 0, {
+                               "candidate": candidate, "sourceVersion": source_hash, "ledgerVersion": 1,
+                               "candidateHash": candidate_hash, "blocking": [],
+                           })])
+            apply = asyncio.create_task(runtime.action("book", "run", "apply", {
+                "candidateTurn": 0, "candidateHash": candidate_hash,
+            }))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                apply.cancel()
+                with self.assertRaises(WorkerError) as conflict:
+                    await peer.action("book", "run", "archive", {})
+                self.assertEqual(conflict.exception.code, "REVISION_OWNER_CONFLICT")
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await apply
+            self.assertEqual(peer.store.get("run")["status"], "applied")
+            with peer.store.book_lock("book"):
+                self.assertEqual(peer.store.recover_interrupted_runs(), 0)
+
     async def start(self, manuscript, worker, scenario):
         with TemporaryDirectory(ignore_cleanup_errors=True) as temp:
             path = Path(temp)

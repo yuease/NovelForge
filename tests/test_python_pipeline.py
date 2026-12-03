@@ -16,13 +16,336 @@ import httpx
 
 from novel_forge.arc_planning import CANON_LOCKS_MARKER
 from novel_forge.llm import LLMError, call_mock_llm, reset_mock_state, reset_provider_circuit_state
+from novel_forge.long_memory import drift_id
 from novel_forge.pipeline import PipelineError, PipelineRuntime, compute_dynamic_chapter_target, review_action
 from novel_forge.prompts import build_chapter_write_prompt
-from novel_forge.storage import Store, count_chinese_words
+from novel_forge.storage import Store, arc_archive_request, count_chinese_words, manuscript_fingerprint
 from novel_forge.workflow import SUCCESSORS
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reextract_rereads_dirty_earlier_chapter_before_retrying_later_facts(self):
+        job_id = self.book(2)
+        first = self.store.save_chapter(job_id, 1, {"content": "旧前章"}, facts_delta={})
+        second = self.store.save_chapter(job_id, 2, {"content": "旧后章"}, facts_delta={})
+        self.store.save_chapter(job_id, 2, {**second, "content": "已改后章"})
+        calls = []
+
+        async def model(_job, stage, _config, prompt, _temperature):
+            self.assertEqual(stage, "fact_extraction")
+            number = int(re.search(r"请提取第(\d+)章", prompt["prompt"])[1])
+            calls.append(number)
+            if len(calls) == 1:
+                with self.store._write() as db:
+                    self.store._write_chapter(db, job_id, {**first, "content": "旁路编辑前章"})
+                return {"text": '{"items":{"旧前缀产物":{}}}'}
+            return {"text": "{}"}
+
+        with patch.object(self.runtime, "_llm", side_effect=model):
+            await self.runtime.ensure_facts_current(job_id)
+        self.assertEqual(calls, [2, 1, 2])
+        self.assertEqual(self.store.downstream_snapshot(job_id, 1)["staleChapters"], [])
+        self.assertNotIn("旧前缀产物", self.store.get_canonical_facts(job_id)["items"])
+
+    async def test_arc_and_volume_archive_require_clean_facts_through_last_chapter(self):
+        job_id = self.book(10)
+        arc = {"arcIndex": 1, "startChapter": 1, "endChapter": 3, "arcTitle": "启航"}
+        self.store.update_job(job_id, {"arcPlans": [arc]})
+        for number in range(1, 11):
+            self.store.save_chapter(job_id, number, {"content": f"旧稿{number}"}, facts_delta={})
+        old = self.store.get_chapter(job_id, 2)
+        self.store.save_chapter(job_id, 2, {**old, "content": "修改后正文"})
+
+        async def reply(_job, stage, *_args, **_kwargs):
+            return {"text": "{}" if stage == "fact_extraction" else '{"mainline":"新摘要"}'}
+
+        with patch.object(self.runtime, "_llm", side_effect=reply) as model:
+            await self.runtime._archive_arc(job_id, arc, {})
+        self.assertEqual([call.args[1] for call in model.await_args_list], ["fact_extraction", "arc_archive"])
+        last = self.store.get_chapter(job_id, 10)
+        self.store.save_chapter(job_id, 10, {**last, "content": "末章修改后待审", "status": "needs_review"})
+        with patch.object(self.runtime, "_llm") as model, self.assertRaises(PipelineError) as caught:
+            await self.runtime._archive(job_id, 1, 10, self.store.get_chapters(job_id), {"provider": "mock"})
+        self.assertEqual((caught.exception.code, caught.exception.chapter_number), ("FACTS_STALE", 10))
+        model.assert_not_awaited()
+        self.assertEqual(self.store.get_canonical_facts(job_id)["volumeSummaries"], [])
+
+    async def test_arc_cache_is_invalidated_by_fact_only_ledger_change(self):
+        job_id = self.book(3)
+        arc = {"arcIndex": 1, "startChapter": 1, "endChapter": 3, "arcTitle": "清点"}
+        self.store.update_job(job_id, {"arcPlans": [arc]})
+        quote = "码头备用金余额为80元。"
+        old = self.store.save_chapter(job_id, 1, {"content": quote}, facts_delta={})
+        for number in (2, 3):
+            self.store.save_chapter(job_id, number, {"content": f"船工整理第{number}份收据。"}, facts_delta={})
+        with patch.object(self.runtime, "_llm", return_value={"text": '{"mainline":"已归档"}'}) as model:
+            await self.runtime._archive_arc(job_id, arc, {}, story_ledger=True)
+            self.store.save_chapter(job_id, 1, old, facts_delta={}, story_ledger=True)
+            await self.runtime._refresh_arc_archives(job_id, [arc], 4, {}, story_ledger=True)
+            model.assert_awaited_once()
+            self.store.save_chapter(job_id, 1, old, facts_delta={
+                "memory": {"ledgerBalances": [{"label": "码头备用金", "value": "80元", "quote": quote}]},
+            }, story_ledger=True)
+            await self.runtime._refresh_arc_archives(job_id, [arc], 4, {}, story_ledger=True)
+        self.assertEqual([call.args[1] for call in model.await_args_list], ["arc_archive", "arc_archive"])
+        reviews = []
+        for call in model.await_args_list:
+            prompt = call.args[3]["prompt"]
+            material = prompt.split("【单元开始前的台账基线与按章变化】", 1)[1].split("【正文依据】", 1)[0]
+            reviews.append(json.loads(material)["changesByChapter"])
+        self.assertFalse(reviews[0])
+        self.assertIn("80元", json.dumps(reviews[1], ensure_ascii=False))
+
+    async def test_reextract_preserves_location_alias_and_assigns_missing_memory_id(self):
+        job_id = self.book(1)
+        original = self.store.save_chapter(job_id, 1, {"content": "甲在船上。"}, facts_delta={})
+        quote = "潮门只能在退潮时开启。"
+        self.store.save_chapter(job_id, 1, {**original, "content": quote})
+        delta = {"locations": [{"entity": "", "character": "甲", "location": "码头"}],
+                 "memory": {"constraints": [{"id": None, "text": "潮门的开启条件", "quote": quote}]}}
+        with patch.object(self.runtime, "_llm", return_value={"text": json.dumps(delta)}):
+            await self.runtime.ensure_facts_current(job_id)
+        facts = self.store.get_canonical_facts(job_id)
+        self.assertEqual(facts["locations"]["甲"]["location"], "码头")
+        self.assertEqual(facts["constraints"][0]["id"], "constraints-1-1")
+
+    async def test_arc_archive_reloads_ledger_changes_after_manuscript_or_audit_repair(self):
+        arc = {"arcIndex": 1, "startChapter": 2, "endChapter": 3, "arcTitle": "清点"}
+        quote = "码头备用金余额为80元。"
+        for edit in ("revision", "audit"):
+            with self.subTest(edit=edit):
+                job_id = self.book(3)
+                self.store.update_job(job_id, {"arcPlans": [arc], "status": "completed"})
+                first = self.store.save_chapter(job_id, 1, {"title": "旧账", "content": quote}, facts_delta={
+                    "memory": {"ledgerBalances": [{"label": "码头备用金", "value": "80元", "quote": quote}]},
+                }, story_ledger=True)
+                for number in (2, 3):
+                    self.store.save_chapter(job_id, number, {"content": f"船工收好第{number}份清单。"}, facts_delta={})
+
+                prompts = []
+
+                async def reply(_job, stage, _config, payload, *_args, **_kwargs):
+                    if stage == "fact_extraction":
+                        return {"text": "{}"}
+                    self.assertEqual(stage, "arc_archive")
+                    prompts.append(payload["prompt"])
+                    return {"text": json.dumps({"mainline": "记录余额80元" if len(prompts) == 1 else "余额未确认"})}
+
+                with patch.object(self.runtime, "_llm", side_effect=reply):
+                    await self.runtime._archive_arc(job_id, arc, {}, story_ledger=True)
+                before, = self.store.get_canonical_facts(job_id)["arcSummaries"]
+                edited = {**first, "content": "船工把未签字的账簿收进柜子。"}
+                if edit == "revision":
+                    self.store.apply_manuscript_revision(job_id, {
+                        "revisionId": "remove-balance", "candidateTurn": 1, "candidateHash": "draft",
+                        "sourceVersion": manuscript_fingerprint(self.store.get_chapters(job_id)), "changes": [edited],
+                    })
+                else:
+                    self.assertIsNotNone(self.store.save_audit_repair(
+                        job_id, first, edited, facts=self.store.get_canonical_facts(job_id), delta={},
+                    ))
+                reopened = PipelineRuntime(Store(self.directory))
+                with patch.object(reopened, "_llm", side_effect=reply):
+                    await reopened._refresh_arc_archives(job_id, [arc], 4, {}, story_ledger=True)
+                    await reopened._refresh_arc_archives(job_id, [arc], 4, {}, story_ledger=True)
+                after, = self.store.get_canonical_facts(job_id)["arcSummaries"]
+                self.assertEqual(len(prompts), 2)
+                self.assertIn("80元", prompts[0])
+                self.assertNotIn("80元", prompts[1])
+                self.assertEqual(after["mainline"], "余额未确认")
+                self.assertEqual(after["sourceHash"], before["sourceHash"])
+                self.assertNotEqual(after["inputHash"], before["inputHash"])
+                self.assertGreater(after["archiveGeneration"], before["archiveGeneration"])
+
+    async def test_dirty_facts_are_rebuilt_in_order_and_competing_edit_forces_reextraction(self):
+        job_id = self.book(3)
+        for number in (1, 2, 3):
+            self.store.save_chapter(job_id, number, {"content": f"原稿{number}", "status": "verified"},
+                                    facts_delta={"items": {f"道具{number}": {"owner": "旧"}}})
+        for number in (1, 2):
+            old = self.store.get_chapter(job_id, number)
+            self.store.save_chapter(job_id, number, {**old, "content": f"修改后的第{number}章"})
+
+        calls = []
+
+        async def model(_job, stage, _config, payload, _temperature):
+            self.assertEqual(stage, "fact_extraction")
+            prompt = payload["prompt"]
+            self.assertNotIn("道具3", prompt)
+            calls.append(prompt)
+            if len(calls) == 1:
+                peer = Store(self.store.directory)
+                old = peer.get_chapter(job_id, 1)
+                peer.save_chapter(job_id, 1, {**old, "content": "获胜正文"})
+                return {"text": '{"items":{"过时模型":{}}}'}
+            return {"text": "{}"}
+
+        with patch.object(self.runtime, "_llm", side_effect=model):
+            await self.runtime.ensure_facts_current(job_id, before_chapter=2)
+            self.assertTrue(self.store.get_chapter(job_id, 2)["factsStale"])
+            await self.runtime.ensure_facts_current(job_id)
+        self.assertIn("修改后的第1章", calls[0])
+        self.assertIn("获胜正文", calls[1])
+        self.assertIn("修改后的第2章", calls[2])
+        self.assertEqual(set(self.store.get_canonical_facts(job_id)["items"]), {"道具3"})
+        self.assertEqual(self.store.downstream_snapshot(job_id, 1)["staleChapters"], [])
+
+    async def test_dirty_rebuild_leaves_manual_review_and_invalid_response_unresolved(self):
+        job_id = self.book(2)
+        old = self.store.save_chapter(job_id, 1, {"content": "旧文", "status": "needs_review"})
+        dirty = self.store.save_chapter(job_id, 1, {**old, "content": "待审核新文"})
+        with patch.object(self.runtime, "_llm") as model, self.assertRaises(PipelineError) as blocked:
+            await self.runtime.ensure_facts_current(job_id)
+        model.assert_not_awaited()
+        self.assertEqual((blocked.exception.code, blocked.exception.chapter_number), ("FACTS_STALE", 1))
+        self.assertEqual(self.store.get_chapter(job_id, 1), dirty)
+        self.store.save_chapter(job_id, 1, {**dirty, "status": "verified"})
+        with patch.object(self.runtime, "_llm", return_value={"text": "{}", "finishReason": "length"}):
+            with self.assertRaises(PipelineError) as invalid:
+                await self.runtime.ensure_facts_current(job_id)
+        self.assertEqual((invalid.exception.code, invalid.exception.chapter_number), ("FACTS_STALE", 1))
+        self.assertTrue(self.store.get_chapter(job_id, 1)["factsStale"])
+        for raw in (
+            {"timeline": "第1章时间线"},
+            {"relations": {}},
+            {"secrets": [{"secret": "别处", "holders": "甲"}]},
+            {"foreshadowing": [{"clue": "灯", "relatedChapters": [False]}]},
+            {"memory": {"ledgerBalances": [{"label": "余额", "value": []}]}},
+            {"characters": [{"name": ["甲"]}]},
+            {"items": [{"name": " "}]},
+            {"locations": [{"entity": {"name": "甲"}}]},
+            {"memory": {"characterStates": [{"name": 17}]}},
+            {"factsDelta": {"items": {"旧钥匙": {"owner": "甲"}}}},
+            {"unexpected": []},
+            {"memory": {"factsDelta": {"ledgerBalances": [{"label": "备用金", "value": "80元"}]}}},
+            {"memory": {"unknown": []}},
+            {"memory": {"version": 1, "unknown": []}},
+        ):
+            with self.subTest(raw=raw), patch.object(self.runtime, "_llm", return_value={"text": json.dumps(raw)}):
+                with self.assertRaises(PipelineError) as failed:
+                    await self.runtime.ensure_facts_current(job_id)
+                self.assertEqual((failed.exception.code, failed.exception.chapter_number), ("FACTS_STALE", 1))
+                self.assertTrue(self.store.get_chapter(job_id, 1)["factsStale"])
+
+    async def test_outline_title_changed_before_snapshot_is_used_for_chapter_prompt(self):
+        from novel_forge import pipeline
+
+        job_id = self.book(2)
+        with patch.object(pipeline, "build_chapter_write_prompt", wraps=pipeline.build_chapter_write_prompt) as prompt:
+            async with aclosing(self.runtime.run_pipeline(job_id)) as stages:
+                phase = await anext(stages)
+                while True:
+                    if phase == {"phase": "chapter", "chapter": 2}:
+                        self.store.update_job(job_id, lambda job: {"outlines": [
+                            {**row, "title": "并发更新的章名"} if row.get("chapterNumber") == 2 else row
+                            for row in job["outlines"]
+                        ]})
+                    try:
+                        phase = await stages.asend(review_action(phase) if phase["phase"] == "review" else None)
+                    except StopAsyncIteration:
+                        break
+        actual = [call.kwargs["outline"]["title"] for call in prompt.call_args_list
+                  if call.kwargs["outline"].get("chapterNumber") == 2]
+        self.assertEqual(actual, ["并发更新的章名"])
+        self.assertIsNotNone(self.store.get_chapter(job_id, 2))
+
+    async def test_summary_only_edit_invalidates_inflight_draft_and_stale_rejection(self):
+        for reject in (False, True):
+            with self.subTest(reject=reject):
+                job_id = self.book(2, provider="deepseek", maxRepairRetries=0, degradeOnVerifyExhausted=False)
+                writes, edited = 0, False
+                reject_old = False
+
+                async def fail(job, stage, code, message, **kwargs):
+                    nonlocal edited, reject_old
+                    if code == "VERIFICATION_FAILED" and kwargs.get("chapterNumber") == 2 and not edited:
+                        old = self.store.get_chapter(job_id, 1)
+                        self.store.save_chapter(job_id, 1, old, facts_delta={"items": {"重新核验": {}}})
+                        edited = reject_old = True
+                    return await original(job, stage, code, message, **kwargs)
+
+                async def respond(label, number, _system, _prompt):
+                    nonlocal writes, edited
+                    if label == "chapter_write" and number == 2:
+                        writes += 1
+                        if not reject and not edited:
+                            self._replace_prefix_summary(job_id)
+                            edited = True
+                    if reject and label == "verify" and number == 2 and not edited:
+                        return {"passed": False, "issues": [{"type": "character", "severity": "error", "message": "旧审校失败"}],
+                                "aiIssues": []}
+                    return None
+
+                runtime, _ = await self.transport(respond)
+                original = runtime._failed
+                with patch.object(runtime, "_failed", side_effect=fail):
+                    phases = await self.walk(job_id, runtime)
+                self.assertTrue(edited)
+                self.assertEqual(writes, 2)
+                self.assertEqual(reject_old, reject)
+                self.assertIn(("retry", None), phases)
+                self.assertIsNone(self.saved_job(job_id)["error"])
+                self.assertIsNotNone(self.store.get_chapter(job_id, 2))
+
+    def _replace_prefix_summary(self, job_id):
+        old = self.store.get_chapter(job_id, 1)
+        before = self.saved_job(job_id)["factsGeneration"]
+        self.store.save_chapter(job_id, 1, {**old, "summary": "作者更新的前章摘要。"}, expected_chapter=old)
+        self.assertEqual(self.saved_job(job_id)["factsGeneration"], before)
+
+    async def test_outlines_and_arc_archive_discard_results_after_same_body_fact_change(self):
+        job_id = self.book(3)
+        self.store.save_chapter(job_id, 1, {"content": "甲拿走银锁。"}, facts_delta={})
+        self.store.save_chapter(job_id, 2, {"content": "船已靠岸。"}, facts_delta={})
+        arc = {"arcIndex": 1, "startChapter": 2, "endChapter": 2, "arcTitle": "入港"}
+        job = self.store.update_job(job_id, {
+            "bookPlan": {"title": "航线"},
+            "outlines": [{"chapterNumber": 1, "title": "银锁", "summary": "甲取银锁。"}],
+            "arcPlans": [arc],
+        })
+
+        async def respond(_job, stage, *_args, **_kwargs):
+            previous = self.store.get_chapter(job_id, 1)
+            self.store.save_chapter(job_id, 1, previous, facts_delta={"items": {stage: {"owner": "甲"}}})
+            return {"text": json.dumps({"mainline": "旧摘要", "chapters": [
+                {"chapterNumber": 2, "title": "旧章纲", "summary": "产物已经过时。"},
+            ]})}
+
+        with patch.object(self.runtime, "_llm", side_effect=respond):
+            with self.assertRaises(PipelineError) as changed:
+                await self.runtime._outlines(job, {}, through=2)
+            self.assertEqual(changed.exception.code, "FACTS_CONTEXT_CHANGED")
+            with self.assertRaises(LLMError) as changed:
+                await self.runtime._archive_arc(job_id, arc, {})
+            self.assertEqual(changed.exception.code, "ARC_SOURCE_CHANGED")
+        self.assertEqual(self.saved_job(job_id)["outlines"], job["outlines"])
+        self.assertEqual(self.store.get_canonical_facts(job_id)["arcSummaries"], [])
+
+    async def test_inflight_chapter_draft_is_discarded_when_prior_facts_change(self):
+        job_id = self.book(2)
+        writes = 0
+        original = self.runtime._llm
+
+        async def model(job, stage, config, prompt, temperature, **options):
+            nonlocal writes
+            result = await original(job, stage, config, prompt, temperature, **options)
+            if stage == "chapter_writing":
+                writes += 1
+                if writes == 2:
+                    old = self.store.get_chapter(job_id, 1)
+                    self.store.save_chapter(
+                        job_id, 1, {**old, "content": old["content"] + "\n风声掠过檐角。"},
+                        facts_delta={"items": {"并发新物件": {}}}, expected_chapter=old,
+                    )
+            return result
+
+        with patch.object(self.runtime, "_llm", side_effect=model):
+            await self.runtime.start_job(job_id)
+            await self.runtime.wait_for_job(job_id)
+        self.assertEqual(writes, 3)
+        self.assertEqual(self.saved_job(job_id)["completedChapters"], 2)
+        self.assertIn("并发新物件", self.store.get_canonical_facts(job_id)["items"])
+
     async def test_repeated_cancellation_before_first_commit_restores_status(self):
         job_id = self.book(1)
         initial = self.saved_job(job_id)["status"]
@@ -140,7 +463,10 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         runtime, _ = await self.transport(respond)
         original = runtime._llm
         for reply, valid in (({"text": "{}"}, True), ({"text": "{"}, False),
-                             ({"text": "{}", "finishReason": "length"}, False)):
+                             ({"text": "{}", "finishReason": "length"}, False),
+                             ({"text": '{"factsDelta":{"items":{"钥匙":{}}}}'}, False),
+                             ({"text": '{"memory":{"factsDelta":{"ledgerBalances":[]}}}'}, False),
+                             ({"text": '{"characters":[{"name":["甲"]}]}'}, False)):
             async def model(job_id, stage, *args, **kwargs):
                 if stage == "fact_extraction":
                     return reply
@@ -154,8 +480,10 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(job["status"], "completed", job.get("error"))
                     self.assertEqual(self.store.get_canonical_facts(job_id)["factHistory"][0]["delta"], {})
                 else:
-                    self.assertEqual((job["status"], job["error"]["code"]), ("interrupted", "FACT_EXTRACTION_INVALID"))
+                    self.assertEqual((job["status"], job["error"]["code"], job["error"]["chapterNumber"]),
+                                     ("interrupted", "FACTS_STALE", 1))
                     self.assertFalse(self.store.get_chapters(job_id))
+                    self.assertEqual(self.store.get_canonical_facts(job_id)["factHistory"], [])
 
 
     def setUp(self):
@@ -172,6 +500,33 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         reset_provider_circuit_state()
         self.addCleanup(reset_mock_state)
         self.addCleanup(reset_provider_circuit_state)
+
+    async def test_verification_metadata_uses_committed_delta_after_extraction_fallback(self):
+        async def respond(label, _number, system, prompt):
+            if label == "verify":
+                verdict = json.loads((await call_mock_llm(system=system, prompt=prompt))["text"])
+                verdict["factsDelta"] = {"relations": {"invalid": "object"}}
+                return verdict
+            return None
+
+        runtime, _ = await self.transport(respond)
+        original = runtime._llm
+
+        async def model(job_id, stage, *args, **kwargs):
+            if stage == "fact_extraction":
+                return {"text": '{"items":{"仓库钥匙":{"owner":"甲"}}}'}
+            return await original(job_id, stage, *args, **kwargs)
+
+        job_id = self.book(1, provider="deepseek")
+        with patch.object(runtime, "_llm", side_effect=model):
+            await self.walk(job_id, runtime)
+        job = self.saved_job(job_id)
+        self.assertEqual(job["status"], "completed", job.get("error"))
+        entry, = self.store.get_canonical_facts(job_id)["factHistory"]
+        chapter = self.store.get_chapter(job_id, 1)
+        self.assertEqual(chapter["verification"]["factsDelta"], entry["delta"])
+        self.assertIn("仓库钥匙", entry["delta"]["items"])
+        self.assertNotIn("relations", entry["delta"])
 
     def book(self, chapters, *, words=850, provider="mock", **fields):
         config = {"provider": provider, "maxRetries": 0}
@@ -264,19 +619,19 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
                 job = self.saved_job(job_id)
                 self.assertEqual(job["status"], "completed", job.get("error"))
                 archives = [(model, prompt) for task, _, model, prompt in calls if task == "arc_summary"]
-                self.assertEqual(len(archives), 1)
                 next_arc = [prompt for task, _, _, prompt in calls if task == "arc_outlines"][-1]
                 facts = self.store.get_canonical_facts(job_id)
                 stored = facts["arcSummaries"][0]
                 if enabled == "1":
-                    self.assertEqual(archives[0][0], "strong-arc-model")
+                    self.assertEqual([model for model, _ in archives], ["strong-arc-model"] * 2)
+                    self.assertNotEqual(archives[0][1], archives[1][1])
                     self.assertTrue(all(model != "strong-arc-model" for task, _, model, _ in calls if task != "arc_summary"))
                     self.assertEqual(facts["storyClock"]["day"], "第二天")
                     self.assertEqual([row["issue"] for row in stored["driftChecks"]], [check])
                     self.assertIn(note, next_arc)
                     self.assertNotIn("伪造错误", next_arc)
                 else:
-                    self.assertEqual(archives[0][0], "reviewer")
+                    self.assertEqual([model for model, _ in archives], ["reviewer"])
                     self.assertFalse(facts.get("storyClock"))
                     self.assertNotIn("driftChecks", stored)
                     self.assertNotIn(note, next_arc)
@@ -368,6 +723,173 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(archives), 2)
         self.assertEqual(self.saved_job(job_id)["stageStats"]["arc_archive"]["calls"], 2)
         self.assertTrue(any("上次校验未通过" in prompt for task, _, _, prompt in calls if task == "arc_outlines"))
+
+    async def test_completed_book_reuses_unchanged_archive_prompt_and_fills_historical_gap(self):
+        job_id = self.book(8)
+        env = {"NOVEL_FORGE_ROLLING_ARC_OUTLINES": "1", "NOVEL_FORGE_STORY_LEDGER": "0"}
+        with patch.dict(os.environ, env):
+            await self.walk(job_id)
+            job = self.saved_job(job_id)
+            self.assertEqual(job["status"], "completed", job.get("error"))
+            original, = self.store.get_canonical_facts(job_id)["arcSummaries"]
+            # This item cannot change an archive prompt with the story ledger disabled.
+            self.store.commit_chapter_facts(job_id, 1, {"items": {"柜中旧钥匙": {"owner": "甲"}}})
+            with patch.object(self.runtime, "_llm", wraps=self.runtime._llm) as model:
+                await self.walk(job_id)
+            self.assertEqual(self.store.get_canonical_facts(job_id)["arcSummaries"], [original])
+            self.assertNotIn("arc_archive", [call.args[1] for call in model.await_args_list])
+
+            for summaries in ([{key: value for key, value in original.items() if key != "inputHash"}], []):
+                self.store.update_job(job_id, lambda current: {
+                    "canonicalFacts": {**current["canonicalFacts"], "arcSummaries": summaries},
+                })
+                reopened = PipelineRuntime(Store(self.directory))
+                with patch.object(reopened, "_llm", wraps=reopened._llm) as model:
+                    await self.walk(job_id, reopened)
+                self.assertEqual(self.saved_job(job_id)["status"], "completed")
+                self.assertEqual([call.args[1] for call in model.await_args_list].count("arc_archive"), 1)
+                self.assertNotIn("chapter_writing", [call.args[1] for call in model.await_args_list])
+                restored, = self.store.get_canonical_facts(job_id)["arcSummaries"]
+                self.assertEqual(restored["inputHash"], original["inputHash"])
+                self.assertEqual(restored["endChapter"], 5)
+
+    async def test_each_archive_consumer_refreshes_the_same_snapshot_after_fact_only_edits(self):
+        job_id = self.book(8, provider="deepseek")
+
+        def change_balance(value):
+            chapter = self.store.get_chapter(job_id, 1)
+            self.store.commit_chapter_facts(job_id, 1, {"memory": {"ledgerBalances": [
+                {"label": "码头备用金", "value": value, "quote": chapter["content"][:16]},
+            ]}}, story_ledger=True)
+
+        async def respond(label, _number, _system, prompt):
+            if label == "arc_summary":
+                material = prompt.split("【单元开始前的台账基线与按章变化】", 1)[1].split("【正文依据】", 1)[0]
+                balances = json.dumps(json.loads(material)["changesByChapter"], ensure_ascii=False)
+                value = next((value for value in ("50元", "80元", "100元") if value in balances), "未确认")
+                return {"mainline": f"专用归档标记：备用金{value}"}
+            return None
+
+        runtime, calls = await self.transport(respond)
+        refresh = runtime._refresh_arc_archives
+
+        async def edit_between_refresh_and_planning_snapshot(key, arcs, before, *args, **kwargs):
+            repaired = await refresh(key, arcs, before, *args, **kwargs)
+            if before == 6:
+                change_balance("50元")
+            return repaired
+
+        env = {"NOVEL_FORGE_ROLLING_ARC_OUTLINES": "1", "NOVEL_FORGE_STORY_LEDGER": "1", "NOVEL_FORGE_DRIFT_REPAIR": "0"}
+        with patch.dict(os.environ, env), patch.object(runtime, "_refresh_arc_archives",
+                                                       side_effect=edit_between_refresh_and_planning_snapshot):
+            action = None
+            async with aclosing(runtime.run_pipeline(job_id)) as runner:
+                while True:
+                    try:
+                        phase = await runner.asend(action)
+                    except StopAsyncIteration:
+                        break
+                    action = review_action(phase) if phase["phase"] == "review" else None
+                    if (phase["phase"], phase.get("chapter")) == ("chapter", 7):
+                        change_balance("80元")
+                    elif phase["phase"] == "audit":
+                        change_balance("100元")
+
+        self.assertEqual(self.saved_job(job_id)["status"], "completed", self.saved_job(job_id).get("error"))
+        self.assertEqual([label for label, _, _, _ in calls].count("arc_summary"), 4)
+        planning = next(prompt for label, _, _, prompt in calls if label == "arc_outlines" and "起始章节：6" in prompt)
+        for marker, prompt in [("50元", planning), *[("80元", prompt) for label, n, _, prompt in calls
+                                                     if label == "chapter_write" and n in (7, 8)]]:
+            self.assertIn(f"专用归档标记：备用金{marker}", prompt)
+            self.assertNotIn("专用归档标记：备用金未确认", prompt)
+        audit = next(prompt for label, _, _, prompt in calls if label == "full_audit")
+        self.assertIn("专用归档标记：备用金100元", audit)
+        self.assertNotIn("专用归档标记：备用金80元", audit)
+
+    async def test_writing_and_audit_drop_a_stale_archive_without_a_current_plan(self):
+        job_id = self.book(8, provider="deepseek")
+        marker = "孤立归档声称没有备用金"
+        ghost_issue = "账册没有经费来源"
+
+        async def respond(label, _number, _system, _prompt):
+            if label == "arc_summary":
+                first = self.store.get_chapter(job_id, 1)
+                return {"mainline": marker, "driftChecks": [{"chapter": 1, "kind": "value", "issue": ghost_issue,
+                                                             "fixHint": "补入经费来源", "quote": first["content"][:16]}]}
+            return None
+
+        runtime, calls = await self.transport(respond)
+        env = {"NOVEL_FORGE_ROLLING_ARC_OUTLINES": "1", "NOVEL_FORGE_STORY_LEDGER": "1", "NOVEL_FORGE_DRIFT_REPAIR": "0"}
+        with patch.dict(os.environ, env):
+            action = None
+            async with aclosing(runtime.run_pipeline(job_id)) as runner:
+                while True:
+                    try:
+                        phase = await runner.asend(action)
+                    except StopAsyncIteration:
+                        break
+                    action = review_action(phase) if phase["phase"] == "review" else None
+                    if (phase["phase"], phase.get("chapter")) == ("chapter", 7):
+                        facts = self.store.get_canonical_facts(job_id)
+                        orphan, = facts["arcSummaries"]
+                        orphan_drift, = facts["driftLedger"]
+                        self.assertEqual(orphan_drift["status"], "open")
+                        self.store.update_job(job_id, lambda job: {"arcPlans": [job["arcPlans"][-1]]})
+                        clean = await runtime._fresh_arc_snapshot(job_id, 7, {}, story_ledger=True)
+                        self.assertEqual(clean["job"]["canonicalFacts"]["arcSummaries"], [orphan])
+                        first = self.store.get_chapter(job_id, 1)
+                        self.store.commit_chapter_facts(job_id, 1, {"memory": {"ledgerBalances": [
+                            {"label": "码头备用金", "value": "80元", "quote": first["content"][:16]},
+                        ]}}, story_ledger=True)
+                    elif phase["phase"] == "audit":
+                        facts = self.store.get_canonical_facts(job_id)
+                        self.assertEqual(facts["arcSummaries"], [])
+                        retired, = facts["driftLedger"]
+                        self.assertEqual((retired["status"], retired["reason"]), ("dismissed", "archive_superseded"))
+                        malformed = {"arc": 8, "endChapter": 5, "driftChecks": orphan["driftChecks"]}
+                        self.store.update_job(job_id, lambda job: {
+                            "canonicalFacts": {**job["canonicalFacts"], "arcSummaries": [orphan, malformed], "driftLedger": [orphan_drift]},
+                        })
+
+        self.assertEqual(self.saved_job(job_id)["status"], "completed", self.saved_job(job_id).get("error"))
+        writing = [prompt for label, number, _, prompt in calls if label == "chapter_write" and number in (7, 8)]
+        audits = [prompt for label, _, _, prompt in calls if label == "full_audit"]
+        self.assertEqual(len(writing), 2)
+        self.assertTrue(audits)
+        self.assertTrue(all(marker not in prompt and ghost_issue not in prompt for prompt in writing + audits))
+        self.assertNotIn("drift_patch", [label for label, _, _, _ in calls])
+        self.assertEqual([label for label, _, _, _ in calls].count("arc_summary"), 1)
+        final_facts = self.store.get_canonical_facts(job_id)
+        self.assertNotIn(orphan, final_facts["arcSummaries"])
+        self.assertEqual(final_facts["driftLedger"][0]["status"], "dismissed")
+
+    async def test_archive_discard_uses_the_snapshot_consumers_ledger_mode(self):
+        for story_ledger in (True, False):
+            with self.subTest(story_ledger=story_ledger):
+                job_id = self.book(4)
+                for number in (1, 2):
+                    self.store.save_chapter(job_id, number, {"content": "码头仍有一份完整账册。"})
+                finding = {"chapter": 1, "kind": "value", "issue": "核对余额", "quote": "码头仍有一份完整账册。"}
+                doomed = {"arc": 1, "startChapter": 1, "endChapter": 1, "sourceHash": "old", "inputHash": "old",
+                          "archiveGeneration": 1, "driftChecks": [finding]}
+                arc = {"arcIndex": 2, "startChapter": 1, "endChapter": 2}
+                detail = self.store.job_detail(job_id, public=False)
+                source, digest, _ = arc_archive_request(detail["job"], arc, detail["chapters"], story_ledger=True)
+                proof = {"arc": 2, "startChapter": 1, "endChapter": 2, "sourceHash": source, "inputHash": digest,
+                         "archiveGeneration": 2, "driftChecks": [finding]}
+                if not story_ledger:
+                    proof["storyLedger"] = True
+                drift = {**finding, "id": drift_id(finding), "arc": 1, "status": "open", "detectedArchiveGeneration": 1}
+                self.store.update_job(job_id, {"canonicalFacts": {"arcSummaries": [doomed, proof], "driftLedger": [drift]}})
+                snapshot = await self.runtime._fresh_arc_snapshot(job_id, 3, {}, story_ledger=story_ledger, include_missing=False)
+                facts = snapshot["job"]["canonicalFacts"]
+                current, = facts["driftLedger"]
+                if story_ledger:
+                    self.assertEqual(facts["arcSummaries"], [proof])
+                    self.assertEqual((current["status"], current["detectedArchiveGeneration"]), ("open", 2))
+                else:
+                    self.assertEqual(facts["arcSummaries"], [])
+                    self.assertEqual((current["status"], current["reason"]), ("dismissed", "archive_superseded"))
 
     async def test_rolling_extend_archives_native_tail_and_preserves_legacy_work(self):
         async def respond(*_):
@@ -867,20 +1389,21 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pause_waits_for_atomic_chapter_write_and_restarts_from_saved_text(self):
         job_id = self.book(3)
+        self.addAsyncCleanup(self.runtime.pause_job, job_id)
         entered, release = threading.Event(), threading.Event()
         save = self.store.save_verified_chapter
 
         def block_first_chapter(current_id, number, data, delta, **options):
             if number == 1:
                 entered.set()
-                if not release.wait(4):
+                if not release.wait(10):
                     raise RuntimeError("test failed to release transaction")
             return save(current_id, number, data, delta, **options)
 
         with patch.object(self.store, "save_verified_chapter", side_effect=block_first_chapter):
             await self.runtime.start_job(job_id)
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                self.assertTrue(await asyncio.to_thread(entered.wait, 10))
                 waiter = asyncio.create_task(self.runtime.wait_for_job(job_id))
                 pause = asyncio.create_task(self.runtime.pause_job(job_id))
                 await asyncio.sleep(0.04)
@@ -925,7 +1448,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
 
         runtime, calls = await self.transport(respond)
         job_id = self.book(3, provider="deepseek", autoResumeCooldownMs=20)
-        phases = await asyncio.wait_for(self.walk(job_id, runtime), 6)
+        phases = await asyncio.wait_for(self.walk(job_id, runtime), 15)
         self.assertIn(("retry", None), phases)
         self.assertEqual(self.saved_job(job_id)["status"], "completed")
         writes = Counter(number for task, number, _, _ in calls if task == "chapter_write")

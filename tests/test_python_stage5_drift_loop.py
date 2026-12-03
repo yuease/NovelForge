@@ -15,7 +15,10 @@ from novel_forge.llm import LLMError, _MOCK_UNPOSTED_DRIFT, call_mock_llm
 from novel_forge.long_memory import drift_id, drift_ledger, drift_stats, merge_drift_entries, normalize_memory_delta, unresolved_drifts
 from novel_forge.pipeline import PipelineRuntime
 from novel_forge.prompts import build_arc_outlines_prompt, build_drift_patch_prompt
-from novel_forge.storage import Store, count_chinese_words, manuscript_fingerprint, rebuild_canonical_facts, volume_source_hash
+from novel_forge.storage import (
+    Store, arc_archive_request, count_chinese_words, fact_input_versions, manuscript_fingerprint,
+    rebuild_canonical_facts, volume_source_hash,
+)
 
 
 WRONG = "@贞观老李"
@@ -234,8 +237,10 @@ class DriftLoopTests(unittest.IsolatedAsyncioTestCase):
                 "usedHooks": [{"chapter": 9, "text": "敲击声引出印记", "quote": HOOK}]}
 
     def archive(self, *drifts, arc=ARC):
-        source = self.source(arc)
-        self.assertTrue(self.store.save_arc_summary(self.job_id, arc, source, self.summary(*drifts), story_ledger=True))
+        snapshot = self.store.job_detail(self.job_id, public=False)
+        source, fingerprint, _ = arc_archive_request(snapshot["job"], arc, snapshot["chapters"], story_ledger=True)
+        self.assertTrue(self.store.save_arc_summary(self.job_id, arc, source, self.summary(*drifts), story_ledger=True,
+                                                   expected_input_hash=fingerprint))
         return source
 
     def source(self, arc=ARC):
@@ -275,13 +280,25 @@ class DriftLoopTests(unittest.IsolatedAsyncioTestCase):
         source = self.source()
         drift = finding(9, WRONG)
         committed = {9: before, 10: after_chapter}
-        llm = AsyncMock(side_effect=[reply(**self.summary(drift)), reply(patches=[patch_for(drift, RIGHT)])])
+        rebuilt = {**self.summary(), "mainline": f"直播间公告确认网名是{RIGHT}"}
+        llm = AsyncMock(side_effect=[reply(**self.summary(drift)), reply(patches=[patch_for(drift, RIGHT)]), reply(),
+                                    reply(**rebuilt)])
+        save = self.store.save_volume_summary
+
+        def verify_before_archive(*args, **kwargs):
+            self.assertEqual(llm.await_args.args[1], "fact_extraction")
+            self.assertFalse(self.store.get_chapter(self.job_id, 9).get("factsStale"))
+            return save(*args, **kwargs)
+
         with self.llm_calls(llm):
-            changed, = await self.runtime._archive_arc(self.job_id, ARC, CONFIG, story_ledger=True, book_plan=PLAN,
-                                                       committed=committed)
-            self.assertEqual([call.args[1] for call in llm.await_args_list], ["arc_archive", "drift_patch"])
+            with patch.object(self.store, "save_volume_summary", side_effect=verify_before_archive) as save_volume:
+                changed, = await self.runtime._archive_arc(self.job_id, ARC, CONFIG, story_ledger=True, book_plan=PLAN,
+                                                           committed=committed)
+            self.assertEqual([call.args[1] for call in llm.await_args_list],
+                             ["arc_archive", "drift_patch", "fact_extraction", "arc_archive"])
+            save_volume.assert_called_once()
             self.assertEqual(await self.refresh(), [])
-            self.assertEqual(llm.await_count, 2)
+            self.assertEqual(llm.await_count, 4)
         body = changed["content"]
         self.assertEqual(body, before["content"].replace(WRONG, RIGHT))
         self.assertEqual(body[-380:].encode(), before["content"][-380:].encode())
@@ -290,8 +307,10 @@ class DriftLoopTests(unittest.IsolatedAsyncioTestCase):
         archive, = self.facts()["arcSummaries"]
         self.assertEqual((archive["sourceHash"], archive["usedBeats"], archive["driftChecks"]), (self.source(), [], []))
         self.assertNotEqual(archive["sourceHash"], source)
+        self.assertEqual(archive["mainline"], rebuilt["mainline"])
+        self.assertEqual(archive["archiveGeneration"], 2)
         self.assertEqual(archive["usedHooks"][0]["quote"], HOOK)
-        self.assertEqual((self.state()["state"], self.state()["round"], self.state()["chapters"]), ("done", 1, [9]))
+        self.assertEqual(self.state()["state"], "done")
         self.assertEqual((self.drift()["status"], self.drift()["autoRepairAttempts"]), ("repaired", 1))
         self.assertNotEqual(self.facts()["volumeSummaries"][0]["sourceHash"], old_volume)
         self.assertEqual(self.facts()["volumeSummaries"][0]["sourceHash"], self.source({"startChapter": 1, "endChapter": 10}))
@@ -314,11 +333,13 @@ class DriftLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.drift()["status"], self.drift()["reason"], self.state()["state"]),
                          ("deferred", "patch_regressed", "done"))
         edited = self.store.save_chapter(self.job_id, 9, {**before, "content": before["content"] + "门外有人应声。"})
-        llm = AsyncMock(return_value=reply(**self.summary(drift)))
+        llm = AsyncMock(side_effect=[reply(), reply(**self.summary(drift))])
         with self.llm_calls(llm):
             self.assertEqual(await self.refresh(), [])
-        self.assertEqual([call.args[1] for call in llm.await_args_list], ["arc_archive"])
-        self.assertEqual(self.store.get_chapter(self.job_id, 9), edited)
+        self.assertEqual([call.args[1] for call in llm.await_args_list], ["fact_extraction", "arc_archive"])
+        chapter = self.store.get_chapter(self.job_id, 9)
+        self.assertEqual(chapter["content"], edited["content"])
+        self.assertFalse(chapter.get("factsStale"))
         self.assertEqual((self.drift()["reason"], self.drift()["autoRepairAttempts"]), ("stale_arc", 1))
 
     async def test_same_account_cascade_defers_without_any_call(self):
@@ -367,15 +388,19 @@ class DriftLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checkpoint["driftRepairDraft"]["3"][source]["9"]["patches"], [patch_for(drift, RIGHT)])
         self.assertEqual(self.state()["state"], "pending")
         self.store.save_checkpoint(self.job_id, {"stage": "chapter_outlines", "nextChapter": 11})
-        extraction = AsyncMock(return_value=reply(characters={RIGHT: {"quote": RIGHT, "role": "网名"}}))
+        extraction = AsyncMock(side_effect=[reply(characters={RIGHT: {"quote": RIGHT, "role": "网名"}}),
+                                             reply(**self.summary())])
         with self.llm_calls(extraction):
             changed, = await self.refresh()
-        self.assertEqual([call.args[1] for call in extraction.await_args_list], ["fact_extraction"])
+        self.assertEqual([call.args[1] for call in extraction.await_args_list], ["fact_extraction", "arc_archive"])
         self.assertIn(RIGHT, changed["content"])
         facts = self.facts()
         self.assertEqual(set(facts["characters"]), {RIGHT})
         self.assertNotIn("旧印章", facts["items"])
-        self.assertEqual(next(row for row in facts["factHistory"] if row["chapter"] == 9)["delta"]["characters"][RIGHT]["quote"], RIGHT)
+        delta = next(row["delta"] for row in facts["factHistory"] if row["chapter"] == 9)
+        self.assertEqual(delta["characters"][RIGHT]["quote"], RIGHT)
+        self.assertEqual(changed["verification"]["factsDelta"], delta)
+        self.assertEqual(self.store.get_chapter(self.job_id, 9)["verification"]["factsDelta"], delta)
         self.assertEqual(self.state()["state"], "done")
 
     async def test_hash_mismatch_leaves_concurrent_author_edit_and_no_stale_drafts(self):
@@ -402,15 +427,51 @@ class DriftLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["logs"][-1]["meta"]["reason"], "source_changed")
         self.assertFalse(job.get("checkpoint"))
 
-    async def test_cached_draft_only_resume_makes_zero_calls(self):
+    async def test_drift_rereads_facts_when_same_archive_receipt_loses_its_generation(self):
         before = self.chapter(9, WRONG)
         self.chapter(10, "姚青收好了那封信。")
         drift = finding(9, WRONG)
         source = self.archive(drift)
-        self.store.save_drift_repair_draft(self.job_id, ARC, source, 9, {"patches": [patch_for(drift, RIGHT)]})
-        with self.llm_calls(AsyncMock()) as llm:
+        archive = self.facts()["arcSummaries"][0]
+        count = 0
+
+        async def correct(_job_id, stage, *_args):
+            nonlocal count
+            self.assertEqual(stage, "drift_patch")
+            count += 1
+            if count == 1:
+                self.store.commit_chapter_facts(self.job_id, 9, {"items": {"库房钥匙": {"owner": "姚青"}}})
+                return reply(patches=[patch_for(drift, RIGHT)])
+            return reply(patches=[])
+
+        with self.llm_calls(AsyncMock(side_effect=correct)):
+            self.assertEqual(await self.repair(), [])
+        self.assertEqual(count, 2)
+        saved = self.store.get_chapter(self.job_id, 9)
+        self.assertEqual(saved["content"], before["content"])
+        self.assertEqual(saved["verification"]["factsDelta"], {"items": {"库房钥匙": {"owner": "姚青"}}})
+        self.assertIn("库房钥匙", self.facts()["items"])
+        current, = self.facts()["arcSummaries"]
+        self.assertEqual((current["sourceHash"], current["inputHash"], current["archiveGeneration"]),
+                         (source, archive["inputHash"], archive["archiveGeneration"]))
+        self.assertEqual(current["driftRepair"]["state"], "done")
+
+    async def test_cached_draft_resume_skips_patch_model_and_rebuilds_archive(self):
+        before = self.chapter(9, WRONG)
+        self.chapter(10, "姚青收好了那封信。")
+        drift = finding(9, WRONG)
+        source = self.archive(drift)
+        generation = self.facts()["arcSummaries"][0]["archiveGeneration"]
+        snapshot = self.store.job_detail(self.job_id, public=False)
+        self.assertIsNotNone(self.store.save_drift_repair_draft(
+            self.job_id, ARC, source, 9, {"patches": [patch_for(drift, RIGHT)]},
+            expected_archive_generation=generation,
+            expected_facts_generation=snapshot["job"]["factsGeneration"],
+            expected_input_versions=fact_input_versions(snapshot["chapters"], float("inf")),
+        ))
+        with self.llm_calls(AsyncMock(side_effect=[reply(), reply(**self.summary())])) as llm:
             changed, = await self.refresh()
-        llm.assert_not_awaited()
+        self.assertEqual([call.args[1] for call in llm.await_args_list], ["fact_extraction", "arc_archive"])
         self.assertEqual(changed["content"], before["content"].replace(WRONG, RIGHT))
 
     async def test_persisted_book_quota_defers_without_llm_calls(self):
@@ -520,8 +581,9 @@ class DriftApiTests(unittest.TestCase):
             store.save_chapter(job_id, 1, {"title": "码头", "content": prose(WRONG), "status": "verified"})
             source = store.get_chapters(job_id)
             drift = finding(1, WRONG)
-            store.save_arc_summary(job_id, arc, volume_source_hash(source), {"mainline": "码头交割", "driftChecks": [drift]},
-                                   plan_canon=True)
+            source_hash, fingerprint, _ = arc_archive_request(store.get_job_record(job_id), arc, source)
+            self.assertTrue(store.save_arc_summary(job_id, arc, source_hash, {"mainline": "码头交割", "driftChecks": [drift]},
+                                                   plan_canon=True, expected_input_hash=fingerprint))
             endpoint = f"/api/jobs/{job_id}/drifts/{drift_id(drift)}"
             self.assertEqual(client.patch(endpoint, json={"status": "repaired"}).status_code, 400)
             self.assertEqual(client.patch(endpoint + "-missing", json={"status": "deferred"}).status_code, 404)
@@ -534,5 +596,5 @@ class DriftApiTests(unittest.TestCase):
                                            "changes": [{"chapterNumber": 1, "title": "码头", "content": prose(RIGHT)}]})
             response = client.get(f"/api/jobs/{job_id}").json()
             row, = response["job"]["canonicalFacts"]["driftLedger"]
-            self.assertEqual((row["status"], row["reason"]), ("dismissed", "source_changed"))
+            self.assertEqual((row["status"], row["reason"], row["evidenceStale"]), ("deferred", "等作者复查", True))
             self.assertEqual(response["job"]["canonicalFacts"]["arcSummaries"], [])

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from novel_forge.llm import STORY_LEDGER_MARKER, call_mock_llm
 from novel_forge.long_memory import normalize_arc_summary
-from novel_forge.storage import Store, volume_source_hash
+from novel_forge.storage import Store, arc_archive_request
 from novel_forge.text_evidence import locate_quote, normalize_quote
 
 
@@ -56,18 +56,35 @@ class ArcDriftNormalizationTests(unittest.TestCase):
         for chapter in CHAPTERS:
             store.save_chapter(job_id, chapter["chapterNumber"], {"content": chapter["content"], "status": "verified"})
 
-        before = volume_source_hash(store.get_chapters(job_id))
+        def inputs(*, ledger):
+            snapshot = store.job_detail(job_id, public=False)
+            source, fingerprint, _ = arc_archive_request(snapshot["job"], arc, snapshot["chapters"], story_ledger=ledger)
+            return source, {"story_ledger": ledger, "expected_input_hash": fingerprint}
+
+        before, prior_inputs = inputs(ledger=False)
         summary = {"mainline": "核对台账", "driftChecks": [drift(1, FIRST_CHAPTER), drift(2, "伪造原句")]}
-        self.assertTrue(store.save_arc_summary(job_id, arc, before, summary))
-        self.assertTrue(store.save_arc_summary(job_id, arc, before, summary, story_ledger=True))
+        self.assertTrue(store.save_arc_summary(job_id, arc, before, summary, **prior_inputs))
         old_arc, = store.get_canonical_facts(job_id)["arcSummaries"]
         self.assertNotIn("driftChecks", old_arc)
+        _, ledger_inputs = inputs(ledger=True)
+        self.assertTrue(store.save_arc_summary(job_id, arc, before, summary, **ledger_inputs))
+        ledger_arc, = store.get_canonical_facts(job_id)["arcSummaries"]
+        self.assertGreater(ledger_arc["archiveGeneration"], old_arc["archiveGeneration"])
+        self.assertNotEqual(ledger_arc["inputHash"], old_arc["inputHash"])
+        self.assertEqual(ledger_arc["driftChecks"], summary["driftChecks"][:1])
 
         store.save_chapter(job_id, 2, {"content": "改写后的真正正文。", "status": "verified"})
-        self.assertFalse(store.save_arc_summary(job_id, arc, before, summary, story_ledger=True))
+        self.assertFalse(store.save_arc_summary(job_id, arc, before, summary, **ledger_inputs))
         self.assertEqual(store.get_canonical_facts(job_id)["arcSummaries"], [])
-        after = volume_source_hash(store.get_chapters(job_id))
-        self.assertTrue(store.save_arc_summary(job_id, arc, after, summary, story_ledger=True))
+        after, new_inputs = inputs(ledger=True)
+        self.assertFalse(store.save_arc_summary(job_id, arc, after, summary, **new_inputs))
+        context = store.chapter_review_context(job_id, 2)
+        self.assertIsNotNone(store.rebuild_chapter_facts(
+            job_id, context["chapter"], {}, long_memory=False, story_ledger=True,
+            expected_facts_generation=context["factsGeneration"], expected_input_versions=context["inputVersions"],
+        ))
+        after, new_inputs = inputs(ledger=True)
+        self.assertTrue(store.save_arc_summary(job_id, arc, after, summary, **new_inputs))
         new_arc, = store.get_canonical_facts(job_id)["arcSummaries"]
         self.assertEqual(new_arc["sourceHash"], after)
         self.assertEqual(new_arc["driftChecks"], summary["driftChecks"][:1])

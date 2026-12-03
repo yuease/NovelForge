@@ -4,6 +4,9 @@ import asyncio
 import logging
 import os
 import re
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
@@ -14,10 +17,35 @@ from .revision_checks import (
     COMMON_PHRASES, PRIORITIES, RevisionContentError, audited_evidence, chapter_number,
     compact_json, fingerprint, model_object, phrase_counts, required_list, risk, string,
 )
-from .revision_store import RevisionStore, timestamp
+from .revision_store import RevisionBusinessConflict, RevisionStore, timestamp
+from .storage import FileLockBusy
 from .workflow import WorkerError
 
 log = logging.getLogger(__name__)
+_run_owner = ContextVar("revision_run_owner", default=None)
+_book_operation = ContextVar("revision_book_operation", default=None)
+
+
+@dataclass(frozen=True)
+class RunOwner:
+    run: str
+    owner_id: str
+    epoch: int
+
+    def expected(self):
+        return {"status": "running", "ownerId": self.owner_id, "ownerEpoch": self.epoch}
+
+
+class RevisionOwnershipLost(RuntimeError):
+    pass
+
+
+@dataclass
+class BookOperation:
+    runtime: object
+    job_id: str
+    lease: ExitStack
+    transferred: bool = False
 
 
 def revision_fallback_enabled():
@@ -109,6 +137,8 @@ class RevisionRuntime:
         self.manuscripts = manuscript_store
         self.worker = worker
         self.tasks = {}
+        self.owners = {}
+        self.owner_id = uuid4().hex
         self.pausing = set()
         self.lock = asyncio.Lock()
         self.model_slots = asyncio.Semaphore(4)
@@ -122,9 +152,43 @@ class RevisionRuntime:
         return record
 
     def other_run_active(self, job_id, run=None):
-        return self.store.has_other_running(job_id, run or "") or any(
-            self.store.get(active)["jobId"] == job_id for active in self.tasks if active != run
-        )
+        return self.store.has_other_running(job_id, run or "")
+
+    @contextmanager
+    def book_operation(self, job_id):
+        lease = ExitStack()
+        try:
+            lease.enter_context(self.store.book_lock(job_id))
+        except FileLockBusy:
+            raise WorkerError("此作品的修订任务正在另一处运行。", 409, "REVISION_OWNER_CONFLICT") from None
+        operation = BookOperation(self, job_id, lease)
+        context = _book_operation.set(operation)
+        try:
+            yield
+        finally:
+            _book_operation.reset(context)
+            if not operation.transferred:
+                lease.close()
+
+    def in_book_operation(self, job_id):
+        operation = _book_operation.get()
+        return operation is not None and operation.runtime is self and operation.job_id == job_id and not operation.transferred
+
+    def run_expected(self, run, expected=None):
+        owner = _run_owner.get()
+        if owner is None:
+            return expected
+        if owner.run != run or owner.owner_id != self.owner_id:
+            raise RevisionOwnershipLost
+        fence = owner.expected()
+        if any(expected[key] != value for key, value in fence.items() if expected and key in expected):
+            raise RevisionBusinessConflict("当前写入与任务的运行归属预期冲突。")
+        return {**(expected or {}), **fence}
+
+    def write_running(self, run, *, products=(), **patch):
+        expected = self.run_expected(run)
+        if not self.store.commit_revision(run, expected=expected, products=products, **patch):
+            raise RevisionOwnershipLost
 
     def check_pause(self, run_id):
         if run_id in self.pausing:
@@ -147,53 +211,57 @@ class RevisionRuntime:
 
     def phase(self, run, phase, total):
         self.check_pause(run)
-        self.store.update(run, stage=phase.split("-")[0], total=total, done=self.store.count(run, phase))
+        self.write_running(run, stage=phase.split("-")[0], total=total, done=self.store.count(run, phase))
 
 
     async def start(self, job_id, options):
         async with self.lock:
-            previous = self.store.latest(job_id)
-            if self.other_run_active(job_id) or (previous and previous.get("workflowVersion") == 2
-                                                 and previous["status"] in ("paused", "error", "waiting_author", "waiting_source")):
-                raise WorkerError("此作品已有修订断点，请继续现有任务或放弃本轮。", 409, "REVISION_IN_PROGRESS")
-            current = await asyncio.to_thread(self.manuscripts.job_detail, job_id)
-            if not current:
-                raise WorkerError("找不到作品。", 404, "JOB_NOT_FOUND")
-            job, rows = current["job"], current["chapters"]
-            report = job.get("evaluationReport")
-            if not report:
-                raise WorkerError("请先完成这版正文的作品评估。", 409, "REVISION_NO_EVALUATION")
-            if not rows or [row.get("chapterNumber") for row in rows] != list(range(1, len(rows) + 1)):
-                raise WorkerError("章节编号需要完整连续。", 409, "REVISION_CHAPTERS")
-            chapters = [{key: row[key] for key in ("chapterNumber", "title", "content")} for row in rows]
-            source = await self.worker.request("revision-source", jobId=job_id)
-            version = fingerprint(chapters)
-            self.require_revision_source_ready(source)
-            if (not source["reportMatches"] or source["version"] != version
-                    or source.get("evaluatedAt") != report.get("evaluatedAt")):
-                raise WorkerError("评估与当前正文版本不一致，请先重新评估。", 409, "REVISION_SOURCE_CHANGED")
-            size, concurrency = options.get("volumeSize", 20), options.get("concurrency", 3)
-            if type(size) is not int or not 5 <= size <= 40 or type(concurrency) is not int or not 1 <= concurrency <= 4:
-                raise WorkerError("每卷须为 5–40 章，并行数须为 1–4。", 400, "REVISION_SETTINGS")
-            config = job.get("llmConfig") or {}
-            editor = self.model_selection(options.get("editor"), config)
-            verifier = self.model_selection(options.get("verifier"), editor)
-            if (editor["provider"] == "mock") != (verifier["provider"] == "mock"):
-                raise WorkerError("请选择两套真实模型，或同时使用 Mock 演示。", 400, "REVISION_SETTINGS")
-            run = uuid4().hex
-            self.store.create(run, job_id, {
-                "title": job["title"], "genre": job.get("genre"), "pov": job.get("pov"),
-                "styleGuide": job.get("styleGuide"), "chapters": chapters, "report": report,
-            }, {
-                "stage": "prepare", "total": 1, "done": 0, "sourceVersion": version,
-                "workflowVersion": 2,
-                "evaluationAt": report["evaluatedAt"], "volumeSize": size, "concurrency": concurrency,
-                "chapterCount": len(chapters), "volumes": [], "changedCount": 0, "blockingCount": 0,
-                "editor": editor, "verifier": verifier, "createdAt": timestamp(),
-                "isMock": editor["provider"] == "mock",
-            })
-            self.schedule(run)
-            return self.store.get(run)
+            with self.book_operation(job_id):
+                return await self._start(job_id, options)
+
+    async def _start(self, job_id, options):
+        previous = self.store.latest(job_id)
+        if self.other_run_active(job_id) or (previous and previous.get("workflowVersion") == 2
+                                             and previous["status"] in ("paused", "error", "waiting_author", "waiting_source")):
+            raise WorkerError("此作品已有修订断点，请继续现有任务或放弃本轮。", 409, "REVISION_IN_PROGRESS")
+        current = await asyncio.to_thread(self.manuscripts.job_detail, job_id)
+        if not current:
+            raise WorkerError("找不到作品。", 404, "JOB_NOT_FOUND")
+        job, rows = current["job"], current["chapters"]
+        report = job.get("evaluationReport")
+        if not report:
+            raise WorkerError("请先完成这版正文的作品评估。", 409, "REVISION_NO_EVALUATION")
+        if not rows or [row.get("chapterNumber") for row in rows] != list(range(1, len(rows) + 1)):
+            raise WorkerError("章节编号需要完整连续。", 409, "REVISION_CHAPTERS")
+        chapters = [{key: row[key] for key in ("chapterNumber", "title", "content")} for row in rows]
+        source = await self.worker.request("revision-source", jobId=job_id)
+        version = fingerprint(chapters)
+        self.require_revision_source_ready(source)
+        if (not source["reportMatches"] or source["version"] != version
+                or source.get("evaluatedAt") != report.get("evaluatedAt")):
+            raise WorkerError("评估与当前正文版本不一致，请先重新评估。", 409, "REVISION_SOURCE_CHANGED")
+        size, concurrency = options.get("volumeSize", 20), options.get("concurrency", 3)
+        if type(size) is not int or not 5 <= size <= 40 or type(concurrency) is not int or not 1 <= concurrency <= 4:
+            raise WorkerError("每卷须为 5–40 章，并行数须为 1–4。", 400, "REVISION_SETTINGS")
+        config = job.get("llmConfig") or {}
+        editor = self.model_selection(options.get("editor"), config)
+        verifier = self.model_selection(options.get("verifier"), editor)
+        if (editor["provider"] == "mock") != (verifier["provider"] == "mock"):
+            raise WorkerError("请选择两套真实模型，或同时使用 Mock 演示。", 400, "REVISION_SETTINGS")
+        run = uuid4().hex
+        self.store.create(run, job_id, {
+            "title": job["title"], "genre": job.get("genre"), "pov": job.get("pov"),
+            "styleGuide": job.get("styleGuide"), "chapters": chapters, "report": report,
+        }, {
+            "stage": "prepare", "total": 1, "done": 0, "sourceVersion": version,
+            "workflowVersion": 2,
+            "evaluationAt": report["evaluatedAt"], "volumeSize": size, "concurrency": concurrency,
+            "chapterCount": len(chapters), "volumes": [], "changedCount": 0, "blockingCount": 0,
+            "editor": editor, "verifier": verifier, "createdAt": timestamp(),
+            "isMock": editor["provider"] == "mock",
+        })
+        self.schedule(run)
+        return self.store.get(run)
 
     @staticmethod
     def model_selection(value, defaults):
@@ -207,21 +275,61 @@ class RevisionRuntime:
         return {"provider": provider, "model": model, "useSavedConnection": value.get("useSavedConnection") is True}
 
     def schedule(self, run, *, recovery=None, **settings):
-        self.pausing.discard(run)
-        self.store.update(run, "running", error=None, pauseRequested=False, recovery=recovery, **settings)
-        self.tasks[run] = asyncio.create_task(self.execute(run))
+        record = self.store.get(run)
+        job_id = record["jobId"]
+        if not self.in_book_operation(job_id):
+            with self.book_operation(job_id):
+                return self.schedule(run, recovery=recovery, **settings)
+        if run in self.tasks:
+            raise WorkerError("修订任务仍在退出，请稍后重试。", 409, "REVISION_OWNER_CONFLICT")
+        operation = _book_operation.get()
+        owner_id, epoch = self.store.claim_run(
+            run, expected_status=record["status"], expected_epoch=record["ownerEpoch"], owner_id=self.owner_id,
+            error=None, errorCode=None, pauseRequested=False, recovery=recovery, **settings,
+        )
+        owner = RunOwner(run, owner_id, epoch)
+        task = asyncio.create_task(self.execute(run, owner))
+        operation.transferred = True
+        self.owners[run] = (owner, operation.lease)
+        self.tasks[run] = task
+        task.add_done_callback(lambda completed: self._finish_task(owner, completed))
 
-    async def execute(self, run):
+    def _finish_task(self, owner, task):
+        run = owner.run
+        active = self.owners.get(run)
+        if active is None or active[0] != owner or self.tasks.get(run) is not task:
+            return
         try:
-            await self.invoke(run)
-        except asyncio.CancelledError:
-            self.store.update(run, "paused", pauseRequested=False)
-        except Exception as exc:
-            if run in self.pausing:
-                self.store.update(run, "paused", pauseRequested=False)
-            else:
+            if task.cancelled():
+                # A task cancelled before its first step never enters execute().
+                self.store.commit_revision(run, expected=owner.expected(), status="paused", pauseRequested=False)
+        finally:
+            self.pausing.discard(run)
+            del self.tasks[run]
+            del self.owners[run]
+            active[1].close()
+
+    async def execute(self, run, owner):
+        context = _run_owner.set(owner)
+        try:
+            try:
+                await self.invoke(run)
+                # Graph terminal nodes publish their status. An early return still
+                # releases a durable, resumable checkpoint if this token owns it.
+                self.store.commit_revision(run, expected=owner.expected(), status="paused", pauseRequested=False)
+            except asyncio.CancelledError:
+                self.write_running(run, status="paused", pauseRequested=False)
+            except RevisionOwnershipLost:
+                raise
+            except Exception as exc:
+                if run in self.pausing:
+                    self.write_running(run, status="paused", pauseRequested=False)
+                    return
                 status = None
-                if isinstance(exc, RevisionContentError):
+                if isinstance(exc, RevisionBusinessConflict):
+                    message = diagnostic = str(exc)
+                    code, status = "REVISION_STATE_CONFLICT", 409
+                elif isinstance(exc, RevisionContentError):
                     message = diagnostic = str(exc)[:600]
                     code = "REVISION_VALIDATION"
                 elif isinstance(exc, WorkerError):
@@ -233,12 +341,13 @@ class RevisionRuntime:
                     code = "REVISION_INTERNAL"
                 details = exc.details if isinstance(exc, RevisionContentError) else None
                 job_id = self.store.record_failure(run, message, diagnostic, code=code, http_status=status,
-                                                   details=details)
-                if self.on_failure:
+                                                   details=details, expected=self.run_expected(run))
+                if job_id is not None and self.on_failure:
                     self.on_failure(job_id)
+        except RevisionOwnershipLost:
+            pass
         finally:
-            self.pausing.discard(run)
-            self.tasks.pop(run, None)
+            _run_owner.reset(context)
 
 
     @staticmethod
@@ -256,22 +365,23 @@ class RevisionRuntime:
 
     async def recover_failure(self, job_id, run, event, slot, advice):
         async with self.lock:
-            record = self.require(job_id, run)
-            latest = self.store.latest(job_id)
-            current_event = (record.get("updatedAt") == event["occurredAt"]
-                             if slot == "legacy" else record.get("failureEvent") == slot)
-            if (not latest or latest["id"] != run or record["status"] != "error" or run in self.tasks
-                    or self.other_run_active(job_id, run)
-                    or record["stage"] != event["stage"] or not current_event):
-                raise WorkerError("修订状态已变化，请查看最新进度。", 409, "REVISION_STATE")
-            if record.get("recovery"):
-                raise WorkerError("工作台已尝试恢复本次断点，请先查看新的报错。", 409, "REVISION_RECOVERY_LIMIT")
-            target = self.recovery_target(event, slot)
-            if record.get("workflowVersion") != 2 or record.get("isMock") or not target or not advice:
-                raise WorkerError("这个断点需要先确认处理方式。", 409, "REVISION_RECOVERY_UNSUPPORTED")
-            await self.assert_current(job_id, record)
-            self.schedule(run, recovery={"event": slot, "stage": event["stage"], "advice": advice,
-                                         "modelCall": target})
+            with self.book_operation(job_id):
+                record = self.require(job_id, run)
+                latest = self.store.latest(job_id)
+                current_event = (record.get("updatedAt") == event["occurredAt"]
+                                 if slot == "legacy" else record.get("failureEvent") == slot)
+                if (not latest or latest["id"] != run or record["status"] != "error" or run in self.tasks
+                        or self.other_run_active(job_id, run)
+                        or record["stage"] != event["stage"] or not current_event):
+                    raise WorkerError("修订状态已变化，请查看最新进度。", 409, "REVISION_STATE")
+                if record.get("recovery"):
+                    raise WorkerError("工作台已尝试恢复本次断点，请先查看新的报错。", 409, "REVISION_RECOVERY_LIMIT")
+                target = self.recovery_target(event, slot)
+                if record.get("workflowVersion") != 2 or record.get("isMock") or not target or not advice:
+                    raise WorkerError("这个断点需要先确认处理方式。", 409, "REVISION_RECOVERY_UNSUPPORTED")
+                await self.assert_current(job_id, record)
+                self.schedule(run, recovery={"event": slot, "stage": event["stage"], "advice": advice,
+                                             "modelCall": target})
 
     @staticmethod
     def recovery_target(event, slot):
@@ -285,59 +395,67 @@ class RevisionRuntime:
 
     async def action(self, job_id, run, action, payload, *, editor_guard=None):
         async with self.lock:
-            record = self.require(job_id, run)
-            if record.get("workflowVersion", 1) == 1:
-                raise WorkerError("v1 修订已下线。请新建 v2 修订，旧稿件可在历史记录下载。", 410, "REVISION_V1_RETIRED")
-            if editor_guard is not None:
-                turn, ledger = record.get("candidateTurn"), record.get("ledgerVersion")
-                candidate = self.load(run, "v2-result", turn) if turn is not None else None
-                latest = self.store.latest(job_id)
-                if (action != "repair" or not latest or latest["id"] != run
-                        or record.get("work", {}).get("turn") != turn
-                        or not candidate or editor_guard != {
-                            "turn": turn, "ledger": ledger, "hash": candidate.get("candidateHash"),
-                        } or candidate.get("ledgerVersion") != ledger):
-                    raise WorkerError("候选稿或全书口径已更新，请总编重新准备返修单。", 409, "EDITOR_PLAN")
-            if action in ("resume", "decide", "restore", "repair", "continue-round"):
-                latest = self.store.latest(job_id)
-                if latest["id"] != run or self.other_run_active(job_id, run):
-                    raise WorkerError("请先处理本书最新修订任务。", 409, "REVISION_STATE")
-            if await self.special_action(job_id, run, action, payload, record):
-                return self.store.get(run)
-            if action == "pause" and record["status"] == "paused":
-                return record
-            if action == "pause" and record["status"] == "running" and (task := self.tasks.get(run)):
+            if action == "pause" and editor_guard is None and (task := self.tasks.get(run)):
+                self.require(job_id, run)
+                owner, _ = self.owners[run]
+                if not self.store.commit_revision(run, expected=owner.expected(), pauseRequested=True):
+                    raise WorkerError("修订任务归属已变化。", 409, "REVISION_OWNER_CONFLICT")
                 self.pausing.add(run)
-                self.store.update(run, pauseRequested=True)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-                # A task cancelled before its first step never enters execute().
-                if self.tasks.pop(run, None) is not None:
-                    self.pausing.discard(run)
-                    self.store.update(run, "paused", pauseRequested=False)
-            elif action == "resume" and record["status"] in ("error", "paused") and run not in self.tasks:
-                await self.assert_current(job_id, record)
-                editor = self.model_selection(payload.get("editor"), record["editor"])
-                verifier = self.model_selection(payload.get("verifier"), record["verifier"])
-                if any((model["provider"] == "mock") != record["isMock"] for model in (editor, verifier)):
-                    raise WorkerError("继续修订需要沿用本轮的真实或模拟运行模式。", 400, "REVISION_SETTINGS")
-                recovery = record.get("recovery") or {}
-                self.schedule(run, editor=editor, verifier=verifier,
-                              recovery=recovery if recovery.get("stage") == record["stage"] else None)
-            elif action == "archive" and record["status"] in ("error", "paused", "ready", "needs_review") and run not in self.tasks:
-                self.store.update(run, "archived")
-            elif action == "apply":
-                await self.apply(job_id, run, record, payload)
-            else:
-                raise WorkerError("当前任务状态无法执行此操作。", 409, "REVISION_STATE")
+                self._finish_task(owner, task)
+                return self.store.get(run)
+            with self.book_operation(job_id):
+                return await self._action(job_id, run, action, payload, editor_guard)
+
+    async def _action(self, job_id, run, action, payload, editor_guard):
+        record = self.require(job_id, run)
+        if record.get("workflowVersion", 1) == 1:
+            raise WorkerError("v1 修订已下线。请新建 v2 修订，旧稿件可在历史记录下载。", 410, "REVISION_V1_RETIRED")
+        if editor_guard is not None:
+            turn, ledger = record.get("candidateTurn"), record.get("ledgerVersion")
+            candidate = self.load(run, "v2-result", turn) if turn is not None else None
+            latest = self.store.latest(job_id)
+            if (action != "repair" or not latest or latest["id"] != run
+                    or record.get("work", {}).get("turn") != turn
+                    or not candidate or editor_guard != {
+                        "turn": turn, "ledger": ledger, "hash": candidate.get("candidateHash"),
+                    } or candidate.get("ledgerVersion") != ledger):
+                raise WorkerError("候选稿或全书口径已更新，请总编重新准备返修单。", 409, "EDITOR_PLAN")
+        if action in ("resume", "decide", "restore", "repair", "continue-round"):
+            latest = self.store.latest(job_id)
+            if latest["id"] != run or self.other_run_active(job_id, run):
+                raise WorkerError("请先处理本书最新修订任务。", 409, "REVISION_STATE")
+        if await self.special_action(job_id, run, action, payload, record):
             return self.store.get(run)
+        if action == "pause" and record["status"] == "paused":
+            return record
+        if action == "resume" and record["status"] in ("error", "paused") and run not in self.tasks:
+            await self.assert_current(job_id, record)
+            editor = self.model_selection(payload.get("editor"), record["editor"])
+            verifier = self.model_selection(payload.get("verifier"), record["verifier"])
+            if any((model["provider"] == "mock") != record["isMock"] for model in (editor, verifier)):
+                raise WorkerError("继续修订需要沿用本轮的真实或模拟运行模式。", 400, "REVISION_SETTINGS")
+            recovery = record.get("recovery") or {}
+            self.schedule(run, editor=editor, verifier=verifier,
+                          recovery=recovery if recovery.get("stage") == record["stage"] else None)
+        elif action == "archive" and record["status"] in ("error", "paused", "ready", "needs_review") and run not in self.tasks:
+            self.store.update(run, "archived", expected={"status": record["status"], "ownerEpoch": record["ownerEpoch"]})
+        elif action == "apply":
+            await self.apply(job_id, run, record, payload)
+        else:
+            raise WorkerError("当前任务状态无法执行此操作。", 409, "REVISION_STATE")
+        return self.store.get(run)
 
 
     async def close(self):
-        tasks = tuple(self.tasks.values())
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        async with self.lock:
+            active = [(self.owners[run][0], task) for run, task in self.tasks.items()]
+            for _, task in active:
+                task.cancel()
+            await asyncio.gather(*(task for _, task in active), return_exceptions=True)
+            for owner, task in active:
+                self._finish_task(owner, task)
 
 
     async def model_json(self, run, role, instructions, data, verify, max_tokens=DEFAULT_MAX_TOKENS, *,
@@ -458,7 +576,7 @@ class RevisionRuntime:
                             *context, elapsed, str(exc)[:600])
                 if draft_slot is not None and parsed is not None:
                     try:
-                        self.store.save(run, "ledger-draft", draft_slot, parsed)
+                        self.write_running(run, products=[("ledger-draft", draft_slot, parsed)])
                     except ValueError:
                         pass
                 correction = "\n上一份结果校验失败，请严格修正以下问题：" + str(exc)

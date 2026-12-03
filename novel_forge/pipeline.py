@@ -40,7 +40,6 @@ from .prompt_budget import (
 from .prompts import (
     STYLE_PRESETS,
     build_arc_outlines_prompt,
-    build_arc_summary_prompt,
     build_book_plan_prompt,
     build_chapter_outlines_prompt,
     build_chapter_write_prompt,
@@ -56,8 +55,10 @@ from .prompts import (
 from .providers import get_provider_definition, is_masked_api_key, same_endpoint_origin, thinking_capability
 from .rate_limits import humanize_wait, is_long_quota, positive_env_int, seconds_until
 from .storage import (
-    _archive_touches, _canonical_facts, _is_committed, arc_context_version, completion_chapters_valid,
-    count_chinese_words, public_job, replace_drift_fact_deltas, volume_source_hash,
+    _archive_touches, _canonical_facts, _is_committed, _rollback_facts, arc_archive_request, arc_context_version,
+    arc_summary_matches, completion_chapters_valid,
+    count_chinese_words, fact_input_versions, public_job, replace_drift_fact_deltas, valid_extracted_facts,
+    volume_source_hash,
 )
 from .text_evidence import locate_quote, normalize_quote
 from .thinking_policy import (
@@ -79,6 +80,7 @@ _TRANSIENT_ERRORS = {
 }
 _MANUAL_RESUME = {"QUOTA_EXCEEDED", "SIWC_USAGE_LIMIT", "QUOTA_SUSPECTED", "CIRCUIT_OPEN",
                   "AUDIT_SOURCE_CHANGED", "AUDIT_RESPONSE_INVALID", "FACT_EXTRACTION_INVALID", "OUTPUT_TRUNCATED",
+                  "FACTS_STALE", "FACTS_CONTEXT_CHANGED",
                   "OPENAI_RATE_LIMIT", "OUTLINE_PARSE_FAILED",
                   "ARC_SUMMARY_INVALID", "ARC_SOURCE_CHANGED", "CONTENT_BLOCKED", "BOOK_PLAN_INVALID", ARC_PROMPT_BUDGET_EXCEEDED}
 _COMEDY = re.compile(r"吐槽|搞笑|反差|打脸|震惊|直播|吃瓜|反转|嘴替|荒诞|尴尬|发疯")
@@ -800,9 +802,17 @@ class PipelineRuntime:
         await self._update(job_id, {"testScenario": updated})
         raise LLMError(f"Simulated interruption at stage {stage}", code="TIMEOUT", status=408, retryable=True)
 
-    async def _failed(self, job_id, stage, code, message, *, status="failed", retryable=True, fields=None, **error_fields):
+    async def _failed(self, job_id, stage, code, message, *, status="failed", retryable=True, fields=None,
+                      chapter_inputs=None, **error_fields):
         error = {"code": code, "message": message, "retryable": retryable, **error_fields}
-        await self._update(job_id, {"status": status, "stage": stage, "error": error, "autoRetryState": None, **(fields or {})})
+        patch = {"status": status, "stage": stage, "error": error, "autoRetryState": None, **(fields or {})}
+        if chapter_inputs is None:
+            await self._update(job_id, patch)
+        else:
+            number, generation, versions = chapter_inputs
+            if not await _write(self.store.record_chapter_rejection, job_id, number, patch,
+                                expected_facts_generation=generation, expected_input_versions=versions):
+                raise self._context_changed(number)
         await self._log(job_id, "error", stage, message, {"chapterNumber": error_fields["chapterNumber"]}
                         if error_fields.get("chapterNumber") else None)
         self._publish(job_id, "job:error", job=await self._job(job_id), error=error)
@@ -833,6 +843,9 @@ class PipelineRuntime:
                 retry_count += 1
                 progress_key = key
                 code = getattr(error, "code", "PIPELINE_ERROR")
+                if code == "FACTS_CONTEXT_CHANGED" and retry_count <= 3:
+                    yield {"phase": "retry"}
+                    continue
                 if code in ("ABORTED", "JOB_PAUSED"):
                     paused = await self._update(job_id, {"status": "paused", "autoRetryState": None})
                     self._publish(job_id, "job:paused", job=paused)
@@ -843,7 +856,9 @@ class PipelineRuntime:
                     code = "QUOTA_SUSPECTED"
                     long_quota = True
                 stage = current.get("stage") or "init"
-                chapter_number = checkpoint.get("nextChapter") if stage == "chapter_writing" else None
+                chapter_number = getattr(error, "chapter_number", None)
+                if chapter_number is None and stage == "chapter_writing":
+                    chapter_number = checkpoint.get("nextChapter")
                 if long_quota:
                     config = _dict(current.get("llmConfig"))
                     suspected = code == "QUOTA_SUSPECTED"
@@ -1053,14 +1068,16 @@ class PipelineRuntime:
         return job
 
     async def _outlines(self, job, config, *, through=None):
-        job_id, total = job["id"], int(job["totalChapters"])
-        saved = _saved_outlines(job)
-        placeholders = {n for n, row in saved.items() if legacy_outline_placeholder(row, n)}
-        if placeholders:
-            chapters = await asyncio.to_thread(self.store.get_chapters, job_id)
-            committed = {_chapter_number(chapter) for chapter in chapters if _is_committed(chapter)}
-            for number in placeholders - committed:
-                saved.pop(number, None)
+        job_id = job["id"]
+        snapshot = await self._clean_fact_snapshot(job_id, before_chapter=1)
+        total = int(snapshot["job"]["totalChapters"])
+
+        def existing(detail):
+            committed = {_chapter_number(chapter) for chapter in detail["chapters"] if _is_committed(chapter)}
+            return {n: row for n, row in _saved_outlines(detail["job"]).items()
+                    if n in committed or not legacy_outline_placeholder(row, n)}
+
+        saved = existing(snapshot)
 
         def missing_numbers():
             return [number for number in range(1, total + 1) if number not in saved]
@@ -1082,16 +1099,23 @@ class PipelineRuntime:
         await self._set_stage(job_id, "chapter_outlines", 12 if through is None else None)
         message = f"开始生成 {total} 章连续章纲..." if through is None else f"补齐历史章纲缺口（至第 {through} 章）。"
         await self._log(job_id, "info", "chapter_outlines", message)
-        facts = extract_relevant_facts(await asyncio.to_thread(self.store.get_canonical_facts, job_id)) if missing[0] > 1 else None
-        plan = job["bookPlan"]
-        history = await asyncio.to_thread(self.store.get_chapters, job_id, end_chapter=missing[-1] - 1) if is_v2_book_plan(plan) else []
-
         async def fill(start, end):
+            nonlocal saved
+            detail = await self._clean_fact_snapshot(job_id, before_chapter=start)
+            current = detail["job"]
+            if total != current["totalChapters"]:
+                raise self._context_changed(start)
+            saved = existing(detail)
+            if all(n in saved for n in range(start, end + 1)):
+                return
+            plan = current["bookPlan"]
+            facts = extract_relevant_facts(_rollback_facts(current.get("canonicalFacts"), start, book_plan=plan)) if start > 1 else None
+            history = detail["chapters"]
             prompt = build_chapter_outlines_prompt(
                 book_plan=plan, start_chapter=start, end_chapter=end, total_chapters=total,
-                existing_outlines=[saved[n] for n in sorted(saved) if n < start], target_words_per_chapter=job["wordsPerChapter"],
-                topic_package=job.get("topicPackage"), relevant_facts=facts, continuation_direction=job.get("continuationDirection") or "",
-                finalize_book=bool(job.get("finalizeBook")),
+                existing_outlines=[saved[n] for n in sorted(saved) if n < start], target_words_per_chapter=current["wordsPerChapter"],
+                topic_package=current.get("topicPackage"), relevant_facts=facts,
+                continuation_direction=current.get("continuationDirection") or "", finalize_book=bool(current.get("finalizeBook")),
                 boundary_state=collect_boundary_state(history, before_chapter=start, book_plan=plan),
             )
             reply = await self._llm(job_id, "chapter_outlines", config, prompt, 0.6)
@@ -1108,9 +1132,12 @@ class PipelineRuntime:
                         and title.strip() and has_story and not legacy_outline_placeholder(entry, number)):
                     saved.setdefault(number, {**entry, "chapterNumber": number})
             pending = missing_numbers()
-            await _write(self.store.save_checkpoint, job_id, {
+            checkpoint = await _write(self.store.save_checkpoint, job_id, {
                 "stage": "chapter_outlines", "nextOutlineChapter": pending[0] if pending else total + 1,
-            }, outlines=[saved[n] for n in sorted(saved)])
+            }, outlines=[saved[n] for n in sorted(saved)], facts_before=start,
+                expected_facts_generation=current["factsGeneration"], expected_input_versions=fact_input_versions(history, start))
+            if checkpoint is None:
+                raise self._context_changed(start)
 
         for start, end in missing_ranges(missing):
             await fill(start, end)
@@ -1139,32 +1166,42 @@ class PipelineRuntime:
         checkpoint = {"stage": "chapter_outlines", "nextChapter": start, "nextOutlineChapter": start,
                       "completedChapter": start - 1}
         await self._checkpoint(job_id, **checkpoint)
+        await self.ensure_facts_current(job_id, before_chapter=start)
         repaired = await self._refresh_arc_archives(job_id, arcs, start, archive_config,
                                                    story_ledger=story_ledger, book_plan=job.get("bookPlan"),
                                                    committed=committed, outlines=outlines)
-        plan = job["bookPlan"]
-        preceding = await asyncio.to_thread(self.store.get_chapters, job_id, end_chapter=start - 1)
-        preceding = [row for row in preceding if _is_committed(row)]
+        snapshot = await self._fresh_arc_snapshot(job_id, start, archive_config, story_ledger=story_ledger,
+                                                  repaired=repaired)
+        preceding = [row for row in snapshot["chapters"] if row["chapterNumber"] < start and _is_committed(row)]
         if long_memory:
             await self._catch_up_volumes(job_id, start - 1, {row["chapterNumber"]: row for row in preceding}, archive_config)
+            snapshot = await self._fresh_arc_snapshot(job_id, start, archive_config, story_ledger=story_ledger,
+                                                      repaired=repaired)
+            preceding = [row for row in snapshot["chapters"] if row["chapterNumber"] < start and _is_committed(row)]
+        job = snapshot["job"]
+        if total != job["totalChapters"]:
+            raise self._context_changed(start)
+        plan = job["bookPlan"]
+        current_arcs, current_outlines = saved_arc_plans(job), _saved_outlines(job)
         await self._set_stage(job_id, "chapter_outlines")
         boundary_state = collect_boundary_state(preceding, before_chapter=start, book_plan=plan)
-        facts = await asyncio.to_thread(self.store.get_canonical_facts, job_id)
+        facts = _canonical_facts(snapshot["job"].get("canonicalFacts"))
         source = arc_context_version(facts, preceding, start, boundary_state=boundary_state)
         archives = prior_arc_summaries(facts, start)
         available = {(row.get("arc"), row["startChapter"], row["endChapter"]) for row in archives}
         if any((arc["arcIndex"], arc["startChapter"], arc["endChapter"]) not in available
-               for arc in arcs if arc["endChapter"] < start):
+               for arc in current_arcs if arc["endChapter"] < start):
             raise LLMError("已有单元的正文在规划前发生变化，请从断点重新归档。",
                            code="ARC_SOURCE_CHANGED", status=409, retryable=True)
-        arc_index = max((arc["arcIndex"] for arc in arcs), default=0) + 1
-        prior_arcs = [arc for arc in arcs if arc["endChapter"] < start][-2:]
+        arc_index = max([0, *(arc["arcIndex"] for arc in current_arcs),
+                         *(row["arc"] for row in archives if type(row.get("arc")) is int)]) + 1
+        prior_arcs = [arc for arc in current_arcs if arc["endChapter"] < start][-2:]
         title_floor = prior_arcs[0]["startChapter"] if prior_arcs else max(1, start - 12)
         committed_titles = {row["chapterNumber"]: row.get("title") for row in preceding}
         titles = [title for n in range(title_floor, start)
-                  if (title := committed_titles.get(n) or outlines.get(n, {}).get("title"))]
-        rhythm = arc_rhythm(arcs, archives, start_chapter=start, total_chapters=total)
-        horizon = horizon_memory(facts, arcs, start)
+                  if (title := committed_titles.get(n) or current_outlines.get(n, {}).get("title"))]
+        rhythm = arc_rhythm(current_arcs, archives, start_chapter=start, total_chapters=total)
+        horizon = horizon_memory(facts, current_arcs, start)
         await self._log(job_id, "info", "chapter_outlines", f"从第 {start} 章规划第 {arc_index} 剧情单元。")
         error = ""
         for attempt in range(2):
@@ -1172,7 +1209,7 @@ class PipelineRuntime:
                 book_plan=plan, canonical_facts=facts, start_chapter=start, total_chapters=total,
                 arc_index=arc_index, preceding_chapters=preceding[-5:], recent_titles=titles,
                 continuation_direction=job.get("continuationDirection") or "", finalize_book=bool(job.get("finalizeBook")),
-                story_ledger=story_ledger, boundary_state=boundary_state, arc_plans=arcs, input_budget=arc_input_budget,
+                story_ledger=story_ledger, boundary_state=boundary_state, arc_plans=current_arcs, input_budget=arc_input_budget,
                 rhythm=rhythm, retry_note=error,
             )
             reply = await self._llm(job_id, "chapter_outlines", config, request, 0.6, retries=attempt)
@@ -1189,19 +1226,101 @@ class PipelineRuntime:
                 await self._log(job_id, "warn", "chapter_outlines", f"第 {start} 章单元章纲重试后保留，仍需留意：{feedback}")
             next_outline = arc["endChapter"] + 1
             saved = await _write(self.store.save_arc_plan, job_id, arc, batch, total=total, expected_context=source,
+                                 expected_facts_generation=job["factsGeneration"],
+                                 expected_input_versions=fact_input_versions(snapshot["chapters"], start),
                                  checkpoint={**checkpoint, "stage": "chapter_writing", "nextOutlineChapter": next_outline})
             if not saved:
                 raise LLMError("规划期间已提交正文或单元边界发生变化，请从断点继续。",
                                code="ARC_SOURCE_CHANGED", status=409, retryable=True)
-            arcs.append(arc)
+            arcs[:] = [*current_arcs, arc]
+            outlines.clear()
+            outlines.update(current_outlines)
             outlines.update((row["chapterNumber"], row) for row in batch)
             await self._log(job_id, "info", "chapter_outlines", f"已锁定第 {start}–{arc['endChapter']} 章单元「{arc['arcTitle']}」。")
             return repaired
         raise LLMError(f"第 {start} 章起的单元章纲未通过校验：{error} 已保存断点，可继续补齐。",
                        code="OUTLINE_PARSE_FAILED", status=502, retryable=True)
 
+    @staticmethod
+    def _dirty_chapters(detail, before_chapter):
+        return [row for row in detail["chapters"] if row.get("factsStale")
+                and (before_chapter is None or row["chapterNumber"] < before_chapter)]
+
+    @staticmethod
+    def _facts_error(number, reason):
+        error = PipelineError(f"第{number}章事实待核验：{reason}", "FACTS_STALE")
+        error.chapter_number = number
+        return error
+
+    @staticmethod
+    def _context_changed(number):
+        error = PipelineError(f"第{number}章的写作输入已更新，重新读取当前版本。", "FACTS_CONTEXT_CHANGED")
+        error.chapter_number = number
+        return error
+
+    async def ensure_facts_current(self, job_id, *, before_chapter: int | None = None) -> None:
+        await self._clean_fact_snapshot(job_id, before_chapter=before_chapter)
+
+    async def _extract_chapter_facts(self, job_id, number, config, prompt):
+        try:
+            reply = await self._llm(job_id, "fact_extraction", config, prompt, 0.2)
+        except LLMError as exc:
+            raise self._facts_error(number, f"补提请求失败（{exc.code}），请重试。") from exc
+        delta = None if output_was_truncated(reply.get("finishReason")) else parse_json_from_llm(reply.get("text"))
+        if not valid_extracted_facts(delta):
+            raise self._facts_error(number, "补提未返回结构有效的事实 JSON 对象。")
+        return delta
+
+    async def _clean_fact_snapshot(self, job_id, *, before_chapter=None):
+        conflicts = 0
+        while True:
+            detail = await asyncio.to_thread(self.store.job_detail, job_id, public=False)
+            if detail is None:
+                raise PipelineError("找不到作品。", "JOB_NOT_FOUND", 404)
+            dirty = self._dirty_chapters(detail, before_chapter)
+            if not dirty:
+                return detail
+            chapter = dirty[0]
+            number, body = chapter["chapterNumber"], chapter["content"]
+            if chapter["status"] == "needs_review":
+                raise self._facts_error(number, "请先人工复核正文。")
+            if not _is_committed(chapter):
+                raise self._facts_error(number, "请先确认章节正文。")
+            job = detail["job"]
+            plan = job.get("bookPlan")
+            facts = _rollback_facts(job.get("canonicalFacts"), number, book_plan=plan)
+            options = read_writing_options(job)
+            config = {**_dict(job.get("llmConfig")), "testScenario": job.get("testScenario")}
+            config["model"] = config.get("lightModel") or config.get("model")
+            prompt = build_fact_extraction_prompt(
+                chapter_number=number, chapter_text=body, outline=_saved_outlines(job).get(number), canonical_facts=facts,
+                long_memory=options["long_memory"], story_ledger=options["story_ledger"], book_plan=plan,
+                input_budget=options["verify_input_budget"],
+            )
+            delta = await self._extract_chapter_facts(job_id, number, config, prompt)
+            if options["story_ledger"]:
+                view = story_ledger_view(facts, chapter_number=number, book_plan=plan)
+                assessment = assess_ledger_delta(delta, body, view, book_plan=plan)
+                if assessment["issues"]:
+                    raise self._facts_error(number, "补提发现台账硬冲突，请人工复核。")
+                delta = assessment["cleanedDelta"]
+            saved = await _write(
+                self.store.rebuild_chapter_facts, job_id, chapter, delta, expected_facts_generation=job["factsGeneration"],
+                long_memory=options["long_memory"], story_ledger=options["story_ledger"],
+                expected_input_versions=fact_input_versions(detail["chapters"], number),
+            )
+            if saved is not None:
+                if saved.get("factsStale"):
+                    raise self._facts_error(number, "补提无法唯一确认伏笔回收来源，请人工复核。")
+                conflicts = 0
+            else:
+                conflicts += 1
+                if conflicts >= 3:
+                    raise self._facts_error(number, "补提期间正文或事实多次变更，请重试。")
+
     async def _run_once(self, job_id, *, thinking_warnings=None):
         job = await self._update(job_id, {"status": "running", "error": None, "autoRetryState": None})
+        job = (await self._clean_fact_snapshot(job_id))["job"]
         options = read_writing_options(job)
         rolling = options["rolling_arc_outlines"]
         story_ledger = options["story_ledger"]
@@ -1236,10 +1355,11 @@ class PipelineRuntime:
         yield {"phase": "plan"}
         job = await self._book_plan(job, config, meme_level, samples[:4], options["draft_quality"],
                                     rolling_arc_outlines=rolling, options=options)
+        detail = await self._clean_fact_snapshot(job_id)
+        job = detail["job"]
         plan = job["bookPlan"]
         committed = {
-            chapter["chapterNumber"]: chapter for chapter in await asyncio.to_thread(self.store.get_chapters, job_id)
-            if _is_committed(chapter)
+            chapter["chapterNumber"]: chapter for chapter in detail["chapters"] if _is_committed(chapter)
         }
         reaction_cache = {number: reaction_counts(chapter.get("content") or "") for number, chapter in committed.items()}
         running_words = sum(_word_count(chapter) for chapter in committed.values())
@@ -1297,8 +1417,9 @@ class PipelineRuntime:
                 n not in existing or (legacy_outline_placeholder(existing[n], n) and n not in committed)
                 for n in range(1, historical_tail + 1)
             ))
-            pending_archives = [] if resume_cached_audit else await self._pending_arc_archives(
-                job_id, arcs, first_missing, pending_only=first_missing > total
+            historical_arcs = [arc for arc in arcs if arc["endChapter"] < total]
+            pending_archives = await self._pending_arc_archives(
+                job_id, historical_arcs, first_missing, story_ledger=story_ledger, book_plan=plan,
             )
             in_outlines = False
             if need_historical:
@@ -1310,8 +1431,9 @@ class PipelineRuntime:
             if pending_archives:
                 yield {"phase": "archive", "chapter": pending_archives[-1]["endChapter"]}
                 in_outlines = False
+                await self.ensure_facts_current(job_id, before_chapter=first_missing)
                 remember_repairs(await self._refresh_arc_archives(
-                    job_id, pending_archives, first_missing, archive_config, story_ledger=story_ledger,
+                    job_id, historical_arcs, first_missing, archive_config, story_ledger=story_ledger,
                     book_plan=plan, committed=committed, outlines=outlines,
                 ))
             if first_missing <= total and first_missing not in outlines:
@@ -1326,20 +1448,36 @@ class PipelineRuntime:
         for number in range(1, total + 1):
             if number in committed:
                 continue
+            await self.ensure_facts_current(job_id, before_chapter=number)
             if rolling and number not in outlines:
                 yield {"phase": "outlines", "chapter": number}
                 remember_repairs(await self._plan_arc(job, arcs, outlines, number, config, archive_config,
                                                       committed=committed, **arc_options))
                 await self._set_stage(job_id, "chapter_writing")
-            outline = outlines[number]
-            next_outline = max(outlines) + 1 if rolling else None
-            outline_cursor = {"nextOutlineChapter": next_outline} if rolling else {}
             yield {"phase": "chapter", "chapter": number}
             # A previous attempt can leave provisional facts. Preserve committed facts past an imported gap.
             if not any(saved > number for saved in committed):
-                await _write(self.store.delete_uncommitted_facts, job_id, number)
+                await _write(self.store.delete_uncommitted_facts, job_id, number, preserve_committed=True)
+            snapshot = await self._fresh_arc_snapshot(job_id, number, archive_config, story_ledger=story_ledger,
+                                                      include_missing=rolling, restore_stage="chapter_writing")
+            job = snapshot["job"]
+            plan, outlines = job["bookPlan"], _saved_outlines(job)
+            arcs = saved_arc_plans(job) if rolling else []
+            fresh = {row["chapterNumber"]: row for row in snapshot["chapters"] if _is_committed(row)}
+            if number in fresh or number not in outlines or total != job["totalChapters"]:
+                raise self._context_changed(number)
+            outline = outlines[number]
+            next_outline = max(outlines) + 1 if rolling else None
+            outline_cursor = {"nextOutlineChapter": next_outline} if rolling else {}
             await self._checkpoint(job_id, "chapter_writing", nextChapter=number, completedChapter=number - 1, **outline_cursor)
             await self._boundary_interrupt(job_id, config.get("testScenario"), "chapter_writing")
+            for n, row in fresh.items():
+                if row != committed.get(n):
+                    reaction_cache[n] = reaction_counts(row["content"])
+            committed = fresh
+            running_words = sum(_word_count(row) for row in committed.values())
+            generation = job["factsGeneration"]
+            versions = fact_input_versions(snapshot["chapters"], number)
             self._publish(job_id, "chapter:started", chapterNumber=number, totalChapters=total, title=outline.get("title"))
             recent = [committed[n] for n in sorted(committed) if n < number][-5:]
             recent_chapters = [
@@ -1348,7 +1486,7 @@ class PipelineRuntime:
             prev = (recent[-1].get("content") or "") if recent else ""
             summaries = [{"chapterNumber": ch["chapterNumber"], "summary": ch.get("summary") or "",
                           "needsReview": ch.get("status") == "needs_review"} for ch in recent]
-            facts = await asyncio.to_thread(self.store.get_canonical_facts, job_id)
+            facts = _rollback_facts(job.get("canonicalFacts"), number, book_plan=plan)
             write_config = await configure_writing(number, facts)
             context = " ".join(str(item or "") for item in (
                 outline.get("title"), outline.get("summary"), *_list(outline.get("keyEvents")), _excerpt(prev, 300, tail=True),
@@ -1408,12 +1546,7 @@ class PipelineRuntime:
                     long_memory=options["long_memory"], story_ledger=story_ledger, book_plan=job.get("bookPlan"),
                     input_budget=options["verify_input_budget"],
                 )
-                reply = await self._llm(job_id, "fact_extraction", auxiliary, fact_prompt, 0.2)
-                delta = None if output_was_truncated(reply.get("finishReason")) else parse_json_from_llm(reply.get("text"))
-                if not isinstance(delta, dict):
-                    raise LLMError(f"第{number}章事实补提未返回完整 JSON 对象，请重试。",
-                                   code="FACT_EXTRACTION_INVALID", status=502, retryable=True)
-                return delta
+                return await self._extract_chapter_facts(job_id, number, auxiliary, fact_prompt)
 
             async with aclosing(review_chapter_stages(
                 job_id=job_id, chapter_number=number, chapter_text=chapter_text, outline=outline, canonical_facts=facts,
@@ -1462,17 +1595,26 @@ class PipelineRuntime:
                 issues = result["verification"]["issues"]
                 reason = "；".join(str(issue.get("message") or issue.get("type") or "") for issue in issues)
                 message = f"第{number}章一致性审校未通过（已达最大自动修复次数 {max_repairs}）：{reason}"
-                await self._failed(job_id, "error", "VERIFICATION_FAILED", message, chapterNumber=number, issues=issues)
+                await self._failed(job_id, "error", "VERIFICATION_FAILED", message, chapterNumber=number, issues=issues,
+                                   chapter_inputs=(number, generation, versions))
                 return
 
-            delta = None if needs_review else result["factsDelta"]
-            if not needs_review and not isinstance(delta, dict):
+            delta = None if needs_review or body != result["chapterText"] else result["factsDelta"]
+            if not needs_review and not valid_extracted_facts(delta):
                 delta = await extract_missing_facts(body)
+                if story_ledger:
+                    assessment = assess_ledger_delta(delta, body, story_ledger_view(
+                        facts, chapter_number=number, book_plan=plan,
+                    ), book_plan=plan)
+                    if assessment["issues"]:
+                        raise self._facts_error(number, "核验后的最终正文存在台账硬冲突。")
+                    delta = assessment["cleanedDelta"]
             title, title_check = await self._reconcile_title(job_id, number, title, body,
                                                              _recent_titles(committed.values(), number), auxiliary)
             saved = await self._commit_chapter(job, number, title, body, outline, result, needs_review, delta,
                                                options["long_memory"], meme_title=meme_title, next_outline_chapter=next_outline,
-                                               story_ledger=story_ledger, title_check=title_check)
+                                               story_ledger=story_ledger, title_check=title_check,
+                                               expected_facts_generation=generation, expected_input_versions=versions)
             if meme_title:
                 used_samples.add(meme_title)
             committed[number] = saved
@@ -1487,6 +1629,7 @@ class PipelineRuntime:
             if archive_arc or archive_volume:
                 yield {"phase": "archive", "chapter": number if archive_arc else volume_end}
             if archive_arc:
+                await self.ensure_facts_current(job_id, before_chapter=number + 1)
                 remember_repairs(await self._archive_arc(job_id, arc, archive_config, story_ledger=story_ledger,
                                                          book_plan=plan, committed=committed, outlines=outlines))
             if options["long_memory"]:
@@ -1498,11 +1641,13 @@ class PipelineRuntime:
         word_range = (_round(job["targetWords"] * 0.9), _round(job["targetWords"] * 1.18))
         if not resume_cached_audit:
             await self._calibrate(job, outlines, committed, running_words, word_range, auxiliary)
+        detail = await self._clean_fact_snapshot(job_id)
+        committed = {row["chapterNumber"]: row for row in detail["chapters"] if _is_committed(row)}
         yield {"phase": "audit"}
-        facts = await asyncio.to_thread(self.store.get_canonical_facts, job_id)
+        facts = _canonical_facts(detail["job"].get("canonicalFacts"))
         write_config = await configure_writing(total + 1, facts)
         report = await self._audit(job, outlines, config, auxiliary, options["long_memory"], rolling_arc_outlines=rolling,
-                                   story_ledger=story_ledger, write_config=write_config)
+                                   story_ledger=story_ledger, write_config=write_config, archive_config=archive_config)
         gate = await self._completion_gate(job, report, word_range, outlines=outlines)
         if not gate["passed"]:
             await self._checkpoint(job_id, "full_audit", nextChapter=total + 1)
@@ -1576,7 +1721,8 @@ class PipelineRuntime:
         return body
 
     async def _commit_chapter(self, job, number, title, body, outline, result, needs_review, delta, long_memory, *,
-                              meme_title=None, next_outline_chapter=None, story_ledger=False, title_check=None):
+                              meme_title=None, next_outline_chapter=None, story_ledger=False, title_check=None,
+                              expected_facts_generation=None, expected_input_versions=None):
         job_id, total = job["id"], job["totalChapters"]
         status = "needs_review" if needs_review else ("repaired" if result["repairCount"] else "verified")
         verification = result["verification"]
@@ -1585,7 +1731,10 @@ class PipelineRuntime:
         saved = await _write(self.store.save_verified_chapter, job_id, number, {
             "title": title, "content": body, "summary": _summary(outline, body), "status": status,
             "verification": verification, "repairCount": result["repairCount"], "titleCheck": title_check,
-        }, delta, long_memory=long_memory, meme_title=meme_title, story_ledger=story_ledger)
+        }, delta, long_memory=long_memory, meme_title=meme_title, story_ledger=story_ledger,
+           expected_facts_generation=expected_facts_generation, expected_input_versions=expected_input_versions)
+        if saved["chapter"] is None:
+            raise self._context_changed(number)
         if not needs_review:
             self._publish(job_id, "facts:updated", chapterNumber=number, canonicalFacts=saved["canonicalFacts"])
         progress = min(92, 15 + _round(number / total * 77))
@@ -1606,21 +1755,89 @@ class PipelineRuntime:
             tokenUsage=job.get("tokenUsage"), stageStats=job.get("stageStats"))
         return chapter
 
-    async def _pending_arc_archives(self, job_id, arcs, before, *, pending_only=False):
+    async def _pending_arc_archives(self, job_id, arcs, before, *, story_ledger=False, book_plan=None):
         preceding = [arc for arc in arcs if arc["endChapter"] < before]
         if not preceding:
             return []
-        facts = await asyncio.to_thread(self.store.get_canonical_facts, job_id)
-        archived = {(row.get("arc"), row["startChapter"], row["endChapter"]): row
-                    for row in prior_arc_summaries(facts, before) if row.get("sourceHash")}
+        snapshot = await asyncio.to_thread(self.store.job_detail, job_id, public=False)
+        return self._invalid_arc_archives(snapshot, preceding, before, story_ledger=story_ledger, book_plan=book_plan,
+                                          include_pending=True)
+
+    @staticmethod
+    def _invalid_arc_archives(snapshot, arcs, before, *, story_ledger, book_plan=None, include_pending=False):
+        job, chapters = snapshot["job"], snapshot["chapters"]
+        facts = _canonical_facts(job.get("canonicalFacts"))
+        archived = {}
+        for row in prior_arc_summaries(facts, before):
+            if type(row.get("arc")) is int:
+                archived.setdefault((row["arc"], row["startChapter"], row["endChapter"]), []).append(row)
         pending = []
-        for arc in preceding:
-            summary = archived.get((arc["arcIndex"], arc["startChapter"], arc["endChapter"]))
-            if summary is None and not pending_only or (
-                summary and _drift_repair_enabled() and _dict(summary.get("driftRepair")).get("state") == "pending"
-            ):
+        for arc in arcs:
+            rows = archived.get((arc["arcIndex"], arc["startChapter"], arc["endChapter"]), [])
+            source, input_hash, _ = arc_archive_request(job, arc, chapters, story_ledger=story_ledger,
+                                                        book_plan=book_plan)
+            valid = [row for row in rows if arc_summary_matches(row, arc, source, input_hash)]
+            if (source is not None or rows) and (not valid or (
+                include_pending and _drift_repair_enabled() and _dict(valid[0].get("driftRepair")).get("state") == "pending"
+            )):
                 pending.append(arc)
         return pending
+
+    async def _fresh_arc_snapshot(self, job_id, before, config, *, story_ledger, include_missing=True, repaired=None,
+                                  restore_stage=None):
+        attempts = {}
+        discard_conflicts = 0
+        while True:
+            snapshot = await self._clean_fact_snapshot(job_id, before_chapter=before)
+            job = snapshot["job"]
+            facts = _dict(job.get("canonicalFacts"))
+            auditing = before > job["totalChapters"]
+            summaries = prior_arc_summaries(facts, math.inf if auditing else before)
+            counts = Counter((row["arc"], row["startChapter"], row["endChapter"]) for row in summaries
+                             if type(row.get("arc")) is int)
+            plans = saved_arc_plans(job)
+            planned = {(arc["arcIndex"], arc["startChapter"], arc["endChapter"]) for arc in plans}
+            arcs = [arc for arc in plans if arc["endChapter"] < before and (
+                include_missing and arc["endChapter"] < job["totalChapters"]
+                or (arc["arcIndex"], arc["startChapter"], arc["endChapter"]) in counts
+            )]
+            invalid = self._invalid_arc_archives(snapshot, arcs, before, story_ledger=story_ledger)
+            arc = min(invalid, key=lambda row: row["startChapter"], default=None)
+            discard = None
+            for summary in sorted(summaries, key=lambda row: row["startChapter"]):
+                if arc is not None and arc["startChapter"] < summary["startChapter"]:
+                    break
+                index, start, end = summary.get("arc"), summary["startChapter"], summary["endChapter"]
+                if end < before and type(index) is int and (index, start, end) in planned and counts[index, start, end] == 1:
+                    continue
+                if end < before and type(index) is int and index > 0:
+                    standalone = {"arcIndex": index, "startChapter": start, "endChapter": end}
+                    source, digest, _ = arc_archive_request(job, standalone, snapshot["chapters"], story_ledger=story_ledger)
+                    if arc_summary_matches(summary, standalone, source, digest):
+                        continue
+                discard = summary
+                break
+            if discard is not None:
+                if await _write(self.store.discard_arc_archive, job_id, discard, before=before, story_ledger=story_ledger,
+                                expected_facts_generation=job["factsGeneration"],
+                                expected_input_versions=fact_input_versions(snapshot["chapters"], before)):
+                    discard_conflicts = 0
+                else:
+                    discard_conflicts += 1
+                    if discard_conflicts >= 3:
+                        raise self._context_changed(before)
+                continue
+            if arc is None:
+                if attempts and restore_stage:
+                    await self._set_stage(job_id, restore_stage)
+                return snapshot
+            index = arc["arcIndex"]
+            attempts[index] = attempts.get(index, 0) + 1
+            if attempts[index] > 3:
+                raise self._context_changed(before)
+            changed = await self._archive_arc(job_id, arc, config, story_ledger=story_ledger, book_plan=job.get("bookPlan"))
+            if repaired is not None:
+                repaired.extend(changed)
 
     async def _needs_volume_archive(self, job_id, start, end, chapters):
         source_hash = volume_source_hash(chapters)
@@ -1639,52 +1856,58 @@ class PipelineRuntime:
     async def _refresh_arc_archives(self, job_id, arcs, before, config, *, story_ledger=False, book_plan=None,
                                     committed=None, outlines=None):
         repaired = []
-        for arc in await self._pending_arc_archives(job_id, arcs, before):
-            repaired.extend(await self._archive_arc(job_id, arc, config, story_ledger=story_ledger, book_plan=book_plan,
-                                                    committed=committed, outlines=outlines))
+        for arc in sorted(arcs, key=lambda row: row["startChapter"]):
+            if await self._pending_arc_archives(job_id, [arc], before, story_ledger=story_ledger, book_plan=book_plan):
+                repaired.extend(await self._archive_arc(job_id, arc, config, story_ledger=story_ledger, book_plan=book_plan,
+                                                        committed=committed, outlines=outlines))
         return repaired
 
-    async def _archive_arc(self, job_id, arc, config, *, story_ledger=False, book_plan=None, committed=None, outlines=None):
+    async def _archive_arc(self, job_id, arc, config, *, story_ledger=False, book_plan=None, committed=None, outlines=None,
+                           repair=True):
         start, end = arc["startChapter"], arc["endChapter"]
         source_error = f"第 {start}–{end} 章正文未齐或在归档期间发生变化，请从断点继续。"
-        chapters = await asyncio.to_thread(self.store.get_chapters, job_id, start_chapter=start, end_chapter=end)
-        if ([row["chapterNumber"] for row in chapters] != list(range(start, end + 1))
-                or not all(_is_committed(row) for row in chapters)):
+        snapshot = await self._clean_fact_snapshot(job_id, before_chapter=end + 1)
+        job = snapshot["job"]
+        book_plan = job.get("bookPlan") or book_plan
+        arc = next((row for row in saved_arc_plans(job)
+                    if (row["arcIndex"], row["startChapter"], row["endChapter"]) == (arc["arcIndex"], start, end)), arc)
+        source_hash, input_hash, prompt = arc_archive_request(job, arc, snapshot["chapters"], story_ledger=story_ledger,
+                                                            book_plan=book_plan)
+        if prompt is None:
             raise LLMError(source_error, code="ARC_SOURCE_CHANGED", status=409, retryable=True)
-        source_hash = volume_source_hash(chapters)
-        facts = await asyncio.to_thread(self.store.get_canonical_facts, job_id)
-        if any(row.get("arc") == arc["arcIndex"] and row.get("sourceHash") == source_hash
-               and row["startChapter"] == start and row["endChapter"] == end
-               for row in prior_arc_summaries(facts, end + 1)):
-            return await self._repair_arc_drifts(job_id, arc, config, story_ledger=story_ledger, book_plan=book_plan,
-                                                 committed=committed, outlines=outlines)
-        await self._set_stage(job_id, "arc_archive")
-        arc_label = f"「{arc['arcTitle']}」" if arc.get("arcTitle") else ""
-        await self._log(job_id, "info", "arc_archive", f"正在归档第 {start}–{end} 章剧情单元{arc_label}...")
-        plan_canon = is_v2_book_plan(book_plan)
-        history = await asyncio.to_thread(self.store.get_chapters, job_id, end_chapter=start - 1) if plan_canon else []
-        boundary_state = collect_boundary_state(history, before_chapter=start, book_plan=book_plan)
-        prompt = build_arc_summary_prompt(arc, chapters, story_ledger=story_ledger, book_plan=book_plan,
-                                          canonical_facts=facts, boundary_state=boundary_state)
-        reply = await self._llm(job_id, "arc_archive", config, prompt, 0.15,
-                                max_tokens=protected_output_budget(16_384, DEFAULT_MAX_TOKENS))
-        raw = None if output_was_truncated(reply.get("finishReason")) else parse_json_from_llm(reply.get("text"))
-        mainline = _dict(raw).get("mainline")
-        if not isinstance(mainline, str) or not mainline.strip():
-            raise LLMError(f"第 {start}–{end} 章单元摘要无效。正文已保存，从断点继续会先补归档。",
-                           code="ARC_SUMMARY_INVALID", status=502, retryable=True)
-        if not await _write(self.store.save_arc_summary, job_id, arc, source_hash, raw,
-                            story_ledger=story_ledger, plan_canon=plan_canon):
-            raise LLMError(source_error, code="ARC_SOURCE_CHANGED", status=409, retryable=True)
-        await self._log(job_id, "info", "arc_archive", f"已完成第 {start}–{end} 章单元归档。")
-        return await self._repair_arc_drifts(job_id, arc, config, story_ledger=story_ledger, book_plan=book_plan,
-                                             committed=committed, outlines=outlines)
+        facts = _canonical_facts(snapshot["job"].get("canonicalFacts"))
+        if not any(arc_summary_matches(row, arc, source_hash, input_hash) for row in prior_arc_summaries(facts, end + 1)):
+            await self._set_stage(job_id, "arc_archive")
+            arc_label = f"「{arc['arcTitle']}」" if arc.get("arcTitle") else ""
+            await self._log(job_id, "info", "arc_archive", f"正在归档第 {start}–{end} 章剧情单元{arc_label}...")
+            reply = await self._llm(job_id, "arc_archive", config, prompt, 0.15,
+                                    max_tokens=protected_output_budget(16_384, DEFAULT_MAX_TOKENS))
+            raw = None if output_was_truncated(reply.get("finishReason")) else parse_json_from_llm(reply.get("text"))
+            mainline = _dict(raw).get("mainline")
+            if not isinstance(mainline, str) or not mainline.strip():
+                raise LLMError(f"第 {start}–{end} 章单元摘要无效。正文已保存，从断点继续会先补归档。",
+                               code="ARC_SUMMARY_INVALID", status=502, retryable=True)
+            if not await _write(self.store.save_arc_summary, job_id, arc, source_hash, raw,
+                                story_ledger=story_ledger, plan_canon=is_v2_book_plan(book_plan), book_plan=book_plan,
+                                expected_input_hash=input_hash,
+                                expected_facts_generation=job["factsGeneration"],
+                                expected_input_versions=fact_input_versions(snapshot["chapters"], end + 1)):
+                raise LLMError(source_error, code="ARC_SOURCE_CHANGED", status=409, retryable=True)
+            await self._log(job_id, "info", "arc_archive", f"已完成第 {start}–{end} 章单元归档。")
+        if not repair:
+            return []
+        changed = await self._repair_arc_drifts(job_id, arc, config, story_ledger=story_ledger, book_plan=book_plan,
+                                                committed=committed, outlines=outlines)
+        if changed:
+            await self._archive_arc(job_id, arc, config, story_ledger=story_ledger, book_plan=book_plan, repair=False)
+        return changed
 
     async def _repair_arc_drifts(self, job_id, arc, config, *, story_ledger=False, book_plan=None,
-                                 committed=None, outlines=None) -> list[dict]:
+                                 committed=None, outlines=None, retry_on_conflict=True) -> list[dict]:
         if not _drift_repair_enabled():
             return []
-        job = await asyncio.to_thread(self.store.get_job_record, job_id)
+        snapshot = await asyncio.to_thread(self.store.job_detail, job_id, public=False)
+        job = snapshot["job"]
         facts = _dict(job.get("canonicalFacts"))
         archive = next((row for row in prior_arc_summaries(facts, arc["endChapter"] + 1)
                         if (row.get("arc"), row["startChapter"], row["endChapter"]) == (
@@ -1693,15 +1916,36 @@ class PipelineRuntime:
         if archive is None:
             return []
         source_hash = archive["sourceHash"]
-        saved = {row["chapterNumber"]: row for row in await asyncio.to_thread(self.store.get_chapters, job_id) if _is_committed(row)}
+        generation = archive.get("archiveGeneration")
+        versions = fact_input_versions(snapshot["chapters"], math.inf)
+        receipt = {"expected_archive_generation": generation, "expected_facts_generation": job["factsGeneration"],
+                   "expected_input_versions": versions}
+        saved = {row["chapterNumber"]: row for row in snapshot["chapters"] if _is_committed(row)}
         chapters = [row for n, row in saved.items() if arc["startChapter"] <= n <= arc["endChapter"]]
 
         async def source_changed():
             await self._log(job_id, "info", "arc_archive", "纠偏期间正文或归档状态发生变化，已保留当前稿。",
                             {"arc": arc["arcIndex"], "reason": "source_changed"})
+            if retry_on_conflict:
+                fresh = await asyncio.to_thread(self.store.job_detail, job_id, public=False)
+                current = _dict(fresh["job"].get("canonicalFacts"))
+                live = next((row for row in prior_arc_summaries(current, arc["endChapter"] + 1)
+                             if row.get("archiveGeneration") == generation
+                             and _dict(row.get("driftRepair")).get("state") == "pending"), None)
+                if live and not self._dirty_chapters(fresh, arc["endChapter"] + 1):
+                    source, current_hash, _ = arc_archive_request(fresh["job"], arc, fresh["chapters"],
+                                                                  story_ledger=story_ledger, book_plan=book_plan)
+                    if arc_summary_matches(live, arc, source, current_hash):
+                        return await self._repair_arc_drifts(job_id, arc, config, story_ledger=story_ledger,
+                                                             book_plan=book_plan, committed=committed, outlines=outlines,
+                                                             retry_on_conflict=False)
             return []
 
-        if volume_source_hash(chapters) != source_hash:
+        current_source, input_hash, _ = arc_archive_request(job, arc, snapshot["chapters"], story_ledger=story_ledger,
+                                                            book_plan=book_plan)
+        if self._dirty_chapters(snapshot, arc["endChapter"] + 1) or not arc_summary_matches(
+            archive, arc, current_source, input_hash,
+        ):
             return await source_changed()
         book_plan = book_plan if book_plan is not None else job.get("bookPlan")
         options = read_writing_options(job)
@@ -1710,19 +1954,22 @@ class PipelineRuntime:
                                           latest_committed=max(saved, default=None), ledger=ledger,
                                           total_chapters=job["totalChapters"])
         by_arc = _dict(_dict(job.get("checkpoint")).get("driftRepairDraft"))
-        cache = _dict(_dict(by_arc.get(str(arc["arcIndex"]))).get(source_hash))
+        cached_versions = [list(version) for version in versions]
+        cache = {key: row for key, row in _dict(_dict(by_arc.get(str(arc["arcIndex"]))).get(source_hash)).items()
+                 if _dict(row).get("archiveGeneration") == generation
+                 and row.get("factsGeneration") == job["factsGeneration"] and row.get("inputVersions") == cached_versions}
         tries = archive["driftRepair"].get("tries", 0)
         retry_config = {**config, "retries": 0}
 
         async def save(patches, deltas, updates, state):
             return await _write(self.store.apply_arc_drift_repairs, job_id, arc, expected_source_hash=source_hash,
                                 patched_chapters=patches, updated_facts_deltas=deltas, ledger_updates=updates,
-                                drift_repair_state=state)
+                                drift_repair_state=state, **receipt)
 
         while True:
             try:
                 patches, deltas, updates = await self._draft_arc_drift_repairs(
-                    job, arc, source_hash, queue, cache, saved, facts, retry_config, book_plan=book_plan,
+                    job, arc, source_hash, receipt, queue, cache, saved, facts, retry_config, book_plan=book_plan,
                     story_ledger=story_ledger, long_memory=options["long_memory"], outlines=outlines or _saved_outlines(job),
                     verify_input_budget=options["verify_input_budget"],
                 )
@@ -1755,7 +2002,7 @@ class PipelineRuntime:
             await self._catch_up_volumes(job_id, max(saved), saved, volume_config)
         return repaired
 
-    async def _draft_arc_drift_repairs(self, job, arc, source_hash, queue, cache, chapters, facts, config, *,
+    async def _draft_arc_drift_repairs(self, job, arc, source_hash, receipt, queue, cache, chapters, facts, config, *,
                                        book_plan, story_ledger, long_memory, outlines, verify_input_budget):
         job_id = job["id"]
         previous_deltas = {row["chapter"]: _dict(row.get("delta")) for row in _list(facts.get("factHistory"))}
@@ -1774,7 +2021,8 @@ class PipelineRuntime:
                 started = time.monotonic()
                 reply = await self._request_drift_patch(job_id, config, prompt)
                 raw = None if output_was_truncated(reply.get("finishReason")) else parse_json_from_llm(reply.get("text"))
-                await self._save_drift_draft(job_id, arc, source_hash, number, record, {"patches": _list(_dict(raw).get("patches"))})
+                await self._save_drift_draft(job_id, arc, source_hash, receipt, number, record,
+                                            {"patches": _list(_dict(raw).get("patches"))})
                 await self._record_usage(job_id, "drift_patch", reply.get("usage"), reply.get("durationMs") or _elapsed(started),
                                          model=config.get("model") or config.get("provider"))
 
@@ -1807,7 +2055,7 @@ class PipelineRuntime:
             refresh_delta = touches_fact_evidence(text, accepted, old_delta)
             if refresh_delta:
                 delta = await self._extract_drift_facts(
-                    job_id, arc, source_hash, number, record, body, candidate_facts, config,
+                    job_id, arc, source_hash, receipt, number, record, body, candidate_facts, config,
                     book_plan=book_plan, outline=outlines.get(number), story_ledger=story_ledger,
                     long_memory=long_memory, input_budget=verify_input_budget,
                 )
@@ -1849,7 +2097,7 @@ class PipelineRuntime:
                 patch["titleCheck"] = check
             patches.append(patch)
             candidate_facts = next_facts
-            if refresh_delta:
+            if refresh_delta or number in previous_deltas:
                 deltas[number] = delta
             for row in accepted:
                 outcomes[row["driftId"]].update(status="repaired", reason="auto_repair",
@@ -1870,13 +2118,13 @@ class PipelineRuntime:
         return await call_llm(**options, **prompt, temperature=0.1, cache_key=f"nf-drift-{job_id}"[:64],
                               store=self.store, client=self.client)
 
-    async def _save_drift_draft(self, job_id, arc, source_hash, number, record, draft):
-        saved = await _write(self.store.save_drift_repair_draft, job_id, arc, source_hash, number, draft)
+    async def _save_drift_draft(self, job_id, arc, source_hash, receipt, number, record, draft):
+        saved = await _write(self.store.save_drift_repair_draft, job_id, arc, source_hash, number, draft, **receipt)
         if saved is None:
             raise LLMError("纠偏期间归档已变化。", code="DRIFT_SOURCE_CHANGED", status=409)
         record.update(saved)
 
-    async def _extract_drift_facts(self, job_id, arc, source_hash, number, record, body, facts, config, *,
+    async def _extract_drift_facts(self, job_id, arc, source_hash, receipt, number, record, body, facts, config, *,
                                    book_plan, outline, story_ledger, long_memory, input_budget):
         body_hash = volume_source_hash([{"chapterNumber": number, "content": body}])
         if record.get("factsSourceHash") == body_hash and isinstance(record.get("factsDelta"), dict):
@@ -1887,15 +2135,20 @@ class PipelineRuntime:
         )
         reply = await self._llm(job_id, "fact_extraction", config, prompt, 0.2)
         delta = None if output_was_truncated(reply.get("finishReason")) else parse_json_from_llm(reply.get("text"))
-        if not isinstance(delta, dict):
+        if not valid_extracted_facts(delta):
             raise LLMError("局部纠偏后的事实提取无效。", code="DRIFT_FACTS_INVALID", status=502, retryable=True)
-        await self._save_drift_draft(job_id, arc, source_hash, number, record,
+        await self._save_drift_draft(job_id, arc, source_hash, receipt, number, record,
                                     {"factsSourceHash": body_hash, "factsDelta": delta})
         return record["factsDelta"]
 
     async def _archive(self, job_id, start, end, volume, config):
+        snapshot = await self._clean_fact_snapshot(job_id, before_chapter=end + 1)
+        job = snapshot["job"]
+        volume = [row for row in snapshot["chapters"] if start <= row["chapterNumber"] <= end]
+        if len(volume) != end - start + 1 or not all(_is_committed(row) for row in volume):
+            raise LLMError(f"第{start}–{end}章未齐，请从断点继续归档。", code="VOLUME_SOURCE_CHANGED", status=409)
         source_hash = volume_source_hash(volume)
-        facts = await asyncio.to_thread(self.store.get_canonical_facts, job_id)
+        facts = _canonical_facts(job.get("canonicalFacts"))
         if any(summary["endChapter"] == end and summary.get("sourceHash") == source_hash
                for summary in facts["volumeSummaries"]):
             return
@@ -1920,7 +2173,9 @@ class PipelineRuntime:
         if summary is None:
             raise LLMError(f"第{start}–{end}章卷摘要格式无效，已保存正文和断点，可以继续归档。",
                            code="VOLUME_SUMMARY_INVALID", status=502)
-        if not await _write(self.store.save_volume_summary, job_id, end, source_hash, summary):
+        if not await _write(self.store.save_volume_summary, job_id, end, source_hash, summary,
+                            expected_facts_generation=job["factsGeneration"],
+                            expected_input_versions=fact_input_versions(snapshot["chapters"], end + 1)):
             raise LLMError(f"第{start}–{end}章在归档期间有变动，请从断点继续。", code="VOLUME_SOURCE_CHANGED", status=409)
         await self._log(job_id, "info", "volume_archive", f"已完成第 {start}–{end} 章卷摘要归档。")
 
@@ -2125,16 +2380,24 @@ class PipelineRuntime:
                     raise LLMError("终审返修期间源稿已变更，请重试。", code="AUDIT_SOURCE_CHANGED",
                                    status=409, retryable=True)
 
-    async def _audit_snapshot(self, job_id, outlines):
-        detail = await asyncio.to_thread(self.store.job_detail, job_id, public=False)
+    async def _audit_snapshot(self, job_id, outlines, before, archive_config, *, story_ledger, rolling_arc_outlines):
+        detail = await self._fresh_arc_snapshot(job_id, before, archive_config, story_ledger=story_ledger,
+                                                include_missing=rolling_arc_outlines, restore_stage="full_audit")
         job, chapters = detail["job"], detail["chapters"]
         facts = _canonical_facts(job.get("canonicalFacts"))
         diagnostics = await asyncio.to_thread(collect_book_diagnostics, job, chapters, facts, outlines, saved_arc_plans(job))
         return job, chapters, facts, diagnostics
 
     async def _audit(self, job, outlines, config, auxiliary, long_memory, *, rolling_arc_outlines=False, story_ledger=False,
-                     write_config=None):
+                     write_config=None, archive_config=None):
         job_id, next_chapter = job["id"], job["totalChapters"] + 1
+        archive_config = archive_config or auxiliary
+
+        async def snapshot():
+            return await self._audit_snapshot(job_id, outlines, next_chapter, archive_config,
+                                              story_ledger=story_ledger, rolling_arc_outlines=rolling_arc_outlines)
+
+        await self.ensure_facts_current(job_id)
         await self._checkpoint(job_id, "full_audit", nextChapter=next_chapter)
         await self._set_stage(job_id, "full_audit", 95)
         await self._boundary_interrupt(job_id, config.get("testScenario"), "full_audit")
@@ -2147,7 +2410,7 @@ class PipelineRuntime:
                     **chapter, "title": fixed, "titleCheck": {"planned": title, "final": fixed, "method": "local",
                                                             "conflicts": conflicts},
                 }, track_author_edit=False, expected_chapter=chapter)
-        job, chapters, facts, diagnostics = await self._audit_snapshot(job_id, outlines)
+        job, chapters, facts, diagnostics = await snapshot()
         cache = _dict(job.get("auditCache"))
         matching = cache.get("auditInputHash") == diagnostics["auditInputHash"] and isinstance(cache.get("report"), dict)
         if matching and cache.get("state") == "final" and cache.get("version") == 2:
@@ -2174,7 +2437,7 @@ class PipelineRuntime:
             await self._repair_audit_chapters(job, outlines, chapters, remaining, write_config or config,
                                               auxiliary, long_memory, rolling_arc_outlines=rolling_arc_outlines,
                                               story_ledger=story_ledger)
-            job, chapters, facts, diagnostics = await self._audit_snapshot(job_id, outlines)
+            job, chapters, facts, diagnostics = await snapshot()
             if not stale_target and cache.get("auditInputHash") == diagnostics["auditInputHash"]:
                 report = cache["report"]
             start_attempt = min(attempts, max(1, int(_number(cache.get("attempt"), 1)) + 1))
@@ -2219,7 +2482,7 @@ class PipelineRuntime:
             await self._log(job_id, "warn", "full_audit", f"全书终审第 {attempt} 次存在阻塞问题，正在复修受影响章节...")
             await self._repair_audit_chapters(job, outlines, chapters, targets, write_config or config, auxiliary, long_memory,
                                               rolling_arc_outlines=rolling_arc_outlines, story_ledger=story_ledger)
-            job, chapters, facts, diagnostics = await self._audit_snapshot(job_id, outlines)
+            job, chapters, facts, diagnostics = await snapshot()
         return report
 
     async def _completion_gate(self, job, report, word_range, *, outlines=None):

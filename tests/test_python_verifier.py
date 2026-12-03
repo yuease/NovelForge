@@ -4,12 +4,13 @@ import tempfile
 import unittest
 from contextlib import aclosing
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
 from novel_forge import verifier
 from novel_forge.llm import LLMError, reset_mock_state, reset_provider_circuit_state
-from novel_forge.storage import Store
+from novel_forge.storage import StorageError, Store
 
 
 _MODEL = {"provider": "openai", "baseUrl": "http://127.0.0.1:6815/v1", "maxRetries": 0}
@@ -41,6 +42,44 @@ class VerifierParserTests(unittest.TestCase):
 
 
 class VerifierTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_empty_delta_is_distinct_from_absent_or_invalid(self):
+        base = {"passed": True, "issues": [], "aiIssues": []}
+        for raw, expected in ((base, None), ({**base, "factsDelta": "invalid"}, None),
+                              ({**base, "factsDelta": {}}, {})):
+            client = await self.client(lambda _: _reply(raw))
+            result = await verifier.verify_chapter(chapter_number=1, chapter_text=_PROSE, min_words=0,
+                                                   llm_config=_MODEL, client=client, story_ledger=True)
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["factsDelta"], expected)
+
+    async def test_downstream_verifies_only_prior_fact_sources_and_honors_dirty_prefixes(self):
+        chapters = [{"chapterNumber": n, "content": _PROSE} for n in range(1, 4)]
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            job = store.create_job()["id"]
+            for row in chapters:
+                n = row["chapterNumber"]
+                store.save_chapter(job, n, row, facts_delta={"items": {str(n): {"owner": "甲"}}})
+            facts = store.get_canonical_facts(job)
+        with patch.object(verifier, "verify_chapter", return_value={"passed": True}) as verify:
+            result = await verifier.recheck_downstream_chapters(
+                changed_from_chapter=1, chapters=chapters, canonical_facts=facts, strict_review_result=True,
+            )
+            self.assertEqual(result, {"changedFromChapter": 1, "checkedCount": 2, "affectedChapters": []})
+            self.assertEqual([set(call.kwargs["canonical_facts"]["items"]) for call in verify.await_args_list],
+                             [{"1"}, {"1", "2"}])
+            self.assertTrue(all(call.kwargs["strict_review_result"] is True for call in verify.await_args_list))
+            await verifier.recheck_downstream_chapters(changed_from_chapter=2, chapters=chapters, canonical_facts=facts)
+            self.assertIs(verify.await_args.kwargs["strict_review_result"], False)
+            chapters[1]["factsStale"] = True
+            with self.assertRaises(StorageError) as stale:
+                await verifier.recheck_downstream_chapters(changed_from_chapter=1, chapters=chapters)
+            self.assertEqual(stale.exception.details, {"staleChapters": [2]})
+            self.assertEqual((await verifier.recheck_downstream_chapters(
+                changed_from_chapter=3, chapters=chapters,
+            ))["checkedCount"], 0)
+            self.assertEqual(verify.await_count, 3)
+
     async def test_invalid_fact_callback_aborts_verification(self):
         client = await self.client(lambda _: _reply({"passed": True, "issues": [], "aiIssues": []}))
 

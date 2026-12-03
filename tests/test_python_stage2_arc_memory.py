@@ -386,10 +386,17 @@ class Stage2PipelineTests(unittest.IsolatedAsyncioTestCase):
         job = self.store.update_job(job_id, {"bookPlan": {"title": "前版总纲"}, "arcPlans": arcs,
                                             "canonicalFacts": {"arcSummaries": rows}})
         reply = {"text": json.dumps(candidate(11, 5, skeleton=REPEATED_SKELETON))}
-        with patch.object(self.runtime, "_llm", new=AsyncMock(return_value=reply)) as llm:
+
+        def respond(_job_id, stage, *_args, **_kwargs):
+            if stage == "arc_archive":
+                return {"text": json.dumps({"mainline": "已归档剧情", "skeleton": REPEATED_SKELETON})}
+            self.assertEqual(stage, "chapter_outlines")
+            return reply
+
+        with patch.object(self.runtime, "_llm", new=AsyncMock(side_effect=respond)) as llm:
             await self.runtime._plan_arc(job, arcs, {}, 11, {"provider": "mock"}, {"provider": "mock"}, long_memory=True)
-        self.assertEqual(llm.await_count, 2)
-        first, retry = [call.args[3] for call in llm.await_args_list]
+        self.assertEqual([call.args[1] for call in llm.await_args_list], ["arc_archive"] * 2 + ["chapter_outlines"] * 2)
+        first, retry = [call.args[3] for call in llm.await_args_list if call.args[1] == "chapter_outlines"]
         self.assertNotIn("上次校验未通过", first["prompt"])
         self.assertIn("上次校验未通过：叙事骨架", retry["prompt"])
         self.assertTrue(all(prompt_tokens(prompt) <= TOKEN_LIMIT for prompt in (first, retry)))

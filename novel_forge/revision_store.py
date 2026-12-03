@@ -1,21 +1,36 @@
 """Durable snapshots and isolated work products for manuscript revision."""
 
 import json
+import os
 import sqlite3
-from contextlib import closing
+import threading
+import weakref
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
 from uuid import uuid4
 
 from .revision_checks import compact_json
+from .storage import FileLockBusy, StorageError, exclusive_file_lock
+
+
+_book_locks = weakref.WeakValueDictionary()
+_book_locks_guard = threading.Lock()
+_ownership_fields = ("status", "ownerId", "ownerEpoch")
 
 
 def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+class RevisionBusinessConflict(RuntimeError):
+    pass
+
+
 class RevisionStore:
     def __init__(self, path):
-        self.path = path
+        self.path = Path(path).resolve()
         with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
@@ -35,10 +50,68 @@ class RevisionStore:
                     PRIMARY KEY(run_id, kind, slot)
                 );
             """)
-            db.execute(
-                """UPDATE revision_runs SET status='paused'
-                   WHERE status='running' AND json_extract(metadata, '$.workflowVersion')=2"""
-            )
+
+    @contextmanager
+    def book_lock(self, job_id):
+        key = sha256(compact_json([os.path.normcase(str(self.path)), job_id]).encode("utf-8")).hexdigest()
+        with _book_locks_guard:
+            local = _book_locks.get(key) or threading.Lock()
+            _book_locks[key] = local
+        if not local.acquire(blocking=False):
+            raise FileLockBusy(job_id)
+        try:
+            with exclusive_file_lock(self.path.with_name(f".revision-{key}.lock")):
+                yield
+        finally:
+            local.release()
+
+    def recover_interrupted_runs(self) -> int:
+        with closing(self.connect()) as db:
+            jobs = db.execute(
+                "SELECT DISTINCT job_id FROM revision_runs WHERE status='running' "
+                "AND json_extract(metadata, '$.workflowVersion')=2"
+            ).fetchall()
+        count = 0
+        for job_id, in jobs:
+            try:
+                with self.book_lock(job_id), closing(self.connect()) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    rows = db.execute(
+                        "SELECT id, metadata FROM revision_runs WHERE job_id=? AND status='running' "
+                        "AND json_extract(metadata, '$.workflowVersion')=2", (job_id,),
+                    ).fetchall()
+                    for run_id, raw in rows:
+                        record = json.loads(raw)
+                        record.update(ownerId=None, ownerEpoch=record.get("ownerEpoch", 0) + 1,
+                                      pauseRequested=False, updatedAt=timestamp())
+                        count += db.execute(
+                            "UPDATE revision_runs SET status='paused', metadata=? WHERE id=? AND status='running'",
+                            (compact_json(record), run_id),
+                        ).rowcount
+            except FileLockBusy:
+                continue
+        return count
+
+    def claim_run(self, run_id, *, expected_status, expected_epoch, owner_id, **settings):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT job_id,status,metadata FROM revision_runs WHERE id=?", (run_id,)).fetchone()
+            if row is None:
+                raise StorageError("修订任务归属已变化。", 409, "REVISION_OWNER_CONFLICT")
+            job_id, status, raw = row
+            current = json.loads(raw)
+            epoch = current.get("ownerEpoch", 0)
+            busy = db.execute(
+                "SELECT 1 FROM revision_runs WHERE job_id=? AND id!=? AND status='running' "
+                "AND json_extract(metadata, '$.workflowVersion')=2 LIMIT 1", (job_id, run_id),
+            ).fetchone()
+            if (current.get("workflowVersion") != 2 or status != expected_status or status == "running"
+                    or epoch != expected_epoch or busy or not owner_id):
+                raise StorageError("修订任务归属已变化。", 409, "REVISION_OWNER_CONFLICT")
+            epoch += 1
+            current.update(settings, ownerId=owner_id, ownerEpoch=epoch, updatedAt=timestamp())
+            db.execute("UPDATE revision_runs SET status='running',metadata=? WHERE id=?", (compact_json(current), run_id))
+        return owner_id, epoch
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=8)
@@ -157,7 +230,7 @@ class RevisionStore:
                 ).fetchone()
                 if result:
                     metadata["candidateHash"] = result[0]
-        return {"id": run_id, "jobId": row[0], "status": row[1], **metadata}
+        return {"ownerId": None, "ownerEpoch": 0, **metadata, "id": run_id, "jobId": row[0], "status": row[1]}
 
     def latest(self, job_id):
         with closing(self.connect()) as db:
@@ -176,7 +249,7 @@ class RevisionStore:
             ).fetchone()
         return self.get(row[0]) if row else None
 
-    def record_failure(self, run_id, message, diagnostic, *, code, http_status=None, details=None):
+    def record_failure(self, run_id, message, diagnostic, *, code, http_status=None, details=None, expected=None):
         record = self.get(run_id)
         products = []
         event_id = None
@@ -189,9 +262,9 @@ class RevisionStore:
             }
             event_id = uuid4().hex
             products.append(("editor-failure", event_id, event))
-        self.commit_revision(run_id, products=products, status="error", error=message, pauseRequested=False,
-                             failureEvent=event_id)
-        return record["jobId"]
+        if self.commit_revision(run_id, expected=expected, products=products, status="error", error=message, errorCode=code,
+                                pauseRequested=False, failureEvent=event_id):
+            return record["jobId"]
 
     def backfill_editor_failures(self):
         """Queue each book's current failed run once, including failures from before this release."""
@@ -235,12 +308,9 @@ class RevisionStore:
                 """, (run_id,)).fetchone()
         return (row[0], json.loads(row[1])) if row else None
 
-    def update(self, run_id, status=None, **patch):
-        with closing(self.connect()) as db, db:
-            row = db.execute("SELECT status,metadata FROM revision_runs WHERE id=?", (run_id,)).fetchone()
-            data = {**json.loads(row[1]), **patch, "updatedAt": timestamp()}
-            db.execute("UPDATE revision_runs SET status=?,metadata=? WHERE id=?",
-                       (status or row[0], compact_json(data), run_id))
+    def update(self, run_id, status=None, *, expected=None, **patch):
+        if not self.commit_revision(run_id, expected=expected, status=status, **patch):
+            raise StorageError("修订任务归属已变化。", 409, "REVISION_OWNER_CONFLICT")
 
     def snapshot(self, run_id):
         with closing(self.connect()) as db:
@@ -258,8 +328,28 @@ class RevisionStore:
         self.save_products(run_id, [(kind, slot, value)])
 
     def save_products(self, run_id, products):
+        products = list(products)
         with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status,metadata FROM revision_runs WHERE id=?", (run_id,)).fetchone()
+            if row and row[0] == "running" and json.loads(row[1]).get("workflowVersion") == 2:
+                for kind, _, _ in products:
+                    prefix = "candidate-evaluation-history-"
+                    if kind != "candidate-evaluation" and not (kind.startswith(prefix) and kind[len(prefix):].isdecimal()):
+                        raise StorageError("运行中的修订产物需要当前任务归属。", 409, "REVISION_OWNER_CONFLICT")
             self._write_products(db, run_id, products)
+
+    def mark_editor_failure_delivered(self, run_id, slot, diagnosis_id):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT payload FROM revision_units WHERE run_id=? AND kind='editor-failure' AND slot=?",
+                (run_id, str(slot)),
+            ).fetchone()
+            if row:
+                event = json.loads(row[0])
+                if event.get("diagnosisId") == diagnosis_id and event.get("delivered") is None:
+                    self._write_products(db, run_id, [("editor-failure", slot, {**event, "delivered": True})])
 
     @staticmethod
     def _write_products(db, run_id, products):
@@ -279,14 +369,33 @@ class RevisionStore:
         """Publish products and their workflow state together, rejecting old inputs."""
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            old_status, metadata = db.execute(
+            row = db.execute(
                 "SELECT status,metadata FROM revision_runs WHERE id=?", (run_id,),
             ).fetchone()
+            if row is None:
+                return False
+            old_status, metadata = row
             current = json.loads(metadata)
-            if expected and any(current.get(key) != value for key, value in expected.items()):
+            v2 = current.get("workflowVersion") == 2
+            view = {"ownerId": None, "ownerEpoch": 0, **current, "status": old_status}
+            expected = expected or {}
+            owned = False
+            if v2 and old_status == "running":
+                owned = bool(view["ownerId"]) and all(
+                    key in expected and expected[key] == view[key] for key in _ownership_fields
+                )
+                if not owned:
+                    return False
+            if v2 and status == "running" and old_status != "running":
+                return False
+            if any(key in patch for key in _ownership_fields) or any(view.get(key) != value for key, value in expected.items()):
+                if owned:
+                    raise RevisionBusinessConflict("原文、台账或返修批次版本已变化，请继续当前断点。")
                 return False
             self._write_products(db, run_id, products)
             current.update(patch, updatedAt=timestamp())
+            if v2 and old_status == "running" and status not in (None, "running"):
+                current["ownerId"] = None
             db.execute("UPDATE revision_runs SET status=?,metadata=? WHERE id=?",
                        (status or old_status, compact_json(current), run_id))
         return True

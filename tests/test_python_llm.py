@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import os
 import tempfile
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import httpx
 
 from novel_forge import llm
+from novel_forge.http_bounds import BodyLimits
 from novel_forge.providers import sync_provider_models
 from novel_forge.storage import Store
 
@@ -50,6 +52,49 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def client(self, handler):
         return await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    async def test_nonstream_body_overflow_is_closed_and_never_replayed(self):
+        streams = []
+
+        class ResponseStream(httpx.AsyncByteStream):
+            closed = False
+
+            async def __aiter__(self):
+                yield gzip.compress(b"test-only-secret " * 100_000)
+
+            async def aclose(self):
+                self.closed = True
+
+        def upstream(request):
+            self.assertEqual(request.url.host, "127.0.0.1")
+            self.assertEqual(request.headers["Accept-Encoding"], "identity")
+            stream = ResponseStream()
+            streams.append(stream)
+            return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=stream)
+
+        client = await self.client(upstream)
+        with (patch("novel_forge.llm.GENERATION", BodyLimits(4096, 64)),
+              self.assertRaises(llm.LLMError) as rejected):
+            await llm.call_llm(**OPTIONS, client=client, prompt="test", max_retries=4)
+        self.assertEqual((rejected.exception.status, rejected.exception.code), (502, "UPSTREAM_BODY_TOO_LARGE"))
+        self.assertFalse(rejected.exception.retryable)
+        self.assertNotIn("test-only-secret", str(rejected.exception))
+        self.assertEqual(len(streams), 1)
+        self.assertTrue(streams[0].closed)
+        self.assertFalse(client.is_closed)
+
+    async def test_oversized_429_still_uses_retry_headers_and_drops_body(self):
+        requests = []
+
+        def upstream(request):
+            requests.append(request)
+            return httpx.Response(429, headers={"Retry-After": "7"}, content=b"test-secret" * 8_000)
+
+        with self.assertRaises(llm.LLMError) as limited:
+            await llm.call_llm(**OPTIONS, client=await self.client(upstream), prompt="test", max_retries=3)
+        self.assertEqual((limited.exception.status, limited.exception.retry_after_ms), (429, 7000))
+        self.assertNotIn("test-secret", str(limited.exception))
+        self.assertEqual(len(requests), 1)
 
     async def test_deepseek_connection_and_saved_credentials_are_bound_to_origin(self):
         store = Store(Path(self.enterContext(tempfile.TemporaryDirectory())))

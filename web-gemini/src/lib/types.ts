@@ -632,6 +632,7 @@ export interface ChapterRecord {
   summary?: string
   status?: string
   verified?: boolean
+  factsStale?: boolean
   verification?: ChapterVerification | null
   titleCheck?: ChapterTitleCheck | null
   authorEdited?: boolean
@@ -639,6 +640,64 @@ export interface ChapterRecord {
   issues?: string[]
   updatedAt?: string
   version?: string
+}
+
+export type DownstreamAuditIssue =
+  | string
+  | {
+      severity?: 'error' | 'warning' | 'info' | string
+      category?: string
+      message?: string
+      quote?: string
+      suggestion?: string
+    }
+
+export interface DownstreamAffectedChapter {
+  chapterNumber: number
+  issues: DownstreamAuditIssue[]
+  summary?: string
+}
+
+export interface DownstreamAuditResult {
+  changedFromChapter: number
+  checkedCount: number
+  affectedChapters: DownstreamAffectedChapter[]
+}
+
+export interface DownstreamCheckError {
+  code: string
+  message: string
+  retryable: boolean
+  staleChapters?: number[]
+}
+
+export type DownstreamCheckState =
+  | {
+      status: 'not_requested'
+      chapterVersion: string
+      error: null
+    }
+  | {
+      status: 'succeeded'
+      chapterVersion: string
+      error: null
+    }
+  | {
+      status: 'failed'
+      chapterVersion: string | null
+      error: DownstreamCheckError
+    }
+
+export interface UpdateChapterResponse {
+  chapter: ChapterRecord
+  verification?: ChapterVerification | null
+  downstreamAudit?: DownstreamAuditResult | null
+  downstreamCheck?: DownstreamCheckState
+}
+
+export interface RecheckDownstreamResponse {
+  downstreamCheck: DownstreamCheckState
+  downstreamAudit: DownstreamAuditResult | null
 }
 
 export interface FactEntry {

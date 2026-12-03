@@ -1,4 +1,5 @@
 import json
+import multiprocessing
 import os
 import select
 import socket
@@ -18,11 +19,93 @@ from fastapi.testclient import TestClient
 
 from novel_forge.app import create_app
 from novel_forge.revision_checks import fingerprint
-from novel_forge.revision_store import RevisionStore
-from novel_forge.storage import Store
+from novel_forge.revision_store import RevisionBusinessConflict, RevisionStore
+from novel_forge.storage import FileLockBusy, StorageError, Store
 
 
 STAMP = "2025-01-01T00:00:00.000Z"
+
+
+def claim_in_child(path, entered, park):
+    store = RevisionStore(path)
+    with store.book_lock("book"):
+        store.claim_run("run", expected_status="paused", expected_epoch=0, owner_id="child")
+        entered.set()
+        park.wait(20)
+
+
+class RevisionOwnershipStorageTests(unittest.TestCase):
+    def test_live_process_is_skipped_then_crash_is_recovered_and_fenced(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "revision.sqlite3"
+        store = RevisionStore(path)
+        store.create("run", "book", {}, {"workflowVersion": 2, "status": "legacy-metadata"})
+        store.create("other", "different-book", {}, {"workflowVersion": 2})
+        context = multiprocessing.get_context("spawn")
+        entered, park = context.Event(), context.Event()
+        process = context.Process(target=claim_in_child, args=(path, entered, park))
+        process.start()
+        try:
+            self.assertTrue(entered.wait(15), process.exitcode)
+            peer = RevisionStore(path)
+            self.assertEqual(peer.get("run")["status"], "running")
+            self.assertEqual(peer.recover_interrupted_runs(), 0)
+            with self.assertRaises(FileLockBusy), peer.book_lock("book"):
+                self.fail("A second process held the same book lock")
+            with peer.book_lock("different-book"):
+                peer.claim_run("other", expected_status="paused", expected_epoch=0, owner_id="other")
+                self.assertEqual(store.recover_interrupted_runs(), 0)
+        finally:
+            process.terminate()
+            process.join(5)
+            if process.is_alive():
+                process.kill()
+                process.join()
+            process.close()
+
+        self.assertEqual(store.recover_interrupted_runs(), 2)
+        paused = store.get("run")
+        self.assertEqual((paused["status"], paused["ownerId"], paused["ownerEpoch"]), ("paused", None, 2))
+        self.assertEqual(store.recover_interrupted_runs(), 0)
+        with store.book_lock("book"):
+            with self.assertRaises(StorageError) as wrong_epoch:
+                store.claim_run("run", expected_status="paused", expected_epoch=1, owner_id="new")
+            self.assertEqual(wrong_epoch.exception.code, "REVISION_OWNER_CONFLICT")
+            owner, epoch = store.claim_run("run", expected_status="paused", expected_epoch=2, owner_id="new")
+            self.assertEqual((owner, epoch), ("new", 3))
+            stale = {"status": "running", "ownerId": "child", "ownerEpoch": 1}
+            self.assertFalse(store.commit_revision("run", expected=stale, status="ready",
+                                                   products=[("v2-result", 1, {"obsolete": True})]))
+            self.assertIsNone(store.record_failure("run", "late", "late", code="LATE", expected=stale))
+            self.assertIsNone(store.load("run", "v2-result", 1))
+            for operation in (lambda: store.update("run", done=5),
+                              lambda: store.save("run", "ledger-draft", "old", {}),
+                              lambda: store.save_products("run", [("candidate-evaluation", 0, {}), ("v2-result", 0, {})])):
+                with self.assertRaises(StorageError) as rejected:
+                    operation()
+                self.assertEqual(rejected.exception.code, "REVISION_OWNER_CONFLICT")
+            self.assertFalse(store.commit_revision("run", done=5))
+            receipt = {"status": "running", "ownerId": owner, "ownerEpoch": epoch}
+            with self.assertRaises(RevisionBusinessConflict):
+                store.commit_revision("run", expected={**receipt, "ledgerVersion": 7}, done=1)
+            self.assertTrue(store.commit_revision("run", expected=receipt, status="ready", done=1))
+        self.assertEqual(store.get("run")["ownerEpoch"], epoch)
+        self.assertEqual(store.get("run")["status"], "ready")
+        self.assertIsNone(store.get("run")["ownerId"])
+
+    def test_failure_delivery_updates_only_matching_diagnosis_during_run(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "revision.sqlite3"
+        store = RevisionStore(path)
+        store.create("run", "book", {}, {"workflowVersion": 2})
+        event = {"message": "原始错误", "diagnosisId": "new", "delivered": None}
+        store.save("run", "editor-failure", "event", event)
+        with store.book_lock("book"):
+            store.claim_run("run", expected_status="paused", expected_epoch=0, owner_id="new")
+            store.mark_editor_failure_delivered("run", "event", "old")
+            self.assertEqual(store.load("run", "editor-failure", "event"), event)
+            store.mark_editor_failure_delivered("run", "event", "new")
+            self.assertEqual(store.load("run", "editor-failure", "event"), {**event, "delivered": True})
+            store.save("run", "candidate-evaluation", 1, {"status": "completed"})
+            self.assertEqual(store.load("run", "candidate-evaluation", 1), {"status": "completed"})
 
 
 def seed(store, revision, job_id, *, complete, status="completed", total=1, llm_config=None):
@@ -95,7 +178,8 @@ class RevisionApplyReceiptTests(unittest.TestCase):
                 response = self.client.post(f"{self.base}/{self.run}/{action}", json={})
                 self.assertEqual(response.status_code, 409, response.text)
                 self.assertIn("最新修订", response.text)
-        self.archive.update(self.run, "running")
+        with self.archive.book_lock(self.job):
+            self.archive.claim_run(self.run, expected_status="ready", expected_epoch=0, owner_id="fixture")
         response = self.client.post(f"{self.base}/new/resume", json={})
         self.assertEqual(response.status_code, 409, response.text)
         self.assertIn("最新修订", response.text)

@@ -193,13 +193,17 @@ class AuditPipelineTests(unittest.IsolatedAsyncioTestCase):
                 if edit:
                     self.store.save_chapter(job["id"], 1, chapter(1, "人工已经改写。"))
                 resumed = PipelineRuntime(Store(self.directory))
-                with patch.object(resumed, "_llm", return_value=model_reply(PASS)) as judge, patch.object(
+                def reply(_job_id, stage, *_args, **_kwargs):
+                    return model_reply({} if stage == "fact_extraction" else PASS)
+
+                with patch.object(resumed, "_llm", side_effect=reply) as judge, patch.object(
                     resumed, "_request_drift_patch", return_value=correction(1)
                 ) as repair:
                     result = await resumed._audit(job, {}, {}, {}, False)
                 self.assertTrue(result["passed"])
                 self.assertEqual(repair.await_count, 0 if edit else 1)
-                judge.assert_awaited_once()
+                self.assertEqual([call.args[1] for call in judge.await_args_list],
+                                 ["fact_extraction", "fact_extraction", "full_audit"])
                 self.assertIn("人工已经改写" if edit else "向北", self.store.get_chapter(job["id"], 1)["content"])
 
     async def test_audit_extraction_and_commit_conflicts_leave_target_pending(self):
@@ -447,11 +451,15 @@ class AuditPipelineTests(unittest.IsolatedAsyncioTestCase):
                         facts={"driftLedger": [drift(1, "value", VALUE_LINE)]})
         response = {"patches": [{"driftId": "value-1", "confirmed": True, "find": VALUE_LINE,
                                  "replace": VALUE_LINE.replace("九十", "八十"), "reason": "统一银币数"}]}
-        with patch.object(self.runtime, "_llm", return_value=model_reply(PASS)) as ask, patch.object(
+        def reply(_job_id, stage, *_args, **_kwargs):
+            return model_reply({} if stage == "fact_extraction" else PASS)
+
+        with patch.object(self.runtime, "_llm", side_effect=reply) as ask, patch.object(
             self.runtime, "_request_drift_patch", return_value=model_reply(response)
         ) as patch_call:
             report = await self.runtime._audit(job, {}, job["llmConfig"], job["llmConfig"], False)
-        self.assertEqual(ask.await_count, 2)
+        self.assertEqual([call.args[1] for call in ask.await_args_list],
+                         ["full_audit", "fact_extraction", "full_audit"])
         patch_call.assert_awaited_once()
         self.assertTrue(report["passed"])
         self.assertEqual(report["unresolvedDrifts"], [])
@@ -463,7 +471,15 @@ class AuditPipelineTests(unittest.IsolatedAsyncioTestCase):
                  for n in range(1, 8)]
         plans = repeating_arcs()
         job = self.seed(saved, plans=plans)
-        with patch.object(self.runtime, "_llm", return_value=model_reply(PASS)) as ask, patch.object(
+        def reply(_job_id, stage, *_args, **_kwargs):
+            if stage == "arc_archive":
+                return model_reply({"mainline": "主角揭开铁匣线索。", "skeleton": ["investigation", "reveal"]})
+            self.assertEqual(stage, "full_audit")
+            archives = self.store.get_canonical_facts(job["id"])["arcSummaries"]
+            self.assertEqual([row["endChapter"] for row in archives], list(range(1, 7)))
+            return model_reply(PASS)
+
+        with patch.object(self.runtime, "_llm", side_effect=reply) as ask, patch.object(
             self.runtime, "_repair_audit_chapters", new_callable=AsyncMock
         ) as repair:
             await self.runtime.start_job(job["id"])
@@ -478,7 +494,7 @@ class AuditPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gate["needsReviewChapters"], [1])
         self.assertEqual(gate["hardBlockerCount"], 0)
         repair.assert_not_awaited()
-        ask.assert_awaited_once()
+        self.assertEqual([call.args[1] for call in ask.await_args_list], ["arc_archive"] * 6 + ["full_audit"])
 
 
 if __name__ == "__main__":

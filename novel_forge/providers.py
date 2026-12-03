@@ -7,6 +7,7 @@ from typing import Protocol
 
 import httpx
 
+from .http_bounds import MODELS, MODELS_TOTAL, BodyLimits, BodyTooLarge, InvalidBodyEncoding, send_bounded
 from .openai_siwc import PROVIDER as SIWC, RESOURCE as SIWC_RESOURCE
 from .thinking_policy import thinking_capability
 
@@ -397,20 +398,29 @@ def _read_page(kind, body):
     return ids, (parameter, token) if body.get("has_more") and isinstance(token, str) and token else None
 
 
-async def _fetch_models(provider, definition, config, endpoint, client):
+async def _fetch_models(provider, definition, config, endpoint, client, *, page_limits=None, total_limits=None):
     kind, url, headers = _model_request(provider, definition, config, endpoint)
     ids, pages = [], set()
+    page_limits = page_limits or MODELS
+    total_limits = total_limits or MODELS_TOTAL
+    wire_remaining, decoded_remaining = total_limits.wire, total_limits.decoded
     try:
         async with asyncio.timeout(DISCOVERY_TIMEOUT):
             for _ in range(MAX_DISCOVERY_PAGES):
                 pages.add(url)
                 # Build an independent request so a caller's default auth/headers cannot be sent to another profile.
-                response = await client.send(httpx.Request("GET", url, headers=headers), auth=None, follow_redirects=False)
+                response = await send_bounded(
+                    client, httpx.Request("GET", url, headers=headers),
+                    limits=BodyLimits(min(page_limits.wire, wire_remaining), min(page_limits.decoded, decoded_remaining)),
+                    classify_statuses={401, 429},
+                )
                 if not response.is_success:
                     raise ProviderCatalogError(
                         f"供应商的模型列表请求失败（HTTP {response.status_code}）。可检查连接，或使用已保存的模型。",
                         502, "MODEL_SYNC_FAILED",
                     )
+                wire_remaining -= response.extensions["bounded_wire_bytes"]
+                decoded_remaining -= len(response.content)
                 models, cursor = _read_page(kind, response.json())
                 ids.extend(models)
                 if cursor is None:
@@ -418,7 +428,9 @@ async def _fetch_models(provider, definition, config, endpoint, client):
                 url = url.copy_set_param(*cursor)
                 if url in pages:
                     break
-    except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError) as exc:
+    except BodyTooLarge:
+        raise ProviderCatalogError("供应商的模型列表超过大小限制。", 502, "UPSTREAM_BODY_TOO_LARGE") from None
+    except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError, RecursionError, InvalidBodyEncoding) as exc:
         raise ProviderCatalogError("暂时无法读取供应商的模型列表，可继续使用已保存的模型。", 502, "MODEL_SYNC_FAILED") from exc
 
     ids = normalize_model_ids([model for model in ids if isinstance(model, str) and not _MODEL_EXCLUSION.search(model)])

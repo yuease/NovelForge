@@ -1,25 +1,20 @@
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from .openai_siwc import COOKIE, PREFIX, TTL, SiwcError, allowed_return_origin, is_loopback, listen_port
+from .local_access import allowed_origin, has_loopback_peer, local_authority, socket_port
+from .openai_siwc import COOKIE, PREFIX, TTL, SiwcError
 
 
 _HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 
 def _local(request, *, canonical=False):
-    server = request.scope.get("server")
-    port = listen_port(server)
-    peer = request.client
-    host = request.headers.get("host", "")
-    if not peer or not is_loopback(peer.host):
+    port = socket_port(request.scope)
+    authority = local_authority(request.headers.get("host", ""))
+    if port is None or not has_loopback_peer(request.scope) or authority is None or authority[1] != port:
         raise SiwcError("SIWC_LOCAL_ONLY", 403, "ChatGPT 登录仅限本机访问。")
-    if canonical:
-        accepted = {f"127.0.0.1:{port}"} | ({"127.0.0.1"} if port == 80 else set())
-        if host not in accepted:
-            raise SiwcError("SIWC_LOCAL_ONLY", 403, "请使用本机 127.0.0.1 登录回调地址。")
-    else:
-        allowed_return_origin("http://" + host, port)
+    if canonical and authority[0] != "127.0.0.1":
+        raise SiwcError("SIWC_LOCAL_ONLY", 403, "请使用本机 127.0.0.1 登录回调地址。")
     return port
 
 
@@ -49,7 +44,9 @@ def siwc_router(job_payload):
         port = _local(request)
         payload = await job_payload(request)
         browser_origin = request.headers.get("origin") or "http://" + request.headers["host"]
-        origin = allowed_return_origin(payload.get("returnOrigin", browser_origin), port)
+        origin = payload.get("returnOrigin", browser_origin)
+        if not allowed_origin(origin, port, request.app.state.development_ports):
+            raise SiwcError("SIWC_RETURN_ORIGIN", 400, "登录只能返回本机工作台。")
         if origin != browser_origin:
             raise SiwcError("SIWC_RETURN_ORIGIN", 400, "登录返回地址须匹配当前工作台。")
         mode = payload.get("mode", "login")

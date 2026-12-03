@@ -20,12 +20,14 @@ import type {
   ProviderCatalogEntry,
   ProviderTestResult,
   PublicProviderConfig,
+  RecheckDownstreamResponse,
   RevisionAction,
   RevisionActionPayload,
   RevisionRun,
   RevisionSelection,
   SiwcStatus,
   ThinkingMode,
+  UpdateChapterResponse,
 } from './types'
 
 const API_BASE = '/api'
@@ -106,11 +108,13 @@ const editorPath = (jobId: string) => '/jobs/' + encodeURIComponent(jobId) + '/e
 export class ApiError extends Error {
   readonly code?: string
   readonly status?: number
+  readonly data?: Record<string, unknown>
 
-  constructor(message: string, code?: string, status?: number) {
+  constructor(message: string, code?: string, status?: number, data?: Record<string, unknown>) {
     super(message)
     this.code = code
     this.status = status
+    this.data = data
   }
 }
 
@@ -125,16 +129,20 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let errMsg = `请求失败 (${res.status})`
     let code: string | undefined
+    let data: Record<string, unknown> | undefined
     try {
-      const data = await res.json()
-      if (data?.error) errMsg = data.error
-      else if (data?.message) errMsg = data.message
-      if (typeof data?.code === 'string') code = data.code
+      const parsed = await res.json()
+      if (parsed && typeof parsed === 'object') {
+        data = parsed as Record<string, unknown>
+        if (typeof data.error === 'string' && data.error) errMsg = data.error
+        else if (typeof data.message === 'string' && data.message) errMsg = data.message
+        if (typeof data.code === 'string') code = data.code
+      }
     } catch {
       const text = await res.text().catch(() => '')
       if (text) errMsg = text
     }
-    throw new ApiError(errMsg, code, res.status)
+    throw new ApiError(errMsg, code, res.status, data)
   }
   return res.json() as Promise<T>
 }
@@ -327,10 +335,21 @@ export const api = {
       expectedTitle?: string
       expectedContent?: string
     }
-  ): Promise<{ chapter: ChapterRecord; verification?: unknown; downstreamAudit?: unknown }> {
+  ): Promise<UpdateChapterResponse> {
     return request(`/jobs/${encodeURIComponent(jobId)}/chapters/${chapterNumber}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
+    })
+  },
+
+  async recheckChapterDownstream(
+    jobId: string,
+    chapterNumber: number,
+    expectedVersion: string,
+  ): Promise<RecheckDownstreamResponse> {
+    return request(`/jobs/${encodeURIComponent(jobId)}/chapters/${chapterNumber}/downstream-audit`, {
+      method: 'POST',
+      body: JSON.stringify({ expectedVersion }),
     })
   },
 

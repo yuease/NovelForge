@@ -45,7 +45,7 @@ type Mode = 'full' | 'flash_only' | 'pro_only'
 const failedBatch = (batch: { timelineSummary?: string }) => /^JSON\s*解析失败/.test(batch.timelineSummary || '')
 
 export default function EvaluationPage() {
-  const { jobs, activeJob, loadJobDetails, onJobCreated } = useStudio()
+  const { jobs, activeJob, loadJobDetails, mergeJob, onJobCreated } = useStudio()
   const toast = useToast()
   const [importOpen, setImportOpen] = useState(false)
   const [importResult, setImportResult] = useState<ManuscriptImportResult | null>(null)
@@ -146,9 +146,25 @@ export default function EvaluationPage() {
   const repairReady = Boolean(repairMode && available(flash) && (repairMode === 'flash_only' || available(review)))
 
   useEffect(() => {
-    if (!activeJob?.id || !running) return
-    const t = window.setInterval(() => { void loadJobDetails(activeJob.id) }, 2500)
-    return () => window.clearInterval(t)
+    const jobId = activeJob?.id
+    if (!jobId || !running) return
+    let cancelled = false
+    let timer: number | null = null
+    const schedule = () => {
+      if (cancelled) return
+      timer = window.setTimeout(() => {
+        timer = null
+        if (cancelled) return
+        void loadJobDetails(jobId, { afterEvent: false }).finally(() => {
+          schedule()
+        })
+      }, 2500)
+    }
+    schedule()
+    return () => {
+      cancelled = true
+      if (timer !== null) window.clearTimeout(timer)
+    }
   }, [activeJob?.id, running, loadJobDetails])
 
   const allIssues: AiFlavorIssueItem[] = useMemo(() => (Array.isArray(report?.aiFlavorIssues) ? report.aiFlavorIssues : []), [report?.aiFlavorIssues])
@@ -170,7 +186,7 @@ export default function EvaluationPage() {
     })
     setError(null, targetJobId)
     try {
-      await api.evaluateJob(targetJobId, {
+      const evalRes = await api.evaluateJob(targetJobId, {
         mode: runMode,
         provider: runMode === 'pro_only' ? review.provider : flash.provider,
         flashProvider: flash.provider,
@@ -183,8 +199,9 @@ export default function EvaluationPage() {
           resume ? { resumeEvaluation: true } : { batchSize: 10, restartEvaluation: Boolean(checkpoint) }),
         background: true,
       })
+      if (evalRes?.job) mergeJob(evalRes.job)
       if (activeJobIdRef.current === targetJobId) {
-        await loadJobDetails(targetJobId)
+        await loadJobDetails(targetJobId, { afterEvent: true })
         if (activeJobIdRef.current === targetJobId) {
           toast(action === 'repair' ? '正在补跑失败批次' : resume ? '正在从断点继续评估' : '评估已在后台启动', 'success')
         }
@@ -213,15 +230,16 @@ export default function EvaluationPage() {
     })
     setError(null, targetJobId)
     try {
-      await api.deAiJob(targetJobId, {
+      const deAiRes = await api.deAiJob(targetJobId, {
         ...(chapterNumbers?.length ? { chapterNumbers } : { priorities: ['P0', 'P1'] }),
         provider: rewrite.provider,
         model: rewrite.model,
         useSavedConnection: usesSaved('rewrite'),
         background: true,
       })
+      if (deAiRes?.job) mergeJob(deAiRes.job)
       if (activeJobIdRef.current === targetJobId) {
-        await loadJobDetails(targetJobId)
+        await loadJobDetails(targetJobId, { afterEvent: true })
         if (activeJobIdRef.current === targetJobId) {
           toast(chapterNumbers?.length ? `已启动第 ${chapterNumbers.join('、')} 章原地润色` : '已启动严重/建议问题章节的快速润色', 'success')
         }
@@ -404,7 +422,7 @@ export default function EvaluationPage() {
         catalogLoading={catalogLoading}
         modelAvailable={available}
         modelsReady={rewriteReady && available(review) && !catalogLoading}
-        onApplied={() => loadJobDetails(activeJob.id)}
+        onApplied={() => loadJobDetails(activeJob.id, { afterEvent: true })}
       />
 
       {!report ? (

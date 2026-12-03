@@ -24,7 +24,16 @@ import {
   Alert, Badge, Button, Card, CardHeader, Checkbox, ChoiceCards, Disclosure, Divider, Field, Input,
   KeyValue, PageHeader, Select, Slider, Switch,
 } from '../components/ui'
-import { findProvider, isModelChoiceReady, ModelPicker, ModelSelect, resolveSelectedModel, useModelCatalog } from '../components/model/ModelPicker'
+import {
+  ensureProviderModels,
+  findProvider,
+  isModelChoiceReady,
+  ModelPicker,
+  ModelSelect,
+  resolveSelectedModel,
+  useModelCatalog,
+  useProviderDiscoveryState,
+} from '../components/model/ModelPicker'
 import { StagePolicyControls, cleanStageBudgets, cleanStageThinking, supportsThinkingPolicy } from '../components/model/StagePolicyControls'
 
 const GENRES = [
@@ -65,12 +74,14 @@ const SAMPLE = {
 }
 
 const MODEL_CHOICE_KEY = 'novel_forge_generation_choice'
-type ModelChoice = { provider: LLMProvider; model: string }
+type ModelChoice = { provider: LLMProvider; model: string; explicit?: boolean }
 
 function loadModelChoice(): ModelChoice | null {
   try {
     const saved = JSON.parse(localStorage.getItem(MODEL_CHOICE_KEY) || 'null')
-    if (typeof saved?.provider === 'string' && typeof saved?.model === 'string') return saved
+    if (typeof saved?.provider === 'string' && typeof saved?.model === 'string' && saved.model) {
+      return { provider: saved.provider as LLMProvider, model: saved.model, explicit: saved.explicit !== false }
+    }
   } catch { /* storage unavailable */ }
   return null
 }
@@ -120,34 +131,119 @@ export default function CreatePage() {
     consumePrefill()
   }, [prefill, consumePrefill, setDraft])
 
-  const { catalog, loading: catalogLoading, error: catalogError } = useModelCatalog()
+  const { catalog, loading: catalogLoading, refreshing: catalogRefreshing, catalogStale, error: catalogError, refresh: refreshCatalog } = useModelCatalog()
   const [modelChoice, setModelChoice] = useState<ModelChoice | null>(loadModelChoice)
-  const [lightChoice, setLightChoice] = useState<ModelChoice | null>(null)
+  const [lightChoice, setLightChoice] = useSessionState<ModelChoice | null>('nf_create_light_choice', null)
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto')
   const [stageThinking, setStageThinking] = useState<StageThinkingMap>({})
   const [budgetProfile, setBudgetProfile] = useState<BudgetProfile>('balanced')
   const [stageBudgets, setStageBudgets] = useState<StageBudgets>({})
-  const preferred = modelChoice && findProvider(catalog, modelChoice.provider)?.configured ? modelChoice.provider : catalog?.activeProvider
-  const provider: LLMProvider = preferred && findProvider(catalog, preferred)?.configured ? preferred : 'mock'
-  const available = findProvider(catalog, provider)?.models ?? []
-  const model = resolveSelectedModel(catalog, provider, modelChoice?.provider === provider && available.includes(modelChoice.model) ? modelChoice.model : '')
-  const lightModel = lightChoice?.provider === provider && available.includes(lightChoice.model) ? lightChoice.model : ''
-  const modelReady = isModelChoiceReady(catalog, provider, model)
+  const hasCatalog = Boolean(catalog && !catalogStale)
+  const isExplicitMainChoice = Boolean(modelChoice?.explicit && modelChoice.model)
+  const explicitMainProviderInvalid = Boolean(
+    hasCatalog && !catalogLoading && !catalogRefreshing && isExplicitMainChoice && !findProvider(catalog, modelChoice!.provider)?.configured,
+  )
+  const preferred = isExplicitMainChoice
+    ? modelChoice!.provider
+    : modelChoice && findProvider(catalog, modelChoice.provider)?.configured
+      ? modelChoice.provider
+      : catalog?.activeProvider
+  const provider: LLMProvider = preferred && (isExplicitMainChoice || findProvider(catalog, preferred)?.configured)
+    ? preferred
+    : 'mock'
+  const providerEntry = findProvider(catalog, provider)
+  const discoveryState = useProviderDiscoveryState(catalog, provider)
+  const available = Array.from(new Set([providerEntry?.selectedModel, ...(providerEntry?.models ?? [])].filter(Boolean) as string[]))
+  const hasExplicitMain = Boolean(isExplicitMainChoice && modelChoice!.provider === provider && modelChoice!.model)
+  const mainInCatalog = Boolean(modelChoice?.model && available.includes(modelChoice.model))
+
+  const hasExplicitLight = Boolean(lightChoice && lightChoice.model)
+  const lightProviderMismatch = Boolean(hasExplicitLight && lightChoice!.provider !== provider)
+  const lightInCatalog = Boolean(hasExplicitLight && !lightProviderMismatch && available.includes(lightChoice!.model))
+  const lightModel = hasExplicitLight ? lightChoice!.model : ''
+
+  const hasExplicitSelectionForProvider = Boolean(hasExplicitMain || (hasExplicitLight && !lightProviderMismatch))
+  const requiresDiscoveryConfirmation = Boolean(
+    hasCatalog && providerEntry?.configured && providerEntry.discoverySupported && hasExplicitSelectionForProvider,
+  )
+  const discoveryConfirmed = Boolean(
+    !requiresDiscoveryConfirmation
+    || discoveryState?.status === 'ready'
+    || (discoveryState?.status === 'loading' && Boolean(discoveryState.lastEntry)),
+  )
+  const discoveryPending = Boolean(
+    requiresDiscoveryConfirmation && (!discoveryState || (discoveryState.status === 'loading' && !discoveryState.lastEntry)),
+  )
+  const discoveryFallback = Boolean(hasCatalog && providerEntry?.configured && providerEntry.discoverySupported && discoveryState?.status === 'fallback')
+
+  useEffect(() => {
+    if (!hasCatalog || !providerEntry?.configured || !providerEntry.discoverySupported) return
+    if (hasExplicitSelectionForProvider && !discoveryConfirmed) {
+      ensureProviderModels(catalog, provider)
+      return
+    }
+    const wantedMain = modelChoice?.provider === provider ? modelChoice.model : ''
+    const wantedLight = lightChoice?.provider === provider ? lightChoice.model : ''
+    if ((wantedMain && !available.includes(wantedMain)) || (wantedLight && !available.includes(wantedLight))) {
+      ensureProviderModels(catalog, provider)
+    }
+  }, [hasCatalog, catalog, provider, providerEntry?.configured, providerEntry?.discoverySupported, hasExplicitSelectionForProvider, discoveryConfirmed, modelChoice, lightChoice, available])
+
+  const catalogUnavailable = Boolean(!catalogLoading && !catalogRefreshing && (catalogStale || catalogError) && (!hasCatalog || provider !== 'mock'))
+  const mainModelInvalid = Boolean(
+    explicitMainProviderInvalid
+    || (hasExplicitMain && hasCatalog && !catalogLoading && !catalogRefreshing && !discoveryPending && providerEntry?.configured && (!discoveryConfirmed || !mainInCatalog)),
+  )
+  const model = hasExplicitMain
+    ? modelChoice!.model
+    : resolveSelectedModel(catalog, provider, '')
+
+  const lightModelInvalid = Boolean(
+    lightProviderMismatch
+    || (hasExplicitLight && hasCatalog && !catalogLoading && !catalogRefreshing && !discoveryPending && (!providerEntry?.configured || !discoveryConfirmed || !lightInCatalog)),
+  )
+
+  const selectionPending = Boolean(catalogRefreshing || discoveryPending)
+  const selectionIssue = catalogUnavailable
+    ? '模型目录已更新或暂时无法读取，请重新加载模型目录以确认当前可用配置。'
+    : explicitMainProviderInvalid
+      ? '当前所选模型对应的供应商配置已失效或已切换，请重新选择可用模型。'
+      : mainModelInvalid
+        ? (discoveryFallback
+          ? `模型列表刷新失败，无法确认主模型「${model}」仍可用，请重试刷新列表或重新选择。`
+          : `所选主模型「${model}」在当前配置下不可用，请重新选择模型。`)
+        : lightProviderMismatch
+          ? `主供应商已切换，原辅助模型「${lightModel}」不再适用，请重新选择辅助模型或改回「与主模型相同」。`
+          : lightModelInvalid
+            ? (discoveryFallback
+              ? `模型列表刷新失败，无法确认辅助模型「${lightModel}」仍可用，请重试刷新列表或重新选择。`
+              : `所选辅助模型「${lightModel}」在当前配置下不可用，请重新选择或改回「与主模型相同」。`)
+            : null
+  const modelReady = Boolean(
+    hasCatalog
+    && !catalogUnavailable
+    && !selectionPending
+    && !mainModelInvalid
+    && !lightModelInvalid
+    && providerEntry?.configured
+    && Boolean(model)
+    && (provider === 'mock' || available.includes(model) || isModelChoiceReady(catalog, provider, model)),
+  )
 
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [premiseFocused, setPremiseFocused] = useState(false)
 
   function selectModel(nextProvider: LLMProvider, nextModel: string) {
-    const choice = { provider: nextProvider, model: nextModel }
+    const choice: ModelChoice = { provider: nextProvider, model: nextModel, explicit: true }
     setModelChoice(choice)
-    if (nextProvider !== provider) { setLightChoice(null); setThinkingMode('auto'); setStageThinking({}) }
+    if (nextProvider !== provider) { setThinkingMode('auto'); setStageThinking({}) }
     try { localStorage.setItem(MODEL_CHOICE_KEY, JSON.stringify(choice)) } catch { /* ignore */ }
   }
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!modelReady || catalogLoading || submitting) return
+    if (!modelReady || catalogLoading || submitting || selectionPending || catalogUnavailable || mainModelInvalid || lightModelInvalid) return
     setSubmitting(true)
     setError(null)
     try {
@@ -187,6 +283,7 @@ export default function CreatePage() {
       }
       const res = await api.createJob(payload)
       setDraft(DEFAULT_DRAFT)
+      setLightChoice(null)
       onJobCreated(res.job)
     } catch (err) {
       setError(messageOf(err, '启动创作失败'))
@@ -367,23 +464,43 @@ export default function CreatePage() {
                 actions={<Button size="sm" variant="ghost" onClick={() => navigate('models')}>管理</Button>}
               />
               <div className="grid gap-4">
-                <ModelPicker provider={provider} model={model} catalog={catalog} label="主模型" onChange={selectModel} disabled={submitting || catalogLoading} includeLegacy={false} />
-                {provider !== 'mock' && (
+                <ModelPicker provider={provider} model={model} catalog={catalog} label="主模型" onChange={selectModel} disabled={submitting || catalogLoading || catalogRefreshing} includeLegacy={mainModelInvalid} />
+                {(provider !== 'mock' || hasExplicitLight) && (
                   <ModelSelect
                     provider={provider}
                     model={lightModel}
-                    onChange={(v) => setLightChoice({ provider, model: v })}
+                    onChange={(v) => setLightChoice(v ? { provider, model: v, explicit: true } : null)}
                     catalog={catalog}
                     label="辅助模型"
                     emptyLabel="与主模型相同"
-                    disabled={submitting || catalogLoading}
-                    includeLegacy={false}
+                    disabled={submitting || catalogLoading || catalogRefreshing}
+                    includeLegacy={lightModelInvalid}
                     hint="审校、事实提取和字数调整可用更轻量的模型。"
                   />
                 )}
+                {selectionIssue && (
+                  <Alert
+                    tone="warning"
+                    action={catalogUnavailable ? (
+                      <Button size="sm" variant="secondary" onClick={() => void refreshCatalog()}>
+                        重新加载目录
+                      </Button>
+                    ) : lightProviderMismatch ? (
+                      <Button size="sm" variant="secondary" onClick={() => setLightChoice(null)}>
+                        改为与主模型相同
+                      </Button>
+                    ) : discoveryFallback && providerEntry?.discoverySupported ? (
+                      <Button size="sm" variant="secondary" onClick={() => ensureProviderModels(catalog, provider, true)}>
+                        重试获取列表
+                      </Button>
+                    ) : undefined}
+                  >
+                    {selectionIssue}
+                  </Alert>
+                )}
                 {catalogLoading && <p className="text-caption text-muted" role="status">正在读取已配置的模型…</p>}
-                {catalogError && <p className="text-caption text-warning" role="status">暂时无法读取模型目录，模拟模型仍可试用。</p>}
-                {provider === 'mock' && !catalogLoading && <p className="text-caption text-muted">模拟模型用于预览流程，不会调用外部服务。</p>}
+                {catalogError && !selectionIssue && <p className="text-caption text-warning" role="status">暂时无法读取模型目录，请重新加载目录后继续。</p>}
+                {provider === 'mock' && hasCatalog && !catalogLoading && <p className="text-caption text-muted">模拟模型用于预览流程，不会调用外部服务。</p>}
               </div>
 
               <Divider />
@@ -440,12 +557,16 @@ export default function CreatePage() {
                 block
                 className="mt-6"
                 loading={submitting}
-                disabled={!modelReady || catalogLoading}
+                disabled={!modelReady || catalogLoading || selectionPending}
                 icon={<Rocket className="size-5" />}
               >
                 {submitting ? '正在创建…' : '开始创作'}
               </Button>
-              {!modelReady && !catalogLoading && <p className="mt-2 text-center text-caption text-muted">请先选择可用的模型</p>}
+              {!modelReady && !catalogLoading && (
+                <p className="mt-2 text-center text-caption text-muted">
+                  {selectionPending ? '正在同步模型列表…' : selectionIssue ? '请先修正不可用的模型选择' : '请先选择可用的模型'}
+                </p>
+              )}
             </Card>
           </div>
         </aside>

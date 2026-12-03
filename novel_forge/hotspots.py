@@ -9,8 +9,10 @@ from pathlib import Path
 
 import httpx
 
+from .feed_transport import PUBLIC_FEEDS
+from .http_bounds import BodyTooLarge, InvalidBodyEncoding
 from .llm import DEFAULT_MAX_TOKENS, LLMError, _resolve_credentials, call_llm, output_was_truncated, protected_output_budget
-from .memes import _JsonCache, _http_client, _iso, _now_ms
+from .memes import _JsonCache, _iso, _now_ms, sync_integer, validate_custom_items
 from .providers import provider_requires_key
 from .verifier import _llm_options, parse_json_from_llm
 
@@ -710,32 +712,37 @@ def _normalize_items(raw, source_name, source_url, board_date, attempt_at):
 
 
 class HotspotsFeed:
-    def __init__(self, data_dir, *, client=None):
+    def __init__(self, data_dir, *, client=None, feed_policy=None):
         self._cache = _JsonCache(Path(data_dir) / "hotspots_cache.json", _empty_feed, _read_feed)
-        self.client = client
+        self._writer = asyncio.Lock()
+        # PipelineRuntime may pass a model client. Feeds use their own transport.
+        self.feed_policy = feed_policy or PUBLIC_FEEDS
 
     async def refresh_hotspots_feed(self, *, source_url=DEFAULT_FEED_URL, custom_items=None, board_date=None,
                                     source_name=_DEFAULT_SOURCE, timeout_ms=10_000, now=None, client=None):
+        sync_integer("timeoutMs", timeout_ms, 100, 30_000)
+        validate_custom_items(custom_items)
         attempt = _iso(_now_ms(now))
         date = board_date or attempt[:10]
-        async with self._cache.lock:
+        async with self._writer:
             old = await self._cache.load()
             try:
                 if custom_items is not None:
                     raw = custom_items
                 else:
                     async with asyncio.timeout(timeout_ms / 1000):
-                        async with _http_client(client if client is not None else self.client) as active:
-                            response = await active.get(source_url, headers={
+                        response = await self.feed_policy.get(
+                            source_url, headers={
                                 "User-Agent": "Mozilla/5.0 (compatible; NovelForge/1.0)",
                                 "Accept": "application/json, text/plain, */*",
-                            })
-                            response.raise_for_status()
-                            raw = _feed_items(response.json())
-                            if not raw and source_url == DEFAULT_FEED_URL:
-                                backup = await active.get(FALLBACK_FEED_URL)
-                                if backup.is_success:
-                                    raw = extract_baidu_board_items(backup.json())
+                            },
+                        )
+                        response.raise_for_status()
+                        raw = _feed_items(response.json())
+                        if not raw and source_url == DEFAULT_FEED_URL:
+                            backup = await self.feed_policy.get(FALLBACK_FEED_URL)
+                            if backup.is_success:
+                                raw = extract_baidu_board_items(backup.json())
                 items = _normalize_items(raw, source_name, source_url, date, attempt)
                 new = {"feedMeta": {
                     **old["feedMeta"], "sourceName": source_name, "sourceUrl": source_url, "boardDate": date,
@@ -744,7 +751,7 @@ class HotspotsFeed:
                 }, "liveItems": items}
                 await self._cache.save(new)
                 return {"ok": True, **deepcopy(new)}
-            except (OSError, ValueError, httpx.HTTPError) as error:
+            except (OSError, ValueError, RecursionError, httpx.HTTPError, BodyTooLarge, InvalidBodyEncoding) as error:
                 message = str(error) or "热点榜单请求超时"
                 has_cache = bool(old["liveItems"])
                 fallback = {"feedMeta": {**old["feedMeta"], "lastAttemptAt": attempt, "lastError": message, "usingCache": has_cache},
@@ -755,7 +762,8 @@ class HotspotsFeed:
                     except OSError:
                         pass
                 else:
-                    self._cache.snapshot = fallback
+                    async with self._cache.lock:
+                        self._cache.snapshot = fallback
                 return {"ok": False, "usingCache": has_cache, "error": message, **deepcopy(fallback)}
 
     async def get_hotspots(self, *, platform="", genre="", query=""):

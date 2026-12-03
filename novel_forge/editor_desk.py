@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 
+from .search_budget import run_cancellable_search, search
 from .candidate_rounds import ROUND_KIND
 from .editor_store import EditorStore
 from .llm import DEFAULT_MAX_TOKENS, estimate_tokens
@@ -142,7 +143,6 @@ NATIVE_FAILURE_GUIDE = """
 VERSIONS = {"current": "当前正文", "original": "修订前原稿", "candidate": "当前候选稿", "previous": "上一版候选稿",
             "working": "修订工作稿"}
 PAGE = 20
-SEARCH_SNIPPETS_PER_PAGE = 12
 
 
 class Turn(TypedDict):
@@ -618,7 +618,7 @@ class EvidenceDesk:
             "返修说明": plan_note,
         }
 
-    def run(self, request):
+    def run(self, request, *, cancel_event=None):
         kind = request.get("kind")
         version = request.get("version")
         if not isinstance(version, str):
@@ -775,87 +775,31 @@ class EvidenceDesk:
             return f"{label} · 批量阅读第 {'、'.join(map(str, wanted))} 章", {"章节": sections}
         if kind == "search":
             raw_queries = request.get("queries")
+            raw_query = request.get("query")
             use_regex = request.get("regex") is True
             if isinstance(raw_queries, list) and raw_queries:
-                terms = [string(t, 80).strip() for t in raw_queries]
-                terms = [t for t in dict.fromkeys(terms) if t][:40]
-                if not terms:
-                    return "无法查证", {"说明": "请提供非空关键词列表。"}
-                return self._batch_search(book, label, terms, page, use_regex=use_regex)
-            if query:
+                return self._batch_search(book, label, raw_queries, page, use_regex=use_regex, cancel_event=cancel_event)
+            if isinstance(raw_query, str) and raw_query.strip():
                 if use_regex:
-                    return self._batch_search(book, label, [query], page, use_regex=True)
-                return self._single_search(book, label, query, page)
+                    return self._batch_search(book, label, [raw_query], page, use_regex=True, single=True,
+                                              cancel_event=cancel_event)
+                return self._single_search(book, label, raw_query, page)
         return "无法查证", {"说明": "请输入有效工具、关键词或章号。"}
 
     @staticmethod
     def _single_search(book, label, query, page):
-        counts, snippets = [], []
-        start = (page - 1) * SEARCH_SNIPPETS_PER_PAGE
-        seen = 0
-        for chapter, item in sorted(book.items()):
-            for field in ("title", "content"):
-                value = item[field]
-                count = value.count(query)
-                if not count:
-                    continue
-                counts.append((chapter, count))
-                if seen + count > start and len(snippets) < SEARCH_SNIPPETS_PER_PAGE:
-                    position = 0
-                    for hit in range(min(count, start + SEARCH_SNIPPETS_PER_PAGE - seen)):
-                        i = value.index(query, position)
-                        position = i + len(query)
-                        if seen + hit >= start:
-                            snippets.append({"章": chapter, "位置": "标题" if field == "title" else "正文",
-                                             "引文": value[max(i - 65, 0):position + 65]})
-                seen += count
-        return f"{label} · 搜索「{query}」", {"共出现": seen, "命中章数": len({n for n, _ in counts}),
-                                            "命中章": sorted({n for n, _ in counts}),
-                                            "页码": page, "命中片段": snippets}
+        data, _ = search(book, query, page=page)
+        return (f"{label} · 检索失败" if "说明" in data else f"{label} · 搜索「{query.strip()}」"), data
 
     @staticmethod
-    def _batch_search(book, label, terms, page, *, use_regex=False):
-        compiled = []
-        for term in terms:
-            try:
-                pat = re.compile(term) if use_regex else re.compile(re.escape(term))
-            except re.error:
-                return f"{label} · 检索失败", {"说明": f"无效的正则表达式：{term}"}
-            compiled.append((term, pat))
-        per_term = {}
-        matched_chapters = set()
-        snippets = []
-        start = (page - 1) * SEARCH_SNIPPETS_PER_PAGE
-        seen = 0
-        for chapter, item in sorted(book.items()):
-            for field in ("title", "content"):
-                value = item[field]
-                for term, pat in compiled:
-                    hits = list(pat.finditer(value))
-                    if not hits:
-                        continue
-                    matched_chapters.add(chapter)
-                    entry = per_term.setdefault(term, {"次数": 0, "章": []})
-                    entry["次数"] += len(hits)
-                    if chapter not in entry["章"]:
-                        entry["章"].append(chapter)
-                    for m in hits:
-                        if seen >= start and len(snippets) < SEARCH_SNIPPETS_PER_PAGE:
-                            snippets.append({
-                                "章": chapter, "关键词": term, "命中": m.group(0)[:40],
-                                "位置": "标题" if field == "title" else "正文",
-                                "引文": value[max(m.start() - 50, 0):m.end() + 50],
-                            })
-                        seen += 1
-        summary = "、".join(terms[:4]) + (f" 等{len(terms)}词" if len(terms) > 4 else "")
-        return f"{label} · 批量检索「{summary}」", {
-            "总命中次数": seen,
-            "命中章数": len(matched_chapters),
-            "命中章": sorted(matched_chapters),
-            "按词统计": {k: v for k, v in sorted(per_term.items(), key=lambda pair: -pair[1]["次数"])},
-            "页码": page,
-            "命中片段": snippets,
-        }
+    def _batch_search(book, label, terms, page, *, use_regex=False, single=False, cancel_event=None):
+        data, _ = search(book, terms[0] if single else "", None if single else terms,
+                         regex=use_regex, page=page, batch_width=50, cancel_event=cancel_event)
+        if "说明" in data:
+            return f"{label} · 检索失败", data
+        display = list(dict.fromkeys(term.strip() for term in terms if isinstance(term, str) and term.strip()))
+        summary = "、".join(display[:4]) + (f" 等{len(display)}词" if len(display) > 4 else "")
+        return f"{label} · 批量检索「{summary}」", data
 
     @staticmethod
     def matches_chapter(item, n):
@@ -1011,7 +955,7 @@ class EditorDesk:
                 answer["recoveryPlan"] = self.recovery_proposal(job_id, run_id, failure, slot, stage, advice, request_id)
             await asyncio.to_thread(self.store.save_turn, job_id, request_id, question,
                                     {**answer, "source": "revision-failure", "failureEvent": slot}, compacted)
-        await asyncio.to_thread(self.revisions.store.save, run_id, "editor-failure", slot, {**failure, "delivered": True})
+        await asyncio.to_thread(self.revisions.store.mark_editor_failure_delivered, run_id, slot, failure.get("diagnosisId"))
 
     async def close(self):
         self.failure_wakeup.clear()
@@ -1162,7 +1106,7 @@ class EditorDesk:
             elif current_is_original and req.get("kind") in ("read", "read_batch", "search") and req.get("version") == "current":
                 req["version"] = "original"
             sig = compact_json(req)
-            label, data = await asyncio.to_thread(desk.run, req)
+            label, data = await run_cancellable_search(desk.run, req)
             eid = f"E{len(seeded_evidence) + 1}"
             seen_calls[sig] = eid
             seeded_evidence.append({"id": eid, "label": label, "data": data,
@@ -1351,7 +1295,7 @@ class EditorDesk:
                         "data": {"说明": f"与前序证据 {seen_calls[sig]} 完全相同，请直接复用。"},
                     }
                     continue
-                label, data = await asyncio.to_thread(desk.run, req)
+                label, data = await run_cancellable_search(desk.run, req)
                 eid = f"E{len(evidence) + 1}"
                 seen_calls[sig] = eid
                 evidence.append({"id": eid, "label": label, "data": data,
@@ -1520,7 +1464,7 @@ class EditorDesk:
                                      "data": {"说明": f"与前序证据 {seen_calls[sig]} 完全相同，请直接复用。"},
                                      "kind": request.get("kind"), "version": request.get("version")})
                     continue
-                label, data = await asyncio.to_thread(desk.run, request)
+                label, data = await run_cancellable_search(desk.run, request)
                 eid = f"E{len(evidence) + 1}"
                 seen_calls[sig] = eid
                 evidence.append({"id": eid, "label": label, "data": data,
