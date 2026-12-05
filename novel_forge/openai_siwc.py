@@ -70,6 +70,41 @@ def all_stages():
     return enabled() and os.environ.get("NOVEL_FORGE_OPENAI_SIWC_ALL_STAGES") == "1"
 
 
+def normalize_proxy_url(raw):
+    if not isinstance(raw, str):
+        raise SiwcError("SIWC_PROXY", 400, "ChatGPT 代理地址格式无效。")
+    text = raw.strip()
+    if not text:
+        return ""
+    if any(ch.isspace() for ch in text):
+        raise SiwcError("SIWC_PROXY", 400, "ChatGPT 代理地址无效，请填写 http:// 或 https:// 代理地址（例如 http://127.0.0.1:7890）。")
+    try:
+        url = httpx.URL(text)
+    except (httpx.InvalidURL, ValueError):
+        raise SiwcError("SIWC_PROXY", 400, "ChatGPT 代理地址无效，请填写 http:// 或 https:// 代理地址（例如 http://127.0.0.1:7890）。") from None
+    if (url.scheme not in ("http", "https") or not url.host or url.userinfo
+            or url.path not in ("", "/") or "?" in text or "#" in text or url.query or url.fragment):
+        raise SiwcError("SIWC_PROXY", 400, "ChatGPT 代理地址无效，请填写 http:// 或 https:// 代理地址（例如 http://127.0.0.1:7890），不要包含账号密码、路径或参数。")
+    normalized = str(url.copy_with(path="")).rstrip("/")
+    try:
+        httpx.Proxy(normalized)
+    except (ImportError, ValueError):
+        raise SiwcError("SIWC_PROXY", 400, "ChatGPT 代理设置无效。") from None
+    return normalized
+
+
+def _mask_proxy_display(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    try:
+        url = httpx.URL(raw.strip())
+    except (httpx.InvalidURL, ValueError):
+        return ""
+    if not url.scheme or not url.host:
+        return ""
+    return str(url.copy_with(userinfo=None, path="", query=None, fragment=None)).rstrip("/")
+
+
 def _decode(response):
     try:
         result = json.loads(response) if isinstance(response, bytes) else response.json()
@@ -187,11 +222,51 @@ class OpenAISiwc:
         return {**status, "configured": configured, "state": state, "accountLabel": profile.get("label", ""),
                 "profileId": profile.get("profileId", ""), "quotaLimited": self.quota_limited}
 
+    def _saved_proxy(self):
+        raw = self._state().get("proxy")
+        return raw.strip() if isinstance(raw, str) and raw.strip() else ""
+
+    def _env_proxy(self, url=DISCOVERY):
+        proxy = (os.environ.get("OPENAI_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+        if not proxy:
+            return None
+        host = (urlsplit(url).hostname or "").lower()
+        no_proxy = os.environ.get("NO_PROXY", os.environ.get("no_proxy", ""))
+        if host and any(host == pattern or host.endswith("." + pattern) or pattern == "*"
+                        for value in no_proxy.split(",") if (pattern := value.strip().lower().removeprefix("."))):
+            return None
+        return proxy
+
+    def resolve_proxy(self, url):
+        saved = self._saved_proxy()
+        if saved:
+            return saved
+        return self._env_proxy(url)
+
     def catalog(self):
         status = self.status()
+        try:
+            proxy_url = _mask_proxy_display(self._saved_proxy()) if status["state"] != "storage_error" else ""
+        except SiwcError:
+            proxy_url = ""
+        env_proxy = _mask_proxy_display(self._env_proxy(DISCOVERY))
         return {**status, "catalogVersion": self.catalog_version, "allStages": all_stages(),
                 "modelLabels": dict(self.models) if status["configured"] else {},
-                "selectedModel": self._profile().get("selectedModel", "") if status["configured"] else ""}
+                "selectedModel": self._profile().get("selectedModel", "") if status["configured"] else "",
+                "proxyUrl": proxy_url, "envProxyUrl": env_proxy}
+
+    async def set_proxy(self, raw):
+        self._require_enabled()
+        normalized = normalize_proxy_url(raw)
+        async with self.lock:
+            state = dict(self._state())
+            if normalized:
+                state["proxy"] = normalized
+            else:
+                state.pop("proxy", None)
+            self._save(state)
+            self._discovery = None
+        return normalized
 
     async def select_default(self, model):
         async with self.lock:
@@ -284,12 +359,7 @@ class OpenAISiwc:
         if self.client is not None:
             yield self.client
             return
-        proxy = os.environ.get("OPENAI_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
-        host = urlsplit(url).hostname
-        no_proxy = os.environ.get("NO_PROXY", os.environ.get("no_proxy", ""))
-        if any(host == pattern or host.endswith("." + pattern) or pattern == "*"
-               for value in no_proxy.split(",") if (pattern := value.strip().lower().removeprefix("."))):
-            proxy = None
+        proxy = self.resolve_proxy(url)
         try:
             client = httpx.AsyncClient(trust_env=False, proxy=proxy, timeout=httpx.Timeout(15.0))
         except (ImportError, ValueError):

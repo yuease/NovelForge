@@ -133,6 +133,8 @@ export interface ProviderCatalogEntry {
   catalogVersion?: number
   allStages?: boolean
   modelLabels?: Record<string, string>
+  proxyUrl?: string
+  envProxyUrl?: string
 }
 
 export type SiwcState = 'signed_out' | 'connected' | 'permission_required' | 'reauthorize' | 'storage_error' | 'disabled'

@@ -22,7 +22,7 @@ from novel_forge.editor_desk import EditorDesk
 from novel_forge.http_bounds import BodyLimits
 from novel_forge.llm import LLMError, call_llm, reset_provider_circuit_state, reset_quota_blocks
 from novel_forge import openai_responses
-from novel_forge.openai_siwc import COOKIE, DISCOVERY, ENDPOINTS, ISSUER, PREFIX, RESOURCE, SCOPES, SiwcError
+from novel_forge.openai_siwc import COOKIE, DISCOVERY, ENDPOINTS, ISSUER, OpenAISiwc, PREFIX, RESOURCE, SCOPES, SiwcError
 from novel_forge.revision_checks import fingerprint
 from novel_forge.workflow import WorkerError
 
@@ -717,6 +717,100 @@ class SiwcTests(unittest.IsolatedAsyncioTestCase):
                                  (await self.http.get("/api/model-catalog")).json()["providers"]))
             disabled = await self.http.post(endpoint + "/chat", json={"message": "继续诊断。"})
             self.assertEqual(disabled.json()["code"], "SIWC_DISABLED")
+
+    async def test_siwc_proxy_persistence_validation_and_env_fallback(self):
+        # Can save proxy before login; trailing slash normalized
+        saved = await self.http.put("/api/model-catalog/openai-siwc", json={"proxyUrl": "  http://127.0.0.1:7890/  "})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["provider"]["proxyUrl"], "http://127.0.0.1:7890")
+
+        # Persists on disk and survives login + sign-out
+        reloaded = OpenAISiwc(self.directory)
+        self.assertEqual(reloaded.resolve_proxy(DISCOVERY), "http://127.0.0.1:7890")
+        await self.connect()
+        self.assertEqual(self.service.catalog()["proxyUrl"], "http://127.0.0.1:7890")
+        await self.http.post("/api/auth/openai-siwc/sign-out")
+        self.assertEqual(self.service.catalog()["proxyUrl"], "http://127.0.0.1:7890")
+
+        # Saved proxy takes precedence over OPENAI_PROXY and NO_PROXY
+        with patch.dict(os.environ, {"OPENAI_PROXY": "http://proxy_user:super_secret@127.0.0.1:9999", "NO_PROXY": "*"}):
+            self.assertEqual(self.service.resolve_proxy(DISCOVERY), "http://127.0.0.1:7890")
+            # Env proxy display hides credentials and honors NO_PROXY
+            self.assertEqual(self.service.catalog()["envProxyUrl"], "")
+
+        with patch.dict(os.environ, {"OPENAI_PROXY": "http://proxy_user:super_secret@127.0.0.1:9999", "NO_PROXY": ""}):
+            for route in ("/api/model-catalog", "/api/config/providers?provider=openai-siwc"):
+                body = (await self.http.get(route)).text
+                self.assertNotIn("proxy_user", body)
+                self.assertNotIn("super_secret", body)
+            catalog = (await self.http.get("/api/model-catalog")).json()
+            entry = next(value for value in catalog["providers"] if value["providerId"] == "openai-siwc")
+            self.assertEqual(entry["proxyUrl"], "http://127.0.0.1:7890")
+            self.assertEqual(entry["envProxyUrl"], "http://127.0.0.1:9999")
+
+        # Atomic rejection when combined with invalid selectedModel does not overwrite saved proxy
+        bad_combo = await self.http.put(
+            "/api/model-catalog/openai-siwc",
+            json={"proxyUrl": "http://127.0.0.1:7891", "selectedModel": "not-a-model"},
+        )
+        self.assertEqual(bad_combo.status_code, 401)
+        self.assertEqual(self.service.catalog()["proxyUrl"], "http://127.0.0.1:7890")
+
+        # Invalid proxy inputs rejected with 400 SIWC_PROXY
+        for invalid in (
+            123,
+            "127.0.0.1:7890",
+            "ftp://127.0.0.1:7890",
+            "http://user:pass@127.0.0.1:7890",
+            "http://127.0.0.1:7890/path",
+            "http://127.0.0.1:7890?a=1",
+            "http://127.0.0.1:7890#frag",
+            "http://127.0.0.1:7890 bad",
+        ):
+            res = await self.http.put("/api/model-catalog/openai-siwc", json={"proxyUrl": invalid})
+            self.assertEqual(res.status_code, 400, f"Expected 400 for {invalid!r}")
+            self.assertEqual(res.json()["code"], "SIWC_PROXY")
+
+        # Unexpected or empty payloads still rejected with SIWC_OAUTH_ONLY
+        for bad_payload in ({}, {"baseUrl": "https://example.com"}, {"proxyUrl": "http://127.0.0.1:7890", "apiKey": "x"}):
+            res = await self.http.put("/api/model-catalog/openai-siwc", json=bad_payload)
+            self.assertEqual(res.status_code, 400)
+            self.assertEqual(res.json()["code"], "SIWC_OAUTH_ONLY")
+
+        # OpenAISiwc.http() wires saved proxy to httpx.AsyncClient, then falls back to env when cleared
+        seen_proxies = []
+
+        class DummyClient:
+            def __init__(self, **kwargs):
+                seen_proxies.append(kwargs.get("proxy"))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        fresh = OpenAISiwc(self.directory)
+        with patch("novel_forge.openai_siwc.httpx.AsyncClient", DummyClient):
+            async with fresh.http(DISCOVERY):
+                pass
+        self.assertEqual(seen_proxies[-1], "http://127.0.0.1:7890")
+
+        cleared = await self.http.put("/api/model-catalog/openai-siwc", json={"proxyUrl": ""})
+        self.assertEqual(cleared.status_code, 200)
+        self.assertEqual(cleared.json()["provider"]["proxyUrl"], "")
+        fresh_after_clear = OpenAISiwc(self.directory)
+        with patch.dict(os.environ, {"OPENAI_PROXY": "http://127.0.0.1:8888", "NO_PROXY": ""}, clear=False), \
+             patch("novel_forge.openai_siwc.httpx.AsyncClient", DummyClient):
+            async with fresh_after_clear.http(DISCOVERY):
+                pass
+        self.assertEqual(seen_proxies[-1], "http://127.0.0.1:8888")
+
+        with patch.dict(os.environ, {"OPENAI_PROXY": "http://127.0.0.1:8888", "NO_PROXY": "openai.com"}, clear=False), \
+             patch("novel_forge.openai_siwc.httpx.AsyncClient", DummyClient):
+            async with fresh_after_clear.http(DISCOVERY):
+                pass
+        self.assertIsNone(seen_proxies[-1])
 
 
 class SiwcAccessLoggingTests(unittest.TestCase):

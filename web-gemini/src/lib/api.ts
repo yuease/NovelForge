@@ -161,7 +161,7 @@ export const api = {
 
   async saveModelProvider(
     provider: string,
-    payload: { apiKey?: string; baseUrl?: string; selectedModel?: string; models?: string[] },
+    payload: { apiKey?: string; baseUrl?: string; selectedModel?: string; models?: string[]; proxyUrl?: string },
   ): Promise<{ provider: ProviderCatalogEntry }> {
     return request(`/model-catalog/${encodeURIComponent(provider)}`, {
       method: 'PUT',

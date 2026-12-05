@@ -1,14 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
+import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { ApiError, api } from '../lib/api'
 import { messageOf } from '../lib/format'
 import type { ProviderCatalogEntry } from '../lib/types'
-import { Alert, Button, Card, Dialog, Field, Select, useToast } from '../components/ui'
+import { Alert, Button, Card, Dialog, Field, Input, Select, useToast } from '../components/ui'
 
 const usageUrl = 'https://chatgpt.com/settings/usage'
 const resultMessage: Record<string, string> = {
   denied: '本次授权已取消。',
   failed: '无法完成 ChatGPT 授权，请重新登录。',
-  unavailable: 'OpenAI 登录服务暂不可用，请稍后再试。',
+  unavailable: '无法连接 OpenAI 登录服务，请检查网络或在下方配置代理地址后重试。',
   permission_required: '已登录，请授权 NovelForge 使用你的 ChatGPT 计划。',
   storage_error: '本机 ChatGPT 凭据无法读取。',
 }
@@ -21,13 +21,25 @@ export default function ChatGPTConnection({ entry, result, onUpdate }: {
   const toast = useToast()
   const [busy, setBusy] = useState(false)
   const [model, setModel] = useState('')
+  const [proxyInput, setProxyInput] = useState(entry.proxyUrl ?? '')
   const [message, setMessage] = useState(result ? resultMessage[result] || '' : '')
   const [quotaLimited, setQuotaLimited] = useState(false)
   const [welcome, setWelcome] = useState(false)
   const seenReturn = useRef(false)
   const chosen = entry.models.includes(model) ? model : entry.selectedModel
+  const savedProxy = entry.proxyUrl ?? ''
+  const proxyDirty = proxyInput.trim() !== savedProxy
+  const proxyHint = savedProxy
+    ? '登录与模型调用均走该代理，保存后立即生效。'
+    : entry.envProxyUrl
+      ? `留空时沿用系统代理（${entry.envProxyUrl}）。`
+      : '可选，仅用于 ChatGPT 登录与模型调用，留空直连。'
   const reconnect = entry.oauthState === 'reauthorize'
   const needsConsent = entry.oauthState === 'permission_required'
+
+  useEffect(() => {
+    setProxyInput(entry.proxyUrl ?? '')
+  }, [entry.proxyUrl])
 
   const run = async (operation: () => Promise<void>) => {
     setBusy(true)
@@ -78,6 +90,20 @@ export default function ChatGPTConnection({ entry, result, onUpdate }: {
     setMessage(status.revocationConfirmed ? '已断开 ChatGPT 连接。'
       : '已清除本机凭据，远端撤销未确认。可在 ChatGPT 设置中断开此应用。')
   })
+  const saveProxy = (nextProxy: string) => run(async () => {
+    const trimmed = nextProxy.trim()
+    const { provider } = await api.saveModelProvider(entry.providerId, { proxyUrl: trimmed })
+    onUpdate(provider)
+    setProxyInput(provider.proxyUrl ?? '')
+    const text = provider.proxyUrl ? '代理地址已保存，立即生效。' : '已清除代理地址。'
+    setMessage(text)
+    toast(provider.proxyUrl ? '代理地址已保存' : '已清除代理地址', 'success')
+  })
+  const onProxySubmit = (event: FormEvent) => {
+    event.preventDefault()
+    if (!proxyDirty || busy) return
+    void saveProxy(proxyInput)
+  }
 
   return (
     <Card padding="lg" as="section" aria-label="ChatGPT 订阅">
@@ -127,6 +153,27 @@ export default function ChatGPTConnection({ entry, result, onUpdate }: {
           })}>测试连接</Button>
         </div>
       </div>}
+      <form onSubmit={onProxySubmit} className="mt-5 border-t border-line pt-5">
+        <Field label="代理地址" hint={proxyHint}>
+          {(id) => (
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <Input
+                id={id}
+                value={proxyInput}
+                onChange={(event) => setProxyInput(event.target.value)}
+                placeholder="http://127.0.0.1:7890"
+                disabled={busy}
+                className="min-w-0 flex-1"
+              />
+              <div className="flex shrink-0 items-center gap-2">
+                <Button type="submit" size="sm" variant="secondary" disabled={busy || !proxyDirty}>保存代理</Button>
+                {savedProxy && <Button type="button" size="sm" variant="ghost" disabled={busy}
+                  onClick={() => void saveProxy('')}>清除</Button>}
+              </div>
+            </div>
+          )}
+        </Field>
+      </form>
       {(message || quotaLimited) && <div className="mt-4">
         <Alert tone={quotaLimited ? 'warning' : 'neutral'}>{message || '已达到 ChatGPT 计划或应用的用量上限。'}</Alert>
       </div>}

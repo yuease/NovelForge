@@ -8,7 +8,7 @@ from typing import Protocol
 import httpx
 
 from .http_bounds import MODELS, MODELS_TOTAL, BodyLimits, BodyTooLarge, InvalidBodyEncoding, send_bounded
-from .openai_siwc import PROVIDER as SIWC, RESOURCE as SIWC_RESOURCE
+from .openai_siwc import PROVIDER as SIWC, RESOURCE as SIWC_RESOURCE, normalize_proxy_url
 from .thinking_policy import thinking_capability
 
 
@@ -208,6 +208,7 @@ def _siwc_entry(service):
         "baseUrl": SIWC_RESOURCE, "defaultBaseUrl": SIWC_RESOURCE, "apiKeyMasked": "", "requiresKey": False,
         "discoverySupported": True, "modelSource": "discovered", "models": models,
         "modelLabels": status["modelLabels"], "selectedModel": preferred if preferred in models else next(iter(models), ""),
+        "proxyUrl": status["proxyUrl"], "envProxyUrl": status["envProxyUrl"],
     }
 
 
@@ -301,11 +302,19 @@ async def update_model_settings(store: ProviderConfigStore, provider: str, paylo
     definition = _require_provider(provider)
     if provider == SIWC:
         service = getattr(store, "openai_siwc", None)
-        if service is None or not isinstance(payload, dict) or set(payload) != {"selectedModel"}:
+        allowed = {"selectedModel", "proxyUrl"}
+        if service is None or not isinstance(payload, dict) or not payload or not (set(payload) <= allowed):
             raise ProviderCatalogError("ChatGPT 连接只能通过登录管理。", 400, "SIWC_OAUTH_ONLY")
-        if not isinstance(payload["selectedModel"], str):
+        if "selectedModel" in payload and not isinstance(payload["selectedModel"], str):
             raise ProviderCatalogError("请从 ChatGPT 的模型目录选择模型。")
-        await service.select_default(payload["selectedModel"])
+        if "proxyUrl" in payload:
+            normalize_proxy_url(payload["proxyUrl"])
+        if "selectedModel" in payload:
+            service.check_selection(payload["selectedModel"])
+        if "proxyUrl" in payload:
+            await service.set_proxy(payload["proxyUrl"])
+        if "selectedModel" in payload:
+            await service.select_default(payload["selectedModel"])
         return _siwc_entry(service)
     return await asyncio.to_thread(_update_model_settings, store, provider, definition, {} if payload is _UNSET else payload)
 

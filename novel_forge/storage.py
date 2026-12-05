@@ -523,7 +523,8 @@ class Store:
         status = service.catalog() if service else {}
         return {"provider": SIWC, "baseUrl": SIWC_RESOURCE, "model": status.get("selectedModel", ""),
                 "hasKey": False, "maskedKey": "", "thinkingMode": "disabled",
-                "configured": status.get("configured", False), "oauthState": status.get("state", "disabled")}
+                "configured": status.get("configured", False), "oauthState": status.get("state", "disabled"),
+                "proxyUrl": status.get("proxyUrl", ""), "envProxyUrl": status.get("envProxyUrl", "")}
 
     def get_all_public_provider_configs(self):
         saved = self._read_config()
