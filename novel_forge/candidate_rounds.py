@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections import Counter
-from uuid import uuid4
+from threading import Lock
 
 from .revision_checks import fingerprint
 from .revision_store import timestamp
@@ -12,6 +12,18 @@ from .workflow import WorkerError
 
 log = logging.getLogger(__name__)
 ROUND_KIND = "candidate-evaluation"
+
+
+def overall_progress(state):
+    checkpoint = state.get("checkpoint") or {}
+    stage = checkpoint.get("stage")
+    done, total = len(checkpoint.get("batchResults") or []), checkpoint.get("totalBatches") or 0
+    if state["status"] == "completed":
+        return 100
+    raw = {"pro": 95 if checkpoint.get("proReview") else 82, "finalizing": 96}.get(
+        stage, 80 * min(done, total) // max(total, 1),
+    )
+    return max(state.get("overallHighWater", 0), raw)
 
 
 def report_summary(report):
@@ -46,7 +58,8 @@ class CandidateRounds:
         output = {key: state.get(key) for key in ("turn", "candidateHash", "updatedAt", "progress", "error")}
         output.update(status=status, selection=state["selection"], summary=report_summary(report), isMock=state.get("isMock"),
                       done=len(checkpoint.get("batchResults", [])), total=checkpoint.get("totalBatches"),
-                      stage=checkpoint.get("stage"))
+                      stage=checkpoint.get("stage"), evaluationGeneration=state.get("evaluationGeneration", 0),
+                      progressSeq=state.get("progressSeq", 0), overallProgress=overall_progress(state))
         if detailed:
             output["report"] = report
             output["history"] = self.store.products(run, f"{ROUND_KIND}-history-{state['turn']}")
@@ -67,10 +80,13 @@ class CandidateRounds:
 
     def save(self, run, turn, state, *, previous=None):
         state["updatedAt"] = timestamp()
-        products = [(ROUND_KIND, turn, state)]
-        if previous and previous.get("report"):
-            products.append((f"{ROUND_KIND}-history-{turn}", uuid4().hex, previous))
-        self.store.save_products(run, products)
+        expected = (previous.get("evaluationGeneration", 0), previous.get("progressSeq", 0)) if previous else None
+        state["progressSeq"] = (expected[1] if expected else 0) + 1
+        state["overallProgress"] = state["overallHighWater"] = overall_progress(state)
+        return self.store.save_candidate_evaluation(
+            run, turn, state, expected=expected,
+            history=previous if previous and state["evaluationGeneration"] != expected[0] else None,
+        )
 
     async def action(self, job, run, turn, payload):
         key = (run, turn)
@@ -84,7 +100,7 @@ class CandidateRounds:
                         del self.tasks[key]
                         state = self.revisions.load(run, ROUND_KIND, turn)
                         if state["status"] == "running":
-                            self.save(run, turn, {**state, "status": "paused"})
+                            self.save(run, turn, {**state, "status": "paused"}, previous=state)
                 return self.detail(job, run, turn)
             latest = self.store.latest(job)
             if (latest["id"] != run or record.get("candidateTurn") != turn
@@ -107,38 +123,55 @@ class CandidateRounds:
             }
             if (selection["flash"]["provider"] == "mock") != (selection["pro"]["provider"] == "mock"):
                 raise WorkerError("请为初审和精读都选择真实模型，或同时使用模拟模型。", 400, "ROUND_MODEL")
-            checkpoint = (state or {}).get("checkpoint") if payload.get("action") != "restart" else None
+            restart = payload.get("action") == "restart"
+            checkpoint = (state or {}).get("checkpoint") if not restart else None
             if checkpoint and selection["flash"]["provider"] == "mock":
                 raise WorkerError("请选择真实模型继续这版评估。", 400, "ROUND_MODEL")
             previous_state = state
             state = {"turn": turn, "candidateHash": result["candidateHash"], "selection": selection,
-                     "status": "running", "checkpoint": checkpoint, "progress": "正在评估这版候选稿"}
-            self.save(run, turn, state, previous=previous_state)
+                     "status": "running", "checkpoint": checkpoint, "progress": "正在评估这版候选稿",
+                     "evaluationGeneration": (state or {}).get("evaluationGeneration", 0) + int(restart or state is None),
+                     "overallHighWater": overall_progress(state) if state and not restart else 0}
+            if not self.save(run, turn, state, previous=previous_state):
+                raise WorkerError("这版评估已更新，请重新打开。", 409, "ROUND_RUNNING")
             task = asyncio.create_task(self.evaluate(job, run, turn, state, result["candidate"]))
             self.tasks[key] = task
             return self.view(run, state)
 
     async def evaluate(self, job, run, turn, state, chapters):
+        callback_lock = Lock()
+
+        def publish(patch):
+            nonlocal state
+            with callback_lock:
+                if state["status"] != "running":
+                    return
+                updated = {**state, **patch}
+                if self.save(run, turn, updated, previous=state):
+                    state = updated
+
         def progress(value):
+            patch = {}
             if value.get("evaluationCheckpoint"):
-                state["checkpoint"] = value["evaluationCheckpoint"]
+                patch["checkpoint"] = value["evaluationCheckpoint"]
             if value.get("evaluationProgress"):
-                state["progress"] = value["evaluationProgress"]
-            self.save(run, turn, state)
+                patch["progress"] = value["evaluationProgress"]
+            if patch:
+                publish(patch)
 
         try:
             report = await self.worker.request("candidate-evaluation", jobId=job, on_progress=progress, payload={
                 **state["selection"], "chapters": chapters, "checkpoint": state["checkpoint"],
             })
-            self.save(run, turn, {**state, "report": report, "status": "completed", "progress": "评估完成",
-                                  "checkpoint": None, "isMock": state["selection"]["flash"]["provider"] == "mock"})
+            publish({"report": report, "status": "completed", "progress": "评估完成",
+                     "checkpoint": None, "isMock": state["selection"]["flash"]["provider"] == "mock"})
         except asyncio.CancelledError:
-            self.save(run, turn, {**state, "status": "paused", "progress": "已暂停，可从已保存的批次继续。"})
+            publish({"status": "paused", "progress": "已暂停，可从已保存的批次继续。"})
         except Exception as exc:
             if not isinstance(exc, WorkerError):
                 log.exception("Candidate evaluation interrupted %s v%s", run, turn)
-            self.save(run, turn, {**state, "status": "error",
-                                  "error": str(exc)[:600] if isinstance(exc, WorkerError) else "评估中断，请继续已保存的批次。"})
+            publish({"status": "error",
+                     "error": str(exc)[:600] if isinstance(exc, WorkerError) else "评估中断，请继续已保存的批次。"})
         finally:
             if self.tasks.get((run, turn)) is asyncio.current_task():
                 del self.tasks[(run, turn)]

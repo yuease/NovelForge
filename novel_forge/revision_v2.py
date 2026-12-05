@@ -4,6 +4,8 @@ import asyncio
 import logging
 import os
 import re
+from contextlib import contextmanager
+from threading import Lock
 from time import perf_counter
 from typing import NotRequired, TypedDict
 from uuid import uuid4
@@ -17,9 +19,9 @@ from .openai_siwc import PROVIDER as SIWC, all_stages as siwc_all_stages
 from .providers import PROVIDERS
 from .revision import (
     AUDIT, LEDGER, VERIFIER, RevisionOwnershipLost, RevisionRuntime, reviewed_findings, revision_fallback_enabled,
-    scoped_issues, surroundings, text_sections,
+    _run_owner, scoped_issues, surroundings, text_sections,
 )
-from .revision_store import timestamp
+from .revision_store import STAGE_NODES, phase_signature, timestamp
 from .search_budget import run_cancellable_search
 from .revision_checks import (
     COMMON_PHRASES, RevisionContentError, audited_evidence, broken_ranges, chapter_number, compact_json, fingerprint, partition,
@@ -217,11 +219,15 @@ class State(TypedDict):
     route: str
     review_scope: NotRequired[str]
     affected_chapters: NotRequired[list[int]]
+    edit_replayed: NotRequired[bool]
 
 
 class RevisionWorkflowV2(RevisionRuntime):
     def __init__(self, directory, manuscripts, worker, checkpointer):
         super().__init__(directory, manuscripts, worker)
+        self._active_lock = Lock()
+        self._active_units = {}
+        self._live_seq = 0
         graph = StateGraph(State)
         for name in ("prepare_v2", "audit_v2", "ledger_v2", "edit_v2", "hard_v2", "soft_v2", "repair_v2", "publish_v2"):
             graph.add_node(name, self.logged_stage(name))
@@ -237,6 +243,53 @@ class RevisionWorkflowV2(RevisionRuntime):
         graph.add_conditional_edges("repair_v2", lambda state: state["route"], {"edit": "edit_v2", "finish": "publish_v2"})
         graph.add_edge("publish_v2", END)
         self.graph_v2 = graph.compile(checkpointer=checkpointer)
+
+    @contextmanager
+    def active_unit(self, run, stage, slot, chapters=()):
+        owner = _run_owner.get()
+        if owner is None:
+            yield
+            return
+        key = (run, owner.epoch, object())
+        kind = STAGE_NODES.get(stage, stage)
+        if kind == "review" and slot.startswith("join:"):
+            kind = "join"
+        with self._active_lock:
+            self._active_units[key] = {"slot": str(slot), "stage": stage, "kind": kind,
+                                       "chapters": list(chapters), "startedAt": timestamp()}
+            self._live_seq += 1
+        try:
+            yield
+        finally:
+            with self._active_lock:
+                if self._active_units.pop(key, None) is not None:
+                    self._live_seq += 1
+
+    def live_units(self, run, epoch):
+        with self._active_lock:
+            return self._live_seq, [value for key, value in self._active_units.items() if key[:2] == (run, epoch)]
+
+    async def execute(self, run, owner):
+        try:
+            await super().execute(run, owner)
+        finally:
+            with self._active_lock:
+                keys = [key for key in self._active_units if key[:2] == (run, owner.epoch)]
+                for key in keys:
+                    del self._active_units[key]
+                self._live_seq += len(keys)
+
+    @staticmethod
+    def pass_mark(record, stage, kind):
+        node = STAGE_NODES.get(stage, stage)
+        if node in ("prepare", "audit"):
+            signature = digest([node, record.get("cycleBaseTurn"), record.get("sourceEpoch", 0)])
+            return (kind, node, signature)
+        inputs = (record.get("ledgerVersion", 0), record.get("ledgerIntent"), record.get("authorAnswers")) if node == "ledger" else ()
+        return (kind, node, phase_signature(record, node, *inputs))
+
+    def start_phase(self, run, record, stage, total, done):
+        self.phase(run, stage, total, done=done, telemetry=[self.pass_mark(record, stage, "start")])
 
     def logged_stage(self, name):
         stage = getattr(self, name)
@@ -310,7 +363,7 @@ class RevisionWorkflowV2(RevisionRuntime):
         if (saved is not None and saved.get("cycleBaseTurn") == record.get("cycleBaseTurn")
                 and saved.get("sourceEpoch", 0) == record.get("sourceEpoch", 0)):
             return {}
-        self.phase(run, "prepare", 1)
+        self.start_phase(run, record, "prepare", 1, 0)
         snapshot, original = self.source(run)
         rows = list(original.values())
         volume_list = partition(rows, record["volumeSize"])
@@ -336,12 +389,14 @@ class RevisionWorkflowV2(RevisionRuntime):
             "edit": windows(slices, original, max_chars=15_000, max_chapters=3),
             "blind": broken_ranges(snapshot["report"], original), "preflight": check,
         }
-        self.commit(run, products=[("v2-map", "all", mapping)], done=1, volumes=[
+        self.commit(run, products=[("v2-map", "all", mapping)], done=1,
+                    telemetry=[self.pass_mark(record, "prepare", "complete")], volumes=[
             {"number": volume["number"], "start": volume["chapters"][0], "end": volume["chapters"][-1]} for volume in volume_list
         ], auditBlindChapters=mapping["blind"])
         return {}
 
     async def units(self, run, stage, bucket, entries, execute, *, progress_offset=0, blocked_edit_batches=0):
+        self.check_pause(run)
         record = self.store.get(run)
         keys = {slot: digest(value) for slot, value in entries}
         done, pending = {}, []
@@ -355,13 +410,33 @@ class RevisionWorkflowV2(RevisionRuntime):
         count_pending = len(pending)
         is_edit = bucket.startswith("v2-edit-")
         total = progress_offset + len(entries) + blocked_edit_batches
+        mark = self.pass_mark(record, stage, "start")
+        telemetry = self.load(run, "v2-telemetry") or {}
+        saved = (telemetry.get("passSignatures") or {}).get(mark[1], {})
+        review_snapshot = []
+        if bucket == "v2-soft":
+            verified = sorted({n for slot, value in entries if slot in done and not slot.startswith("join:")
+                               for n in value["numbers"]})
+            if telemetry.get("reviewPass") != {"signature": mark[2], "chapters": verified}:
+                review_snapshot = [("review_snapshot", "review", mark[2], verified)]
 
         def progress(completed):
             counts = {"done": progress_offset + completed, "total": total}
             return {**counts, "editProgress": counts} if is_edit else counts
 
-        self.write_running(run, stage=stage, **progress(len(done)),
-                           reprocessBatches=count_pending if record.get("ledgerVersion", 0) > 1 and stage == "edit" else None)
+        stages = ("prepare", "audit", "ledger", "edit", "hard", "review", "finish")
+        current = STAGE_NODES.get(record.get("stage"), record.get("stage"))
+        advanced = current in stages and stages.index(current) > stages.index(mark[1])
+        same_pass = saved.get("signature") == mark[2]
+        if not pending and ((same_pass and saved.get("completed")) or (advanced and (same_pass or not saved)) or
+                            (same_pass and record.get("stage") == stage and
+                             record.get("done") == progress_offset + len(done) and record.get("total") == total)):
+            self.check_pause(run)
+            if review_snapshot:
+                self.commit(run, record=record, telemetry=review_snapshot)
+            return [done[slot] for slot, _ in entries]
+        self.phase(run, stage, **progress(len(done)), telemetry=[mark, *review_snapshot],
+                   reprocessBatches=count_pending if record.get("ledgerVersion", 0) > 1 and stage == "edit" else None)
         queue = iter(pending)
         failures = []
 
@@ -372,8 +447,16 @@ class RevisionWorkflowV2(RevisionRuntime):
                     return
                 slot, value = entry
                 try:
-                    result = await execute(slot, value)
-                    receipt = {"inputHash": keys[slot], "ledgerVersion": record.get("ledgerVersion"), "result": result}
+                    chapters = value.get("editableChapters") or value.get("numbers") or [
+                        row["chapterNumber"] for row in value.get("original", []) if "chapterNumber" in row
+                    ]
+                    if not chapters:
+                        chapters = sorted({n for issue in value.get("issues", [])
+                                           for n in (issue.get("chapters") or [issue.get("chapter")]) if type(n) is int})
+                    with self.active_unit(run, stage, slot, chapters):
+                        result = await execute(slot, value)
+                    receipt = {"inputHash": keys[slot], "ledgerVersion": record.get("ledgerVersion"),
+                               "chapters": chapters, "result": result}
                     deferred = (result.get("deferred", []) if isinstance(result, dict) else
                                 [row for row in result if row.get("decision") == "needs_review"])
                     if deferred:
@@ -381,7 +464,11 @@ class RevisionWorkflowV2(RevisionRuntime):
                         log.warning("revision_batch_deferred run=%s stage=%s batch=%s issues=%s", run, stage, slot,
                                     sorted({key for row in deferred if isinstance(row, dict)
                                             for key in row.get("issueIds", [row.get("id")]) if key}))
-                    self.commit(run, record=record, products=[(bucket, slot, receipt)], **progress(len(done) + 1))
+                    review_mark = [("review_batch", "review", mark[2], chapters)] if (
+                        bucket == "v2-soft" and not slot.startswith("join:")
+                    ) else []
+                    self.commit(run, record=record, products=[(bucket, slot, receipt)], telemetry=review_mark,
+                                **progress(len(done) + 1))
                     done[slot] = result
                 except Exception as exc:
                     if isinstance(exc, RevisionContentError):
@@ -427,7 +514,8 @@ class RevisionWorkflowV2(RevisionRuntime):
             "issues": issues + [issue for item in results for issue in item["issues"]],
             "facts": [fact for item in results for fact in item["facts"]],
             "defects": defects, "unsupported": sum(len(item["unsupported"]) for item in results),
-        })], sourceDefects=defects, reportIssueCount=len(issues))
+        })], sourceDefects=defects, reportIssueCount=len(issues),
+                    telemetry=[self.pass_mark(record, "audit", "complete")])
         return {}
 
     async def make_plan(self, run, record, source, audit, amendment=None):
@@ -445,7 +533,7 @@ class RevisionWorkflowV2(RevisionRuntime):
         if threshold and len(audit["issues"]) > threshold:
             return await self.make_batched_plan(run, record, original, plan_input)
 
-        self.phase(run, "ledger", 1)
+        self.start_phase(run, record, "ledger", 1, 0)
         protected = protected_ledger(previous, {"authorAmendments": [amendment]} if amendment and amendment.get("after") else {})
 
         def validate(value, *, allow_deferred=False):
@@ -457,8 +545,9 @@ class RevisionWorkflowV2(RevisionRuntime):
             return validated_plan(value, original, audit["issues"], answers, source_evidence,
                                   allow_deferred=allow_deferred, finance_context=protected)
 
-        return await self.model_json(run, "ledger", PLAN, plan_input, validate, DEFAULT_MAX_TOKENS,
-                                     fallback_on_final=lambda value, _: validate(value, allow_deferred=True))
+        with self.active_unit(run, "ledger", "all", original):
+            return await self.model_json(run, "ledger", PLAN, plan_input, validate, DEFAULT_MAX_TOKENS,
+                                         fallback_on_final=lambda value, _: validate(value, allow_deferred=True))
 
     async def make_batched_plan(self, run, record, original, plan_input):
         issues = plan_input["issues"]
@@ -476,9 +565,10 @@ class RevisionWorkflowV2(RevisionRuntime):
         if receipt and receipt["inputHash"] == context_hash:
             core = receipt["result"]
         else:
-            self.phase(run, "ledger", 1 + len(batches))
-            core = await self.model_json(run, "ledger", CORE_PLAN, core_input,
-                                         lambda value: validated_ledger_core(value, original, source_evidence), DEFAULT_MAX_TOKENS)
+            self.start_phase(run, record, "ledger", 1 + len(batches), 0)
+            with self.active_unit(run, "ledger", "all", original):
+                core = await self.model_json(run, "ledger", CORE_PLAN, core_input,
+                                             lambda value: validated_ledger_core(value, original, source_evidence), DEFAULT_MAX_TOKENS)
             receipt = {"inputHash": context_hash, "ledgerVersion": record.get("ledgerVersion"), "result": core}
             self.commit(run, record=record, products=[("v2-ledger-core", "all", receipt)], done=1)
 
@@ -526,14 +616,18 @@ class RevisionWorkflowV2(RevisionRuntime):
         evidence = located_evidence(issues, original, audit["facts"])
         old_scope = scope(old, targets)
         old_scope["checks"] = [{**item, "id": ledger_entry_id("checks", item)} for item in old_scope["checks"]]
-        self.phase(run, "ledger", 1)
-        return await self.model_json(run, "ledger", SEMANTIC_DELTA_PLAN, {
+        self.start_phase(run, record, "ledger", 1, 0)
+        data = {
             "ledgerRequest": {"schema": 1, "phase": "semantic_delta"},
             "book": snapshot["title"], "sourceHash": fingerprint(list(original.values())),
             "ledgerVersion": record["ledgerVersion"], "affectedChapters": targets,
             "issues": issues, "issueEvidence": evidence, "oldScope": old_scope, "authorAnswers": answers,
             "facts": [item for item in audit["facts"] if item["chapter"] in targets],
-        }, lambda result: merge_semantic_delta(result, old, original, issues, answers, evidence, targets), DEFAULT_MAX_TOKENS)
+        }
+        with self.active_unit(run, "ledger", "all", targets):
+            return await self.model_json(run, "ledger", SEMANTIC_DELTA_PLAN, data,
+                                         lambda result: merge_semantic_delta(result, old, original, issues, answers, evidence, targets),
+                                         DEFAULT_MAX_TOKENS)
 
     async def ledger_v2(self, state):
         run = state["run_id"]
@@ -591,7 +685,7 @@ class RevisionWorkflowV2(RevisionRuntime):
                 work = {**work, "ledgerDeltaVersion": version}
             patch["work"] = work
             patch["affectedChapters"] = sorted(impacted)
-        self.commit(run, record=record, products=products, **patch)
+        self.commit(run, record=record, products=products, telemetry=[self.pass_mark(record, "ledger", "complete")], **patch)
         return {"route": "edit"}
 
     def blocked_chapters(self, record, ledger, original):
@@ -693,6 +787,7 @@ class RevisionWorkflowV2(RevisionRuntime):
         stage = "repair" if work["attempt"] else "hotfix" if hotfix else "edit"
         bucket = f"v2-edit-{work['turn']}-{work['attempt']}"
         blocked_batches = sum(any(n in blocked for n in unit["chapters"]) for unit in units)
+        previous_draft = self.load(run, "v2-draft")
         results = await self.units(run, stage, bucket, entries, edit, blocked_edit_batches=blocked_batches)
         candidate = dict(base)
         for item in results:
@@ -704,16 +799,18 @@ class RevisionWorkflowV2(RevisionRuntime):
             previous_changes = self.load(run, "v2-changes", bucket) or []
             changes = list({digest(item): item for item in [*previous_changes, *changes]}.values())
             coverage = {**(self.load(run, "v2-coverage", bucket) or {}), **coverage}
-            deferred = [*(self.load(run, "v2-validation-edit", bucket) or []), *deferred]
+            deferred = list({digest(row): row for row in [*(self.load(run, "v2-validation-edit", bucket) or []),
+                                                           *deferred]}.values())
         self.commit(run, record=record, products=[
             ("v2-draft", "all", list(candidate.values())),
             ("v2-changes", bucket, changes),
             ("v2-coverage", bucket, coverage),
             ("v2-validation-edit", bucket, deferred),
-        ], blockedChapters=sorted(blocked))
+        ], blockedChapters=sorted(blocked), telemetry=[self.pass_mark(record, stage, "complete")])
         affected = work["targets"]
         review_chapters = sorted({*(affected or []), *work.get("reviewChapters", [])})
-        return {"review_scope": "full" if affected is None else "incremental", "affected_chapters": review_chapters}
+        return {"review_scope": "full" if affected is None else "incremental", "affected_chapters": review_chapters,
+                "edit_replayed": previous_draft == list(candidate.values())}
 
     def draft(self, run):
         return {row["chapterNumber"]: row for row in self.load(run, "v2-draft")}
@@ -721,13 +818,34 @@ class RevisionWorkflowV2(RevisionRuntime):
     async def hard_v2(self, state):
         run = state["run_id"]
         record = self.store.get(run)
-        self.phase(run, "hard", 1)
+        self.check_pause(run)
         _, original = self.source(run)
         candidate = self.draft(run)
         ledger = self.v2_ledger(run, record)
-        findings = hard_review(original, candidate, ledger)
+        work = record["work"]
+        meta = {"rulesVersion": 1, "sourceHash": fingerprint(list(original.values())),
+                "draftHash": fingerprint(list(candidate.values())), "ledgerHash": digest(ledger),
+                "ledgerVersion": record["ledgerVersion"], "turn": work["turn"], "attempt": work["attempt"],
+                "sourceEpoch": record.get("sourceEpoch", 0)}
+        meta["inputHash"] = digest(meta)
+        saved = self.load(run, "v2-hard-meta")
+        beyond = record["stage"] in ("review", "recheck", "hotcheck", "finish")
+        earlier_findings = self.load(run, "v2-hard") if saved is None and beyond and state.get("edit_replayed") else None
+        preserving = beyond and (meta == saved or earlier_findings is not None)
+        if not preserving:
+            self.start_phase(run, record, "hard", 1, int(meta == saved))
+        with self.active_unit(run, "hard", "all", candidate):
+            findings = hard_review(original, candidate, ledger)
+        self.check_pause(run)
+        if not preserving or (saved is None and earlier_findings != findings):
+            if preserving:
+                self.start_phase(run, record, "hard", 1, 0)
+            self.commit(run, record=record, products=[("v2-hard", "all", findings), ("v2-findings", "all", findings),
+                                                       ("v2-hard-meta", "all", meta)], done=1,
+                        telemetry=[self.pass_mark(record, "hard", "complete")])
+        elif saved is None:
+            self.commit(run, record=record, products=[("v2-hard-meta", "all", meta)])
         blockers = [item for item in findings if item["priority"] == "P0"]
-        self.commit(run, record=record, products=[("v2-hard", "all", findings), ("v2-findings", "all", findings)], done=1)
         if record["blockedChapters"]:
             return {"route": "finish"}
         return {"route": "repair" if blockers and not record["isMock"] else "soft"}
@@ -981,6 +1099,7 @@ class RevisionWorkflowV2(RevisionRuntime):
         elif concerns:
             targets = sorted({n for item in concerns.values() for n in item["chapters"]})
             self.commit(run, record=record, products=[("v2-base", "all", list(candidate.values())), proof_product],
+                        telemetry=[self.pass_mark(record, stage, "complete")],
                         lateIssues=[*record.get("lateIssues", []), *concerns.values()],
                         autoAmendments=record.get("autoAmendments", 0) + 1,
                         ledgerIntent={"kind": "semantic_delta", "chapters": targets,
@@ -1000,7 +1119,7 @@ class RevisionWorkflowV2(RevisionRuntime):
                 "reviewedIds": [item["id"] for item in reviewed if item["id"] not in missing_ids
                                 and item["status"] in ("fixed", "not_applicable")],
             }),
-        ])
+        ], telemetry=[self.pass_mark(record, stage, "complete")])
         return {"route": "repair" if not record["isMock"] and repair_feedback(findings) else "finish"}
 
     async def repair_v2(self, state):
@@ -1008,9 +1127,11 @@ class RevisionWorkflowV2(RevisionRuntime):
         self.check_pause(run)
         record = self.store.get(run)
         work = record["work"]
+        marks = [(kind, "repair", phase_signature(record, "repair")) for kind in ("start", "complete")]
         feedback = repair_feedback(self.load(run, "v2-findings"))
         target = sorted({item["chapter"] for item in feedback if item["chapter"] is not None})
         if len(target) == 0 or work["attempt"] >= 2:
+            self.commit(run, record=record, telemetry=marks)
             return {"route": "finish"}
         reviewed = self.load(run, "v2-repair-review", f"{work['turn']}-{work['attempt']}") or []
         covered = {item["id"] for item in reviewed}
@@ -1019,6 +1140,7 @@ class RevisionWorkflowV2(RevisionRuntime):
         affected = sorted({*target, *(n for item in checks for n in item["repair"]["affectedChapters"])})
         work = {key: value for key, value in work.items() if key != "ledgerDeltaVersion"}
         self.commit(run, record=record, products=[("v2-base", "all", list(self.draft(run).values()))],
+                    telemetry=marks,
                     work={**work, "attempt": work["attempt"] + 1, "targets": target, "feedback": feedback,
                           "repairChecks": checks, "reviewChapters": affected},
                     reviewScope="incremental", affectedChapters=affected)
@@ -1028,6 +1150,7 @@ class RevisionWorkflowV2(RevisionRuntime):
         run = state["run_id"]
         self.check_pause(run)
         record = self.store.get(run)
+        self.start_phase(run, record, "finish", 1, 0)
         candidate = self.draft(run)
         original = {row["chapterNumber"]: row for row in self.store.snapshot(run)["chapters"]}
         ledger = self.v2_ledger(run, record)
@@ -1121,6 +1244,7 @@ class RevisionWorkflowV2(RevisionRuntime):
         blockers = blocking + pending_blockers
         status = "waiting_source" if record["sourceDefects"] else "needs_review" if blockers else "ready"
         self.commit(run, record=record, products=[("v2-result", work["turn"], output)],
+                    telemetry=[self.pass_mark(record, "finish", "complete")],
                     status=status, stage="edit" if status == "waiting_source" else "finish",
                     done=record["editProgress"]["done"] if status == "waiting_source" else 1,
                     total=record["editProgress"]["total"] if status == "waiting_source" else 1,
@@ -1326,7 +1450,8 @@ class RevisionWorkflowV2(RevisionRuntime):
                 intent["chapters"] = sorted(set(chapters))
             turn = record["work"]["turn"] + 1
             result = self.load(run, "v2-result", record["candidateTurn"])
-            self.commit(run, record=record, products=[("v2-base", "all", result["candidate"]),
+            self.claim(run, record, expected={key: record.get(key) for key in ("ledgerVersion", "work", "sourceEpoch")},
+                       products=[("v2-base", "all", result["candidate"]),
                                                       ("v2-hotfix", turn, {"note": note, "amendment": intent})],
                         work={"turn": turn, "attempt": 0, "targets": sorted(set(chapters)),
                               "reviewChapters": sorted(set(review_chapters)),
@@ -1343,7 +1468,8 @@ class RevisionWorkflowV2(RevisionRuntime):
                     or not assessment.get("report") or result["candidateHash"] != assessment["candidateHash"]):
                 raise WorkerError("请先完成当前候选稿的真实评估，再按这份新报告继续修。", 409, "ROUND_REPORT")
             turn = record["work"]["turn"] + 1
-            self.commit(run, record=record, products=[("v2-base", "all", result["candidate"]),
+            self.claim(run, record, expected={key: record.get(key) for key in ("ledgerVersion", "work", "sourceEpoch")},
+                       products=[("v2-base", "all", result["candidate"]),
                                                       ("v2-cycle-report", parent, assessment["report"])],
                         cycleBaseTurn=parent, targeted=False, work={"turn": turn, "attempt": 0, "targets": None, "feedback": [],
                                                     "roundType": "evaluation"},

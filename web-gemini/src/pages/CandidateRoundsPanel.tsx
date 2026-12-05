@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { BarChart3, Download, Pause, Play, RefreshCw } from 'lucide-react'
 import { api } from '../lib/api'
@@ -66,6 +66,11 @@ export default function CandidateRoundsPanel({ run, flash, pro, modelReady, revi
   const [report, setReport] = useState<CandidateEvaluationRound | null>(null)
   const [pending, setPending] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [pollKick, setPollKick] = useState(0)
+  const actionGenRef = useRef(0)
+  const errCountRef = useRef(0)
+  const reconcileRef = useRef(false)
+  const historyRef = useRef<CandidateEvaluationRound[]>([])
   const current = history.find((item) => item.turn === run.candidateTurn)
   const selectedRound = history.find((item) => item.turn === selected)
   const previous = history.filter((item) => item.summary && item.turn < (selected ?? 0)).slice(-1)[0]
@@ -75,45 +80,102 @@ export default function CandidateRoundsPanel({ run, flash, pro, modelReady, revi
   const canContinue = current?.status === 'completed' && !current.isMock && !run.isMock
     && (run.status === 'ready' || run.status === 'needs_review')
 
+  const mergeRounds = (incoming: CandidateEvaluationRound[]) => {
+    const prevByTurn = new Map(historyRef.current.map((r) => [r.turn, r]))
+    const merged = incoming.map((item) => {
+      const prev = prevByTurn.get(item.turn)
+      if (!prev) return item
+      const prevGen = prev.evaluationGeneration ?? 0
+      const nextGen = item.evaluationGeneration ?? 0
+      if (nextGen < prevGen) return prev
+      if (nextGen === prevGen && (item.progressSeq ?? 0) < (prev.progressSeq ?? 0)) return prev
+      return item
+    }).sort((a, b) => a.turn - b.turn)
+    historyRef.current = merged
+    setHistory(merged)
+    return merged
+  }
+
   useEffect(() => {
     let live = true
-    const refresh = async () => {
+    let timer: number | undefined
+    let controller: AbortController | null = null
+
+    const pollOnce = async () => {
+      if (!live) return
+      controller?.abort()
+      controller = new AbortController()
+      const signal = controller.signal
+      const expectedAction = actionGenRef.current
+      let hadError = false
       try {
-        const value = await api.candidateRounds(run.jobId, run.id)
-        if (live) {
-          setHistory(value.rounds)
-          setBaseline(value.baseline)
-          setSelected((turn) => turn ?? value.rounds.filter((item) => item.status === 'completed').slice(-1)[0]?.turn ?? null)
-        }
+        const value = await api.candidateRounds(run.jobId, run.id, signal)
+        if (!live || signal.aborted || actionGenRef.current !== expectedAction) return
+        errCountRef.current = 0
+        reconcileRef.current = false
+        setError(null)
+        const nextRounds = mergeRounds(value.rounds)
+        setBaseline(value.baseline)
+        setSelected((turn) => turn ?? nextRounds.filter((item) => item.status === 'completed').slice(-1)[0]?.turn ?? null)
       } catch (err) {
-        if (live) setError(messageOf(err, '无法读取多轮评估记录。'))
+        if (live && !signal.aborted) {
+          hadError = true
+          errCountRef.current += 1
+          setError(messageOf(err, '无法读取多轮评估记录。'))
+        }
+      } finally {
+        if (!live) return
+        if (hadError && (historyRef.current.length === 0 || historyRef.current.some((item) => item.status === 'running') || (reconcileRef.current && errCountRef.current <= 3))) {
+          const backoff = Math.min(15000, 2500 * (2 ** Math.min(errCountRef.current - 1, 2)))
+          timer = window.setTimeout(() => { void pollOnce() }, backoff)
+        } else if (hadError) {
+          reconcileRef.current = false
+        } else if (historyRef.current.some((item) => item.status === 'running')) {
+          timer = window.setTimeout(() => { void pollOnce() }, 2200)
+        }
       }
     }
-    void refresh()
-    const timer = running ? window.setInterval(() => void refresh(), 2200) : undefined
-    return () => { live = false; window.clearInterval(timer) }
-  }, [run.id, run.jobId, run.candidateTurn, running])
+
+    void pollOnce()
+    return () => {
+      live = false
+      controller?.abort()
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [run.id, run.jobId, run.candidateTurn, pollKick])
 
   useEffect(() => {
     if (selected === null || selectedRound?.status !== 'completed') return
     let live = true
-    void api.candidateReport(run.jobId, run.id, selected).then((value) => {
-      if (live) setReport(value)
-    }).catch((err: unknown) => { if (live) setError(messageOf(err, '无法打开这份评估报告。')) })
-    return () => { live = false }
-  }, [run.id, run.jobId, selected, selectedRound?.status])
+    const controller = new AbortController()
+    void api.candidateReport(run.jobId, run.id, selected, controller.signal).then((value) => {
+      if (live && !controller.signal.aborted) setReport(value)
+    }).catch((err: unknown) => {
+      if (live && !controller.signal.aborted) setError(messageOf(err, '无法打开这份评估报告。'))
+    })
+    return () => { live = false; controller.abort() }
+  }, [run.id, run.jobId, selected, selectedRound?.status, selectedRound?.evaluationGeneration, selectedRound?.progressSeq])
 
   const evaluate = async (action: 'start' | 'pause' | 'restart', turn = run.candidateTurn) => {
     if (turn === undefined || pending) return
+    actionGenRef.current += 1
     setPending(action)
     setError(null)
     try {
       const result = await api.changeCandidateEvaluation(run.jobId, run.id, turn,
         action === 'pause' ? { action } : { action, flash, pro })
-      setHistory((items) => [...items.filter((item) => item.turn !== result.turn), result].sort((a, b) => a.turn - b.turn))
+      actionGenRef.current += 1
+      const next = [...historyRef.current.filter((item) => item.turn !== result.turn), result].sort((a, b) => a.turn - b.turn)
+      historyRef.current = next
+      setHistory(next)
       setSelected(result.turn)
+      if (action === 'restart') setReport(null)
+      if (result.status === 'running') setPollKick((k) => k + 1)
     } catch (err) {
       setError(messageOf(err, '操作失败，请重试。'))
+      errCountRef.current = 0
+      reconcileRef.current = true
+      setPollKick((k) => k + 1)
     } finally {
       setPending(null)
     }
@@ -140,8 +202,22 @@ export default function CandidateRoundsPanel({ run, flash, pro, modelReady, revi
     </div>
     {!modelReady && !current && evaluable && <p className="text-caption text-muted">在模型设置中选择初审和精读模型后，就可以评估这版。</p>}
     {active && <div className="grid gap-2">
-      <Thinking label={turnLabel(active.turn) + ' · ' + (active.progress || '正在评估…')} />
-      {Boolean(active.total) && <Progress value={active.done} max={active.total} label="候选稿评估进度" />}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Thinking label={turnLabel(active.turn) + ' · ' + (active.progress || '正在评估…')} />
+        <span className="text-caption tabular-nums text-muted">
+          {active.overallProgress !== undefined
+            ? `${active.overallProgress}%`
+            : active.total ? `${active.done}/${active.total} 批` : ''}
+        </span>
+      </div>
+      {(active.overallProgress !== undefined || Boolean(active.total)) && (
+        <Progress
+          value={active.overallProgress ?? active.done}
+          max={active.overallProgress !== undefined ? 100 : active.total}
+          animated
+          label="候选稿评估进度"
+        />
+      )}
     </div>}
     {current?.status === 'paused' && <p className="text-caption text-muted">已暂停，保存了 {current.done} 批初审结果。</p>}
     {current?.status === 'error' && <Alert tone="warning">
@@ -172,7 +248,11 @@ export default function CandidateRoundsPanel({ run, flash, pro, modelReady, revi
           </div>
           <RoundComparison from={previous?.summary ?? baseline} fromLabel={previous ? turnLabel(previous.turn) : '修订前原稿'}
             to={selectedRound.summary} />
-          {report?.turn === selectedRound.turn && report.report && <RoundReport report={report.report} />}
+          {selectedRound.status === 'completed'
+            && report?.turn === selectedRound.turn
+            && (report.evaluationGeneration ?? 0) === (selectedRound.evaluationGeneration ?? 0)
+            && report.report
+            && <RoundReport report={report.report} />}
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"

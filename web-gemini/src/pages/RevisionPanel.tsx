@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { Archive, BookOpenCheck, Check, ChevronDown, Download, FileCheck2, GitBranch, ListChecks, Pause, PenLine, Play, Search, Settings2, Wrench } from 'lucide-react'
 import { api, ApiError, EDITOR_DESK_OPEN, REVISION_STATE_CHANGED } from '../lib/api'
@@ -8,10 +8,11 @@ import { downloadFile } from '../lib/download'
 import { messageOf } from '../lib/format'
 import type { Tone } from '../lib/format'
 import { COLLAPSE_MOTION, SPRING_TACTILE } from '../lib/motion'
-import type { JobRecord, ModelCatalog, RevisionAction, RevisionActionPayload, RevisionAmendment, RevisionRun, RevisionSelection } from '../lib/types'
-import { Alert, Badge, Button, Card, CardHeader, Dialog, Disclosure, Drawer, Field, Input, PopoverSurface, Progress, Select, Textarea, Thinking, useToast } from '../components/ui'
+import type { JobRecord, ModelCatalog, RevisionAction, RevisionActionPayload, RevisionAmendment, RevisionRun, RevisionSelection, RevisionVisualSnapshot } from '../lib/types'
+import { Alert, Badge, Button, Card, CardHeader, Dialog, Disclosure, Drawer, Field, Input, PopoverSurface, Select, Textarea, useToast } from '../components/ui'
 import { findProvider, ModelPicker } from '../components/model/ModelPicker'
 import CandidateRoundsPanel from './CandidateRoundsPanel'
+import RevisionWorkbench from './revision/RevisionWorkbench'
 
 const steps = [
   { label: '原稿审计', icon: Search, stages: ['prepare', 'audit'] },
@@ -190,8 +191,18 @@ export default function RevisionPanel({
 }: Props) {
   const toast = useToast()
   const [run, setRun] = useState<RevisionRun | null>(null)
+  const [visual, setVisual] = useState<RevisionVisualSnapshot | null>(null)
+  const [visualError, setVisualError] = useState<string | null>(null)
   const [legacy, setLegacy] = useState<RevisionRun | null>(null)
   const [loaded, setLoaded] = useState(false)
+  const [pollKick, setPollKick] = useState(0)
+  const navGenRef = useRef(0)
+  const actionGenRef = useRef(0)
+  const pollSeqRef = useRef(0)
+  const errCountRef = useRef(0)
+  const reconcileRef = useRef(false)
+  const lastRunRef = useRef<RevisionRun | null>(null)
+  const lastVisualRef = useRef<RevisionVisualSnapshot | null>(null)
   const [pending, setPending] = useState<RevisionAction | 'start' | null>(null)
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null)
   const [archiveMenuOpen, setArchiveMenuOpen] = useState(false)
@@ -257,32 +268,132 @@ export default function RevisionPanel({
   const changeReady = (!editorOverride || modelAvailable(editorOverride)) && (!verifierOverride || modelAvailable(verifierOverride))
   const resumeCatalog = catalog && { ...catalog, providers: catalog.providers.filter(p => p.providerId !== 'mock') }
 
+  const acceptRun = useCallback((incoming: RevisionRun | null, force = false) => {
+    const prev = lastRunRef.current
+    if (!force && prev && incoming && prev.id === incoming.id) {
+      const prevSeq = prev.progressSeq ?? 0
+      const nextSeq = incoming.progressSeq ?? 0
+      if (nextSeq < prevSeq) return prev
+      if (nextSeq === prevSeq && prev.updatedAt && incoming.updatedAt && incoming.updatedAt < prev.updatedAt) {
+        return prev
+      }
+    }
+    lastRunRef.current = incoming
+    setRun(incoming)
+    if (!incoming || (lastVisualRef.current && lastVisualRef.current.runId !== incoming.id)) {
+      lastVisualRef.current = null
+      setVisual(null)
+    }
+    return incoming
+  }, [])
+
+  const acceptVisual = useCallback((incoming: RevisionVisualSnapshot) => {
+    const prev = lastVisualRef.current
+    if (prev && prev.runId === incoming.runId) {
+      if (incoming.progressSeq < prev.progressSeq) return
+      if (incoming.progressSeq === prev.progressSeq) {
+        if (incoming.ownerEpoch < prev.ownerEpoch) return
+        if (incoming.ownerEpoch === prev.ownerEpoch && incoming.liveSeq < prev.liveSeq) return
+      }
+    }
+    lastVisualRef.current = incoming
+    setVisual(incoming)
+  }, [])
+
   useEffect(() => {
+    navGenRef.current += 1
     applyDialogIdRef.current = null
     applyTokenRef.current = null
     setApplyTarget(null)
+    lastRunRef.current = null
+    lastVisualRef.current = null
+    errCountRef.current = 0
+    reconcileRef.current = false
+    setRun(null)
+    setVisual(null)
+    setVisualError(null)
+    setLegacy(null)
+    setLoaded(false)
+    setError(null)
   }, [job.id])
 
   useEffect(() => {
     let active = true
-    const refresh = async () => {
+    let timer: number | undefined
+    let controller: AbortController | null = null
+    const expectedNav = navGenRef.current
+
+    const scheduleNext = (nextRun: RevisionRun | null, hadError: boolean) => {
+      if (!active || navGenRef.current !== expectedNav) return
+      if (hadError) {
+        const shouldRetry = !nextRun
+          || nextRun.status === 'running'
+          || nextRun.status === 'error'
+          || (reconcileRef.current && errCountRef.current <= 3)
+        if (shouldRetry) {
+          const backoff = Math.min(15000, 2500 * (2 ** Math.min(errCountRef.current - 1, 2)))
+          timer = window.setTimeout(() => { void pollOnce() }, backoff)
+        } else {
+          reconcileRef.current = false
+        }
+        return
+      }
+      const isRunning = nextRun?.status === 'running'
+      const isError = nextRun?.status === 'error'
+      if (!isRunning && !isError) return
+      timer = window.setTimeout(() => { void pollOnce() }, isRunning ? 2200 : 5000)
+    }
+
+    const pollOnce = async () => {
+      if (!active || navGenRef.current !== expectedNav) return
+      controller?.abort()
+      controller = new AbortController()
+      const signal = controller.signal
+      const expectedAction = actionGenRef.current
+      const reqSeq = ++pollSeqRef.current
+      let latestRun = lastRunRef.current
+      let hadError = false
       try {
-        const response = await api.getRevision(job.id)
-        if (active) {
-          setRun(response.revision)
-          setLegacy(response.legacyRevision ?? null)
-          setLoaded(true)
+        const response = await api.getRevision(job.id, signal)
+        if (!active || signal.aborted || navGenRef.current !== expectedNav || actionGenRef.current !== expectedAction || reqSeq < pollSeqRef.current) {
+          return
+        }
+        errCountRef.current = 0
+        reconcileRef.current = false
+        setError(null)
+        latestRun = acceptRun(response.revision)
+        setLegacy(response.legacyRevision ?? null)
+        setLoaded(true)
+        if (latestRun && latestRun.workflowVersion === 2) {
+          try {
+            const snap = await api.getRevisionVisual(job.id, latestRun.id, signal)
+            if (active && !signal.aborted && navGenRef.current === expectedNav && actionGenRef.current === expectedAction) {
+              acceptVisual(snap)
+              setVisualError(null)
+            }
+          } catch (visErr) {
+            if (active && !signal.aborted && navGenRef.current === expectedNav && !lastVisualRef.current) {
+              setVisualError(messageOf(visErr, '暂时无法加载全书可视化视图。'))
+            }
+          }
         }
       } catch (err) {
-        if (active) setError(messageOf(err, '无法读取修订进度'))
+        if (!active || signal.aborted || navGenRef.current !== expectedNav) return
+        hadError = true
+        errCountRef.current += 1
+        setError(messageOf(err, '无法读取修订进度'))
+      } finally {
+        scheduleNext(lastRunRef.current, hadError)
       }
     }
-    void refresh()
-    const timer = running || run?.status === 'error'
-      ? window.setInterval(() => { void refresh() }, running ? 2500 : 5000)
-      : undefined
-    return () => { active = false; window.clearInterval(timer) }
-  }, [job.id, running, run?.status, refreshToken])
+
+    void pollOnce()
+    return () => {
+      active = false
+      controller?.abort()
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [job.id, refreshToken, pollKick, acceptRun, acceptVisual])
 
   useEffect(() => {
     if (!archiveMenuOpen) return
@@ -316,17 +427,50 @@ export default function RevisionPanel({
   // Do not show the large revision card before the book has an evaluation report or any revision history.
   if (!job.evaluationReport && !run && !legacy) return null
 
+  const syncVisualAfterAction = async (targetRun: RevisionRun) => {
+    if (targetRun.workflowVersion !== 2) return
+    const expectedNav = navGenRef.current
+    const expectedAction = actionGenRef.current
+    try {
+      const snap = await api.getRevisionVisual(job.id, targetRun.id)
+      if (navGenRef.current === expectedNav && actionGenRef.current === expectedAction) {
+        acceptVisual(snap)
+        setVisualError(null)
+      }
+    } catch (visErr) {
+      if (navGenRef.current === expectedNav && !lastVisualRef.current) {
+        setVisualError(messageOf(visErr, '暂时无法加载全书可视化视图。'))
+      }
+    }
+  }
+
   const start = async () => {
+    const expectedNav = navGenRef.current
+    actionGenRef.current += 1
     setPending('start')
     setError(null)
     try {
       const response = await api.startRevision(job.id, { editor, verifier, volumeSize, concurrency })
-      setRun(response.revision)
+      if (navGenRef.current !== expectedNav) return
+      actionGenRef.current += 1
+      acceptRun(response.revision, true)
+      if (response.revision.status === 'running' || response.revision.status === 'error') {
+        setPollKick((k) => k + 1)
+      } else {
+        void syncVisualAfterAction(response.revision)
+      }
       window.dispatchEvent(new CustomEvent(REVISION_STATE_CHANGED, { detail: job.id }))
     } catch (err) {
-      setError(messageOf(err, '启动修订失败'))
+      if (navGenRef.current === expectedNav) {
+        setError(messageOf(err, '启动修订失败'))
+        if (!(err instanceof ApiError && err.status && err.status >= 400 && err.status < 500)) {
+          errCountRef.current = 0
+          reconcileRef.current = true
+          setPollKick((k) => k + 1)
+        }
+      }
     } finally {
-      setPending(null)
+      if (navGenRef.current === expectedNav) setPending(null)
     }
   }
 
@@ -338,28 +482,51 @@ export default function RevisionPanel({
       setError('请输入 1–20 个有效章号和具体返修反馈。')
       return
     }
+    const expectedNav = navGenRef.current
+    actionGenRef.current += 1
     setPending(action)
     try {
       const payload = input ?? (action === 'repair' ? { chapters, note: feedback.trim(), amendment: amendment ?? undefined } :
         action === 'resume' ? { editor: editorOverride, verifier: verifierOverride } : undefined)
       const targetRunId = action === 'apply' && applyTarget ? applyTarget.runId : run.id
       const { revision } = await api.changeRevision(job.id, targetRunId, action, payload)
-      setRun(revision)
+      if (navGenRef.current !== expectedNav) return
+      actionGenRef.current += 1
+      acceptRun(revision, true)
+      if (revision.status === 'running' || revision.status === 'error') {
+        setPollKick((k) => k + 1)
+      } else {
+        void syncVisualAfterAction(revision)
+      }
       window.dispatchEvent(new CustomEvent(REVISION_STATE_CHANGED, { detail: job.id }))
       if (action === 'apply') { applyDialogIdRef.current = null; applyTokenRef.current = null; setApplyTarget(null); await onApplied() }
       if (action === 'repair') { setFeedback(''); setTargetChapters(''); setAmendment(null) }
       if (action === 'decide' || action === 'restore') setShowAuthorInput(false)
     } catch (err) {
+      if (navGenRef.current !== expectedNav) return
       setError(messageOf(err, '修订操作失败'))
       if (action === 'apply' && err instanceof ApiError && err.status === 409) {
-        void api.getRevision(job.id).then(({ revision }) => setRun(revision)).catch(() => {})
-      } else if (action === 'apply' && expectedApplyDialogId !== undefined && applyDialogIdRef.current === expectedApplyDialogId) {
-        const retryToken = ++applySeqRef.current
-        applyTokenRef.current = retryToken
-        setApplyTarget((old) => (old && old.dialogId === expectedApplyDialogId ? { ...old, token: retryToken } : old))
+        const expectedAction = ++actionGenRef.current
+        void api.getRevision(job.id).then(({ revision }) => {
+          if (navGenRef.current === expectedNav && actionGenRef.current === expectedAction) {
+            acceptRun(revision, true)
+            if (revision) void syncVisualAfterAction(revision)
+          }
+        }).catch(() => {})
+      } else {
+        if (action === 'apply' && expectedApplyDialogId !== undefined && applyDialogIdRef.current === expectedApplyDialogId) {
+          const retryToken = ++applySeqRef.current
+          applyTokenRef.current = retryToken
+          setApplyTarget((old) => (old && old.dialogId === expectedApplyDialogId ? { ...old, token: retryToken } : old))
+        }
+        if (!(err instanceof ApiError && err.status && err.status >= 400 && err.status < 500)) {
+          errCountRef.current = 0
+          reconcileRef.current = true
+          setPollKick((k) => k + 1)
+        }
       }
     } finally {
-      setPending(null)
+      if (navGenRef.current === expectedNav) setPending(null)
     }
   }
 
@@ -382,35 +549,36 @@ export default function RevisionPanel({
         ) : '按评估报告分卷系统修订，先生成独立候选稿，审校通过后由你确认再写回正文。'}
         actions={status && <Badge tone={status.tone} dot live={running}>{status.label}</Badge>}
       />
-      <RevisionFlow run={run} finished={Boolean(hasCandidate && run?.stage === 'finish')} />
+      {!run && <RevisionFlow run={null} finished={false} />}
 
       {run && (
-        <div className="mt-4 grid gap-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-            {running ? (
-              <Thinking label={run.pauseRequested || pending === 'pause' ? '正在停止未完成的批次…' : stageLabel[run.stage]} />
-            ) : <p className="text-body text-body">{stageLabel[run.stage]}</p>}
-            {run.total > 0 && <p className="text-caption tabular-nums text-muted">本阶段 {run.done}/{run.total} 批</p>}
+        <>
+          <RevisionWorkbench
+            jobId={job.id}
+            run={run}
+            visual={visual && visual.runId === run.id ? visual : null}
+            stageLabelText={stageLabel[run.stage]}
+            pendingPause={pending === 'pause'}
+          />
+          {visualError && (!visual || visual.runId !== run.id) && (
+            <Alert tone="warning" className="mt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>{visualError}</span>
+                <Button size="sm" variant="tonal" onClick={() => setPollKick((k) => k + 1)}>重试加载可视化</Button>
+              </div>
+            </Alert>
+          )}
+          <div className="mt-3 grid gap-1.5">
+            {run.status === 'paused' && <p className="text-caption text-muted">已保存的批次会保留，继续时会从断点续跑未完成的批次。</p>}
+            {running && Boolean(run.reprocessBatches) && <p className="text-caption text-muted">{run.reprocessBatches} 批使用当前台账重跑</p>}
+            {running && run.reviewScope === 'incremental' && ['review', 'recheck', 'hotcheck'].includes(run.stage) && (
+              <p className="text-caption text-muted">复核受影响章节及卷间接缝</p>
+            )}
+            {Boolean(run.auditBlindChapters?.length) && (
+              <p className="text-caption text-muted">{run.auditBlindChapters?.length} 章初审盲区纳入复查</p>
+            )}
           </div>
-          {run.total > 0 && <Progress size="sm" value={run.done} max={run.total} tone={interrupted ? 'primary' : 'gradient'} animated={running} label="当前修订阶段进度" />}
-          {run.status === 'paused' && <p className="text-caption text-muted">已保存的批次会保留，继续时会重跑未完成的批次。</p>}
-          {hasCandidate && <p className="text-caption text-muted">{run.changedCount} 章有改动 · P0 待核实 {run.blockingCount} 项</p>}
-          {hasCandidate && run.remainingIssueCounts && (
-            <p className="text-caption text-muted">
-              余留问题 · P1 {run.remainingIssueCounts.P1} 项 · P2 {run.remainingIssueCounts.P2} 项，详见改稿记录
-            </p>
-          )}
-          {running && Boolean(run.reprocessBatches) && <p className="text-caption text-muted">{run.reprocessBatches} 批使用当前台账重跑</p>}
-          {running && run.reviewScope === 'incremental' && ['review', 'recheck', 'hotcheck'].includes(run.stage) && (
-            <p className="text-caption text-muted">复核受影响章节及接缝</p>
-          )}
-          {(run.reportIssueCount !== undefined || Boolean(run.auditBlindChapters?.length)) && (
-            <div className="flex flex-wrap gap-x-4 gap-y-1 text-caption text-muted">
-              {run.reportIssueCount !== undefined && <span>报告 {run.reportIssueCount} 条</span>}
-              {Boolean(run.auditBlindChapters?.length) && <span>{run.auditBlindChapters?.length} 章初审盲区纳入复查</span>}
-            </div>
-          )}
-        </div>
+        </>
       )}
       {run?.error && run.status !== 'archived' && run.status !== 'applied' && (
         <Alert tone={run.status === 'error' ? 'danger' : 'warning'} className="mt-3">{run.error}</Alert>

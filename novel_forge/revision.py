@@ -46,6 +46,7 @@ class BookOperation:
     job_id: str
     lease: ExitStack
     transferred: bool = False
+    claimed: RunOwner | None = None
 
 
 def revision_fallback_enabled():
@@ -145,8 +146,8 @@ class RevisionRuntime:
         self.on_failure = None
         self._tools_unsupported = set()
 
-    def require(self, job_id, run_id):
-        record = self.store.get(run_id)
+    def require(self, job_id, run_id, *, db=None):
+        record = self.store.get(run_id) if db is None else self.store.read_record(db, run_id, include_candidate_hash=False)
         if not record or record["jobId"] != job_id:
             raise WorkerError("找不到修订任务。", 404, "REVISION_NOT_FOUND")
         return record
@@ -168,7 +169,11 @@ class RevisionRuntime:
         finally:
             _book_operation.reset(context)
             if not operation.transferred:
-                lease.close()
+                try:
+                    if operation.claimed:
+                        self.store.commit_revision(operation.claimed.run, expected=operation.claimed.expected(), status="paused")
+                finally:
+                    lease.close()
 
     def in_book_operation(self, job_id):
         operation = _book_operation.get()
@@ -209,9 +214,10 @@ class RevisionRuntime:
                         candidate[chapter["chapterNumber"]] = chapter
         return candidate
 
-    def phase(self, run, phase, total):
+    def phase(self, run, phase, total, done=None, *, telemetry=(), **patch):
         self.check_pause(run)
-        self.write_running(run, stage=phase.split("-")[0], total=total, done=self.store.count(run, phase))
+        self.write_running(run, stage=phase.split("-")[0], total=total,
+                           done=self.store.count(run, phase) if done is None else done, telemetry=telemetry, **patch)
 
 
     async def start(self, job_id, options):
@@ -274,6 +280,16 @@ class RevisionRuntime:
             raise WorkerError("请选择编辑和审校模型。", 400, "REVISION_SETTINGS")
         return {"provider": provider, "model": model, "useSavedConnection": value.get("useSavedConnection") is True}
 
+    def claim(self, run, record, *, recovery=None, products=(), expected=None, **settings):
+        owner_id, epoch = self.store.claim_run(
+            run, expected_status=record["status"], expected_epoch=record["ownerEpoch"], owner_id=self.owner_id,
+            error=None, errorCode=None, pauseRequested=False, recovery=recovery,
+            products=products, expected=expected, **settings,
+        )
+        owner = RunOwner(run, owner_id, epoch)
+        _book_operation.get().claimed = owner
+        return owner
+
     def schedule(self, run, *, recovery=None, **settings):
         record = self.store.get(run)
         job_id = record["jobId"]
@@ -283,11 +299,7 @@ class RevisionRuntime:
         if run in self.tasks:
             raise WorkerError("修订任务仍在退出，请稍后重试。", 409, "REVISION_OWNER_CONFLICT")
         operation = _book_operation.get()
-        owner_id, epoch = self.store.claim_run(
-            run, expected_status=record["status"], expected_epoch=record["ownerEpoch"], owner_id=self.owner_id,
-            error=None, errorCode=None, pauseRequested=False, recovery=recovery, **settings,
-        )
-        owner = RunOwner(run, owner_id, epoch)
+        owner = operation.claimed or self.claim(run, record, recovery=recovery, **settings)
         task = asyncio.create_task(self.execute(run, owner))
         operation.transferred = True
         self.owners[run] = (owner, operation.lease)

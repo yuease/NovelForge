@@ -65,6 +65,7 @@ class RevisionOwnershipStorageTests(unittest.TestCase):
         self.assertEqual(store.recover_interrupted_runs(), 2)
         paused = store.get("run")
         self.assertEqual((paused["status"], paused["ownerId"], paused["ownerEpoch"]), ("paused", None, 2))
+        self.assertEqual(paused["progressSeq"], 3)
         self.assertEqual(store.recover_interrupted_runs(), 0)
         with store.book_lock("book"):
             with self.assertRaises(StorageError) as wrong_epoch:
@@ -85,8 +86,13 @@ class RevisionOwnershipStorageTests(unittest.TestCase):
                 self.assertEqual(rejected.exception.code, "REVISION_OWNER_CONFLICT")
             self.assertFalse(store.commit_revision("run", done=5))
             receipt = {"status": "running", "ownerId": owner, "ownerEpoch": epoch}
+            before = store.get("run")
+            telemetry = store.load("run", "v2-telemetry", "all")
             with self.assertRaises(RevisionBusinessConflict):
-                store.commit_revision("run", expected={**receipt, "ledgerVersion": 7}, done=1)
+                store.commit_revision("run", expected={**receipt, "ledgerVersion": 7}, done=1,
+                                      telemetry=[("start", "edit", "stale")])
+            self.assertEqual(store.get("run"), before)
+            self.assertEqual(store.load("run", "v2-telemetry", "all"), telemetry)
             self.assertTrue(store.commit_revision("run", expected=receipt, status="ready", done=1))
         self.assertEqual(store.get("run")["ownerEpoch"], epoch)
         self.assertEqual(store.get("run")["status"], "ready")

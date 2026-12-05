@@ -23,8 +23,10 @@ import type {
   RecheckDownstreamResponse,
   RevisionAction,
   RevisionActionPayload,
+  RevisionChapterDetail,
   RevisionRun,
   RevisionSelection,
+  RevisionVisualSnapshot,
   SiwcStatus,
   ThinkingMode,
   UpdateChapterResponse,
@@ -384,8 +386,22 @@ export const api = {
     return `${API_BASE}${roundsPath(jobId, runId)}/${turn}/export?format=${format}`
   },
 
-  getRevision(jobId: string): Promise<{ revision: RevisionRun | null; legacyRevision: RevisionRun | null }> {
-    return request('/jobs/' + encodeURIComponent(jobId) + '/revisions')
+  getRevision(jobId: string, signal?: AbortSignal): Promise<{ revision: RevisionRun | null; legacyRevision: RevisionRun | null }> {
+    return request('/jobs/' + encodeURIComponent(jobId) + '/revisions', { signal })
+  },
+
+  getRevisionVisual(jobId: string, revisionId: string, signal?: AbortSignal): Promise<RevisionVisualSnapshot> {
+    return request(
+      '/jobs/' + encodeURIComponent(jobId) + '/revisions/' + encodeURIComponent(revisionId) + '/visual',
+      { signal },
+    )
+  },
+
+  getRevisionChapterDetail(jobId: string, revisionId: string, chapterNumber: number, signal?: AbortSignal): Promise<RevisionChapterDetail> {
+    return request(
+      '/jobs/' + encodeURIComponent(jobId) + '/revisions/' + encodeURIComponent(revisionId) + '/chapters/' + chapterNumber,
+      { signal },
+    )
   },
 
   editorSession(jobId: string, before?: number): Promise<EditorSession> {
@@ -412,12 +428,12 @@ export const api = {
     return request(editorPath(jobId) + '/recover', { method: 'POST', body: JSON.stringify({ token }) })
   },
 
-  candidateRounds(jobId: string, runId: string): Promise<{ rounds: CandidateEvaluationRound[]; baseline: EvaluationRoundSummary | null }> {
-    return request(roundsPath(jobId, runId))
+  candidateRounds(jobId: string, runId: string, signal?: AbortSignal): Promise<{ rounds: CandidateEvaluationRound[]; baseline: EvaluationRoundSummary | null }> {
+    return request(roundsPath(jobId, runId), { signal })
   },
 
-  candidateReport(jobId: string, runId: string, turn: number): Promise<CandidateEvaluationRound> {
-    return request(roundsPath(jobId, runId) + '/' + turn)
+  candidateReport(jobId: string, runId: string, turn: number, signal?: AbortSignal): Promise<CandidateEvaluationRound> {
+    return request(roundsPath(jobId, runId) + '/' + turn, { signal })
   },
 
   changeCandidateEvaluation(jobId: string, runId: string, turn: number,

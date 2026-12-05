@@ -905,6 +905,8 @@ async def evaluate_candidate(store, job_id, *, chapters, flash, pro, checkpoint=
     async def update(fields):
         await _notify(progress, fields)
 
+    await update({"evaluationCheckpoint": entry,
+                  "evaluationProgress": f"已验证初审断点 {len(valid)}/{total} 批"})
     result = await _complete_evaluation(
         {**job, "totalWords": sum(count_chinese_words(chapter["content"]) for chapter in chapters)}, chapters, entry,
         update=update, log=None, reused=set(), uses_mock=flash_options["provider"] == pro_options["provider"] == "mock",

@@ -164,7 +164,12 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         checkpoint = [patch["evaluationCheckpoint"] for patch in patches if patch.get("evaluationCheckpoint")][-1]
         self.assertEqual(evaluator.checkpoint_status(checkpoint)["completedBatches"], 1)
         fail = False
+        patches.clear()
         report = await evaluator.evaluate_candidate(self.store, job_id, **options, checkpoint=checkpoint)
+        initial = patches[0]["evaluationCheckpoint"]
+        self.assertEqual((initial["stage"], len(initial["batchResults"]), initial["totalBatches"]), ("flash", 1, 2))
+        stages = [patch["evaluationCheckpoint"]["stage"] for patch in patches if patch.get("evaluationCheckpoint")]
+        self.assertEqual(stages, ["flash", "pro", "finalizing"])
         self.assertEqual(calls, ["1-10", "11-12", "11-12", "11-12", "pro"])
         self.assertEqual(report["totalChapters"], 12)
         self.assertEqual(before, (self.store.get_job_record(job_id), self.store.get_chapters(job_id)))

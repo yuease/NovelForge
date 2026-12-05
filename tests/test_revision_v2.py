@@ -14,6 +14,7 @@ from novel_forge.revision import RevisionOwnershipLost
 from novel_forge.revision_checks import RevisionContentError, audited_evidence, fingerprint, issue_map, structural_review
 from novel_forge.revision_store import RevisionStore
 from novel_forge.revision_v2 import RevisionWorkflowV2, validated_semantic_outcomes
+from novel_forge.revision_visual import RevisionVisualBuilder
 from novel_forge.revision_v2_checks import (
     confirmed_validation_patches, ordinary_decision,
     adjudication_evidence, edit_patches, located_evidence, merge_semantic_delta, recheck_repairs, repair_feedback, scope,
@@ -565,12 +566,32 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
             async with AsyncSqliteSaver.from_conn_string(str(path / "graph.sqlite3")) as saver:
                 workflow = RevisionWorkflowV2(path, manuscript, worker, saver)
                 self.workflow = workflow
-                try:
-                    record = await workflow.start("story", {"concurrency": 1, "volumeSize": 5})
-                    self.run = record["id"]
-                    await scenario(path, saver)
-                finally:
-                    await workflow.close()
+                self.progress_samples = []
+                store = workflow.store
+
+                def sample(method):
+                    def write(run, *args, **kwargs):
+                        result = method(run, *args, **kwargs)
+                        if result:
+                            self.progress_samples.append(store.get(run))
+                        return result
+                    return write
+
+                with (patch.object(store, "create", sample(store.create)),
+                      patch.object(store, "claim_run", sample(store.claim_run)),
+                      patch.object(store, "commit_revision", sample(store.commit_revision))):
+                    try:
+                        record = await workflow.start("story", {"concurrency": 1, "volumeSize": 5})
+                        self.run = record["id"]
+                        await scenario(path, saver)
+                    finally:
+                        await workflow.close()
+                for old, new in zip(self.progress_samples, self.progress_samples[1:]):
+                    self.assertGreater(new["progressSeq"], old["progressSeq"])
+                    if new["overallTurn"] == old["overallTurn"]:
+                        self.assertGreaterEqual(new["overallProgress"], old["overallProgress"], (old["stage"], new["stage"]))
+                    else:
+                        self.assertEqual((new["status"], new["stage"], new["overallProgress"]), ("running", "prepare", 0))
 
     async def settled(self, workflow=None):
         service = workflow or self.workflow
@@ -1138,6 +1159,8 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
             wf = self.workflow
             await asyncio.wait_for(worker.delta_started.wait(), 8)
             initial = wf.store.get(self.run)
+            _, active = wf.live_units(self.run, initial["ownerEpoch"])
+            self.assertEqual([(unit["kind"], unit["chapters"]) for unit in active], [("ledger", [8])])
             self.assertEqual(initial["ledgerVersion"], 1)
             old = wf.v2_ledger(self.run, initial)
             drafts = wf.draft(self.run)
@@ -1181,6 +1204,7 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(wf.load(self.run, bucket, edited_unit + ":ledger-2"))
             self.assertEqual(wf.load(self.run, "v2-coverage", bucket)["R001"], old_coverage["R001"])
             self.assertEqual(wf.load(self.run, "v2-soft", "batch:1"), soft_receipt)
+            self.assertIn(1, wf.load(self.run, "v2-telemetry")["reviewPass"]["chapters"])
             self.assertEqual(sum(data["numbers"] == [1, 2, 3] for role, data, _ in worker.calls if role == "verifier"), 1)
             editor_requests = [data["editableChapters"] for role, data, _ in worker.calls if role == "editor"]
             self.assertEqual(editor_requests[-1], [8])
@@ -1194,6 +1218,108 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("revision_stage_end" in line and "ledgerVersion=2" in line and "autoAmendments=1" in line
                             for line in logs.output))
         self.assertTrue(any("revision_model_ok" in line and "elapsedMs=" in line for line in logs.output))
+
+    async def test_active_hotcheck_excludes_previous_turn_receipt_until_current_batch_commits(self):
+        manuscript = Manuscript()
+        waiting, release = asyncio.Event(), asyncio.Event()
+
+        class HotcheckWorker(Worker):
+            async def request(self, action, **args):
+                response = await super().request(action, **args)
+                if action != "revision-model":
+                    return response
+                role, data, _ = self.calls[-1]
+                value = json.loads(response["text"])
+                if role == "editor" and data["editableChapters"] == [1] and data["feedback"]:
+                    value["patches"].append({"chapter": 1, "field": "title", "mode": "exact", "before": "第1章",
+                                             "after": "第1章 新标题", "issueIds": [], "reason": "补上章名"})
+                if role == "verifier" and 1 in data["numbers"] and data["candidate"][0]["title"] == "第1章 新标题":
+                    waiting.set()
+                    await release.wait()
+                return {"text": json.dumps(value, ensure_ascii=False)}
+
+        async def scenario(_, __):
+            wf = self.workflow
+            builder = RevisionVisualBuilder(wf)
+            self.assertEqual((await self.settled())["status"], "ready")
+            previous = wf.load(self.run, "v2-soft", "batch:1")
+            commit_revision = wf.store.commit_revision
+            receipt_samples = []
+
+            def sample_review_batch(run, **kwargs):
+                saved = commit_revision(run, **kwargs)
+                if saved and any((kind, slot) == ("v2-soft", "batch:1") for kind, slot, _ in kwargs.get("products", ())):
+                    receipt_samples.append((wf.load(run, "v2-soft", "batch:1"),
+                                            wf.load(run, "v2-telemetry")["reviewPass"]["chapters"]))
+                return saved
+
+            with patch.object(wf.store, "commit_revision", sample_review_batch):
+                try:
+                    await wf.action("story", self.run, "repair", {"chapters": [1], "note": "补上章名"})
+                    await asyncio.wait_for(waiting.wait(), 8)
+                    current = wf.store.get(self.run)
+                    self.assertEqual((current["ledgerVersion"], current["stage"]), (previous["ledgerVersion"], "hotcheck"))
+                    self.assertEqual(wf.load(self.run, "v2-soft", "batch:1"), previous)
+                    visual = builder.visual("story", self.run)
+                    self.assertEqual(visual["graph"]["activeEdge"], "hard->review")
+                    self.assertEqual(visual["graph"]["lastEdge"], "hard->review")
+                    self.assertTrue(any(unit["kind"] == "review" and 1 in unit["chapters"] for unit in visual["activeUnits"]))
+                    self.assertEqual(visual["chapters"][0]["state"], "changed")
+                    self.assertTrue(builder.chapter("story", self.run, 1)["active"])
+                    self.assertNotIn(1, wf.load(self.run, "v2-telemetry")["reviewPass"]["chapters"])
+                finally:
+                    release.set()
+                self.assertEqual((await self.settled())["status"], "ready")
+            receipt, accepted = receipt_samples[0]
+            self.assertNotEqual(receipt["inputHash"], previous["inputHash"])
+            self.assertIn(1, accepted)
+            visual = builder.visual("story", self.run)
+            self.assertEqual(visual["chapters"][0]["state"], "reviewed")
+            self.assertIsNone(visual["graph"]["activeEdge"])
+            self.assertEqual(visual["graph"]["lastEdge"], "review->finish")
+
+        await self.start(manuscript, HotcheckWorker(manuscript), scenario)
+
+    async def test_two_semantic_loops_visit_each_logical_pass_once(self):
+        manuscript = Manuscript()
+
+        class TwoDeltas(Worker):
+            async def request(self, action, **args):
+                response = await super().request(action, **args)
+                if action != "revision-model":
+                    return response
+                role, data, _ = self.calls[-1]
+                value = json.loads(response["text"])
+                if role == "verifier" and 8 in data["numbers"] and self.first_delta:
+                    value["ledgerConcerns"] = [{"chapter": 8, "quote": "今夜要去赴约。",
+                                                "chapters": [8], "problem": "需核实另一条衔接。"}]
+                if role == "ledger" and data.get("ledgerRequest", {}).get("phase") == "semantic_delta":
+                    if self.first_delta:
+                        value = {"rules": [], "checks": [], "decisions": [
+                            {"id": issue["id"], "decision": "skip", "reason": "已核实无需变更。"}
+                            for issue in data["issues"]
+                        ]}
+                    self.first_delta = True
+                if role == "editor" and not value["patches"] and data["editableChapters"] == [8]:
+                    for row in value["coverage"]:
+                        if row["id"].startswith("X-"):
+                            row.update(outcome="already_met", chapter=8, quote=NEW_TOOL, reason="上一遍已同步。")
+                return {"text": json.dumps(value, ensure_ascii=False)}
+
+        worker = TwoDeltas(manuscript)
+        worker.first_delta = False
+        worker.late_concern = True
+
+        async def scenario(_, __):
+            record = await self.settled()
+            self.assertEqual(record["status"], "ready", record.get("error"))
+            self.assertEqual((record["autoAmendments"], record["ledgerVersion"], record["overallProgress"]), (2, 3, 100))
+            telemetry = self.workflow.load(self.run, "v2-telemetry")
+            self.assertEqual(telemetry["edgeVisits"]["review->ledger"], 2)
+            for node in ("ledger", "edit", "hard", "review"):
+                self.assertEqual(telemetry["nodeVisits"][node], 3)
+
+        await self.start(manuscript, worker, scenario)
 
     async def test_verified_p1_repaired_and_advisories_exported(self):
         manuscript = Manuscript()
@@ -1213,6 +1339,13 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
             report = wf.export("story", self.run, "report")[1]
             for text in ("自动返修复核", "修后引文", "P1 共 1 项", "P2 共 1 项", "可换一种开场语气"):
                 self.assertIn(text, report)
+            findings = wf.load(self.run, "v2-findings")
+            wf.store.update(self.run, "paused", stage="recheck", done=2, total=3)
+            checkpoint = wf.store.get(self.run)
+            result = await wf.hard_v2({"run_id": self.run, "route": ""})
+            self.assertEqual(result["route"], "soft")
+            self.assertEqual(wf.store.get(self.run), checkpoint)
+            self.assertEqual(wf.load(self.run, "v2-findings"), findings)
         await self.start(manuscript, worker, scenario)
 
     async def test_unverified_completion_and_resume(self):
@@ -1314,12 +1447,18 @@ class V2Tests(unittest.IsolatedAsyncioTestCase):
 
             worker.hold_second_batch = False
             worker.semantic_calls.clear()
+            resumed_at = record["progressSeq"]
             await wf.action("story", self.run, "resume", {})
             record = await self.settled()
             self.assertEqual(record["status"], "ready", record)
             self.assertEqual(wf.load(self.run, "v2-soft", "batch:1"), receipt)
             self.assertNotIn([1, 2, 3], [numbers for numbers, *_ in worker.semantic_calls])
             self.assertEqual(worker.semantic_calls[0][0], [4, 5])
+            self.assertFalse(any(row["stage"] in ("audit", "ledger", "edit", "hard")
+                                 for row in self.progress_samples if row["progressSeq"] > resumed_at))
+            telemetry = wf.load(self.run, "v2-telemetry")
+            self.assertEqual(telemetry["nodeVisits"]["review"], 1)
+            self.assertEqual(telemetry["nodeVisits"]["hard"], 1)
         await self.start(manuscript, worker, scenario)
 
     async def test_ledger_can_use_located_evidence_on_resume(self):

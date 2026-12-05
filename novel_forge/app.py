@@ -37,6 +37,7 @@ from .siwc_routes import siwc_router
 from .txt_import import parse_txt_manuscript
 from .verifier import recheck_downstream_chapters, verify_chapter
 from .revision_v2 import RevisionWorkflowV2
+from .revision_visual import RevisionVisualBuilder
 from .workflow import Worker, WorkerError, build_graph
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -153,6 +154,7 @@ def create_app(data_dir: Path | None = None, *, client=None):
             async with AsyncSqliteSaver.from_conn_string(str(directory / "workflow.sqlite3")) as saver:
                 worker.graph = build_graph(worker, saver)
                 revisions = app.state.revisions = RevisionWorkflowV2(directory, store, worker, saver)
+                app.state.revision_visual = RevisionVisualBuilder(revisions)
                 editor_desk = app.state.editor_desk = EditorDesk(store, revisions, worker)
                 candidate_rounds = app.state.candidate_rounds = CandidateRounds(revisions, worker)
                 background = app.state.background = set()
@@ -722,6 +724,14 @@ def create_app(data_dir: Path | None = None, *, client=None):
     async def start_revision(job_id: str, request: Request):
         revision = await request.app.state.revisions.start(job_id, await job_payload(request))
         return {"revision": revision}
+
+    @app.get("/api/jobs/{job_id}/revisions/{revision_id}/visual")
+    def revision_visual(job_id: str, revision_id: str, request: Request):
+        return request.app.state.revision_visual.visual(job_id, revision_id)
+
+    @app.get("/api/jobs/{job_id}/revisions/{revision_id}/chapters/{chapter_number}")
+    def revision_chapter(job_id: str, revision_id: str, chapter_number: int, request: Request):
+        return request.app.state.revision_visual.chapter(job_id, revision_id, chapter_number)
 
     @app.get("/api/jobs/{job_id}/revisions/{revision_id}/export/{kind}")
     def export_revision(job_id: str, revision_id: str, kind: str, request: Request):

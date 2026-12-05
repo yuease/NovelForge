@@ -13,6 +13,7 @@ class Worker:
     def __init__(self, rows):
         self.rows = rows
         self.evaluations = []
+        self.callbacks = []
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
@@ -22,6 +23,7 @@ class Worker:
         if action == "candidate-evaluation":
             payload = fields["payload"]
             self.evaluations.append(payload)
+            self.callbacks.append(fields["on_progress"])
             fields["on_progress"]({"evaluationCheckpoint": {"batchResults": [{}], "stage": "pro", "totalBatches": 1},
                                    "evaluationProgress": "初审保存"})
             self.started.set()
@@ -47,7 +49,10 @@ class CandidateRoundsTests(unittest.IsolatedAsyncioTestCase):
                                      "volumeSize": 10, "isMock": False,
                                      "verifier": {"provider": "openai", "model": "fixture"}})
         self.publish(0, self.v1)
-        self.revisions.schedule = lambda run: None
+        self.revisions.invoke = self.stop_after_claim
+
+    async def stop_after_claim(self, run):
+        return None
 
     def publish(self, turn, rows):
         self.revisions.commit("run", status="ready", hasCandidate=True, candidateTurn=turn, ledgerVersion=1,
@@ -69,6 +74,9 @@ class CandidateRoundsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rounds.detail("book", "run", 0)["report"]["overallSummary"], self.v1[0]["content"])
 
         await self.revisions.action("book", "run", "continue-round", {"turn": 0})
+        claimed = self.revisions.store.get("run")
+        self.assertEqual((claimed["status"], claimed["stage"], claimed["overallProgress"]), ("running", "prepare", 0))
+        await self.revisions.tasks["run"]
         # Later changes to the evaluation record cannot rewrite the basis of a started cycle.
         self.revisions.store.save("run", "candidate-evaluation", "0", {
             **self.revisions.load("run", "candidate-evaluation", 0), "report": {"overallSummary": "替换后的报告"},
@@ -104,6 +112,33 @@ class CandidateRoundsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(new["selection"]["flash"]["model"], "real")
         self.assertEqual(new["history"][0]["report"], old["report"])
         self.assertIsNone(self.worker.evaluations[-1]["checkpoint"])
+
+    async def test_progress_survives_resume_and_restart_fences_old_callbacks(self):
+        running = await self.rounds.action("book", "run", 0, {})
+        self.assertEqual(running["overallProgress"], 0)
+        await self.worker.started.wait()
+        old_callback = self.worker.callbacks[-1]
+        pro = self.rounds.detail("book", "run", 0)
+        self.assertEqual(pro["overallProgress"], 82)
+        old_callback({"evaluationCheckpoint": {"stage": "finalizing", "batchResults": [{}], "totalBatches": 1}})
+        finalizing = self.rounds.detail("book", "run", 0)
+        self.assertEqual(finalizing["overallProgress"], 96)
+        paused = await self.rounds.action("book", "run", 0, {"action": "pause"})
+        resumed = await self.rounds.action("book", "run", 0, {})
+        self.assertEqual((paused["overallProgress"], resumed["overallProgress"]), (96, 96))
+        self.assertEqual(resumed["evaluationGeneration"], running["evaluationGeneration"])
+        self.worker.release.set()
+        await self.rounds.tasks[("run", 0)]
+        complete = self.rounds.detail("book", "run", 0)
+        self.assertEqual(complete["overallProgress"], 100)
+        self.assertEqual((complete["done"], complete["total"], complete["stage"]), (0, None, None))
+        restarted = await self.rounds.action("book", "run", 0, {"action": "restart"})
+        self.assertEqual(restarted["evaluationGeneration"], resumed["evaluationGeneration"] + 1)
+        self.assertEqual(restarted["overallProgress"], 0)
+        self.assertGreater(restarted["progressSeq"], complete["progressSeq"])
+        old_callback({"evaluationCheckpoint": {"stage": "finalizing"}, "evaluationProgress": "旧回调"})
+        self.assertEqual(self.rounds.detail("book", "run", 0)["progressSeq"], restarted["progressSeq"])
+        await self.rounds.tasks[("run", 0)]
 
     async def test_pause_and_restart_serialize_while_old_task_cancels(self):
         await self.rounds.action("book", "run", 0, {})

@@ -394,6 +394,224 @@ export type RevisionActionPayload =
   | { turn: number }
   | { candidateTurn: number; candidateHash: string; force?: boolean }
 
+export type RevisionGraphNodeId =
+  | 'prepare'
+  | 'audit'
+  | 'ledger'
+  | 'edit'
+  | 'hard'
+  | 'review'
+  | 'repair'
+  | 'finish'
+
+export type RevisionLoopKind =
+  | 'none'
+  | 'semantic_delta'
+  | 'auto_repair'
+  | 'manual_repair'
+  | 'evaluation_round'
+  | 'restore'
+  | 'author_decision'
+
+export interface RevisionPassInfo {
+  turn: number
+  attempt: number
+  ledgerVersion: number
+  autoAmendments: number
+  loopKind: RevisionLoopKind
+  loopReason: string | null
+  stagePass: number
+  reviewScope: 'full' | 'incremental'
+  affectedCount: number
+}
+
+export interface RevisionStageBar {
+  stage: RevisionRun['stage']
+  node: RevisionGraphNodeId
+  label: string
+  done: number
+  total: number
+  unit: 'batch' | 'step'
+  status: 'running' | 'completed' | 'paused' | 'waiting' | 'error' | 'pending'
+}
+
+export interface RevisionVisualNode {
+  id: RevisionGraphNodeId
+  label: string
+  visits: number
+}
+
+export interface RevisionVisualEdge {
+  id: string
+  from: RevisionGraphNodeId | 'start'
+  to: RevisionGraphNodeId
+  visits: number
+}
+
+export interface RevisionActiveUnit {
+  slot: string
+  stage: RevisionRun['stage']
+  kind: 'audit' | 'ledger' | 'edit' | 'review' | 'join' | 'hard'
+  chapters: number[]
+  startedAt: string
+}
+
+export type RevisionChapterVisualState =
+  | 'source_defect'
+  | 'needs_review'
+  | 'reviewed'
+  | 'changed'
+  | 'edited'
+  | 'audited'
+  | 'pending'
+
+export interface RevisionVisualStats {
+  chapterCount: number
+  changedCount: number
+  targetedCount: number
+  findingCount: number
+  stateCounts: Partial<Record<RevisionChapterVisualState, number>>
+}
+
+export interface RevisionVisualVolume extends RevisionVisualStats {
+  number: number
+  start: number
+  end: number
+}
+
+export interface RevisionVisualChapter {
+  chapter: number
+  volume: number | null
+  state: RevisionChapterVisualState
+  targeted: boolean
+  changed: boolean
+  changeCount: number
+  findingCount: number
+  titleChanged: boolean
+  beforeChars: number
+  afterChars: number
+}
+
+export interface RevisionTimelineEvent {
+  type: string
+  node: RevisionGraphNodeId
+  stage: RevisionRun['stage']
+  at: string | null
+  progressSeq: number
+  turn: number
+  attempt: number
+  ledgerVersion: number
+  loopKind: RevisionLoopKind
+}
+
+export interface RevisionVisualSnapshot {
+  runId: string
+  jobId: string
+  workflowVersion: 2
+  status: RevisionRun['status']
+  stage: RevisionRun['stage']
+  updatedAt: string | null
+  progressSeq: number
+  ownerEpoch: number
+  liveSeq: number
+  activeKnown: boolean
+  overallProgress: number
+  stageBar: RevisionStageBar
+  passInfo: RevisionPassInfo
+  graph: {
+    activeNode: RevisionGraphNodeId | null
+    activeEdge?: string | null
+    lastNode: RevisionGraphNodeId | null
+    lastEdge?: string | null
+    errorNode: RevisionGraphNodeId | null
+    countQuality: 'exact' | 'inferred'
+    nodes: RevisionVisualNode[]
+    edges: RevisionVisualEdge[]
+  }
+  activeUnits: RevisionActiveUnit[]
+  summary: RevisionVisualStats
+  volumes: RevisionVisualVolume[]
+  chapters: RevisionVisualChapter[]
+  timeline: {
+    countQuality: 'exact' | 'inferred'
+    truncated: boolean
+    totalEvents: number
+    events: RevisionTimelineEvent[]
+  }
+}
+
+export interface RevisionChapterDetail {
+  runId: string
+  jobId: string
+  chapter: number
+  volume: number | null
+  turn: number
+  attempt: number
+  ledgerVersion: number
+  progressSeq: number
+  state: RevisionChapterVisualState
+  active: boolean
+  targeted: boolean
+  originalTitle: string
+  currentTitle: string
+  titleChanged: boolean
+  beforeChars: number
+  afterChars: number
+  charDelta: number
+  changed: boolean
+  diffBasis: 'previous_candidate' | 'effective_source' | 'snapshot'
+  decisions: Array<{
+    id: string
+    decision: string
+    reason: string
+    chapters: number[]
+    quote?: string | null
+  }>
+  changes: Array<{
+    chapter?: number
+    field: 'title' | 'content'
+    reason: string
+    before?: string
+    after?: string
+  }>
+  findings: Array<{
+    priority: 'P0' | 'P1' | 'P2'
+    origin: string
+    problem: string
+    quote?: string | null
+    pendingVerification?: boolean
+  }>
+  repairReviews: Array<{
+    priority: 'P0' | 'P1' | 'P2'
+    status: string
+    problem: string
+    reason: string
+    proof?: { quote?: string } | null
+  }>
+  validationPending: Array<{
+    stage?: string
+    id?: string
+    chapter?: number
+    field?: string
+    reason?: string
+    anchor?: string
+    chapters?: number[]
+    issueIds?: string[]
+  }>
+  sourceDefects: Array<{ chapter: number; field: 'title' | 'content' }>
+  diffPreview: {
+    truncated: boolean
+    totalHunks: number
+    hunks: Array<{
+      kind: 'replace' | 'insert' | 'delete' | 'title'
+      before: string
+      after: string
+      beforeStart: number
+      afterStart: number
+    }>
+  }
+}
+
 export interface RevisionRun {
   id: string
   jobId: string
@@ -412,6 +630,13 @@ export interface RevisionRun {
   pendingDecisions?: Array<{ id: string; problem: string; chapters: number[]; options: string[]; evidence: Array<{ chapter: number; quote: string }> }>
   done: number
   total: number
+  progressSeq?: number
+  overallTurn?: number
+  overallHighWater?: number
+  overallProgress?: number
+  ownerEpoch?: number
+  passInfo?: RevisionPassInfo
+  stageBar?: RevisionStageBar
   chapterCount: number
   changedCount: number
   blockingCount: number
@@ -579,6 +804,10 @@ export interface CandidateEvaluationRound {
   done: number
   total?: number
   stage?: 'flash' | 'pro' | 'finalizing'
+  overallProgress?: number
+  progressSeq?: number
+  evaluationGeneration?: number
+  updatedAt?: string
   selection: { flash: RevisionSelection; pro: RevisionSelection }
   summary?: EvaluationRoundSummary | null
   report?: BookEvaluationReport | null
