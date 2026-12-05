@@ -12,6 +12,8 @@ from novel_forge import llm
 from novel_forge.pipeline import PipelineRuntime, read_writing_options
 from novel_forge.prompt_budget import (
     BUDGET_PROFILES,
+    LONG_BOOK_CHAPTER_THRESHOLD,
+    default_budget_profile,
     normalize_stage_budgets,
     resolve_stage_budgets,
 )
@@ -133,6 +135,50 @@ class StagePolicyUnitTests(unittest.TestCase):
 
         with self.assertRaises(llm.LLMError):
             normalize_stage_budgets({"audit": 250_000})
+
+    def test_long_book_smart_default_budget_by_chapter_count(self):
+        clean_env = {
+            "NOVEL_FORGE_CHAPTER_INPUT_BUDGET": "",
+            "NOVEL_FORGE_ARC_INPUT_BUDGET": "",
+            "NOVEL_FORGE_REVIEW_INPUT_BUDGET": "",
+            "NOVEL_FORGE_REPAIR_INPUT_BUDGET": "",
+            "NOVEL_FORGE_AUDIT_INPUT_BUDGET": "",
+        }
+        self.assertEqual(LONG_BOOK_CHAPTER_THRESHOLD, 60)
+        for chapters, expected in ((None, "balanced"), (False, "balanced"), (True, "balanced"),
+                                   (10, "balanced"), (59, "balanced"), (60, "long_book"), (100, "long_book")):
+            with self.subTest(chapters=chapters):
+                self.assertEqual(default_budget_profile(chapters), expected)
+
+        with patch.dict(os.environ, clean_env):
+            # Auto-selects long_book at >= 60 chapters, balanced below 60.
+            self.assertEqual(resolve_stage_budgets({"totalChapters": 59}), BUDGET_PROFILES["balanced"])
+            self.assertEqual(resolve_stage_budgets({"totalChapters": 60}), BUDGET_PROFILES["long_book"])
+            self.assertEqual(resolve_stage_budgets({"totalChapters": 100}), BUDGET_PROFILES["long_book"])
+            # Explicit balanced choice on a long book is strictly respected.
+            self.assertEqual(
+                resolve_stage_budgets({"totalChapters": 100, "llmConfig": {"budgetProfile": "balanced"}}),
+                BUDGET_PROFILES["balanced"],
+            )
+            # Partial custom override on a long book inherits long_book defaults for omitted stages.
+            custom_long = resolve_stage_budgets({
+                "totalChapters": 100,
+                "llmConfig": {"budgetProfile": "custom", "stageBudgets": {"audit": 50_000}},
+            })
+            self.assertEqual(custom_long["chapter"], BUDGET_PROFILES["long_book"]["chapter"])
+            self.assertEqual(custom_long["arc"], BUDGET_PROFILES["long_book"]["arc"])
+            self.assertEqual(custom_long["audit"], 50_000)
+            # Extending a 40-chapter auto-budget book to 70 chapters upgrades budgets automatically.
+            with tempfile.TemporaryDirectory() as directory:
+                store = Store(Path(directory))
+                short_job = store.create_job({"totalChapters": 40})
+                self.assertNotIn("budgetProfile", short_job["llmConfig"])
+                self.assertEqual(read_writing_options(short_job)["arc_input_budget"], BUDGET_PROFILES["balanced"]["arc"])
+                extended = store.update_job(short_job["id"], {"totalChapters": 70})
+                self.assertEqual(read_writing_options(extended)["arc_input_budget"], BUDGET_PROFILES["long_book"]["arc"])
+                self.assertEqual(read_writing_options(extended)["audit_input_budget"], BUDGET_PROFILES["long_book"]["audit"])
+                long_job = store.create_job({"totalChapters": 100})
+                self.assertEqual(read_writing_options(long_job)["arc_input_budget"], BUDGET_PROFILES["long_book"]["arc"])
 
     def test_private_and_tailscale_ip_detection(self):
         self.assertTrue(llm._is_private_or_local("http://100.115.248.109:2048/v1"))

@@ -34,7 +34,7 @@ import {
   useModelCatalog,
   useProviderDiscoveryState,
 } from '../components/model/ModelPicker'
-import { StagePolicyControls, cleanStageBudgets, cleanStageThinking, supportsThinkingPolicy } from '../components/model/StagePolicyControls'
+import { StagePolicyControls, cleanStageBudgets, cleanStageThinking, defaultBudgetProfile, supportsThinkingPolicy } from '../components/model/StagePolicyControls'
 
 const GENRES = [
   '都市脑洞', '都市高武', '都市重生爽文', '都市种田', '悬疑推理', '悬疑脑洞', '无限流悬疑', '玄幻修仙', '玄幻脑洞',
@@ -136,8 +136,9 @@ export default function CreatePage() {
   const [lightChoice, setLightChoice] = useSessionState<ModelChoice | null>('nf_create_light_choice', null)
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto')
   const [stageThinking, setStageThinking] = useState<StageThinkingMap>({})
-  const [budgetProfile, setBudgetProfile] = useState<BudgetProfile>('balanced')
+  const [budgetProfileOverride, setBudgetProfileOverride] = useState<BudgetProfile | null>(null)
   const [stageBudgets, setStageBudgets] = useState<StageBudgets>({})
+  const effectiveBudgetProfile: BudgetProfile = budgetProfileOverride ?? defaultBudgetProfile(draft.totalChapters)
   const hasCatalog = Boolean(catalog && !catalogStale)
   const isExplicitMainChoice = Boolean(modelChoice?.explicit && modelChoice.model)
   const explicitMainProviderInvalid = Boolean(
@@ -250,7 +251,7 @@ export default function CreatePage() {
       const d = draft
       const canThink = supportsThinkingPolicy(provider, model, lightModel)
       const cleanedThinking = canThink ? cleanStageThinking(stageThinking) : undefined
-      const cleanedBudgets = budgetProfile === 'custom' ? cleanStageBudgets(stageBudgets) : undefined
+      const cleanedBudgets = effectiveBudgetProfile === 'custom' ? cleanStageBudgets(stageBudgets) : undefined
       const payload: CreateJobInput = {
         title: d.title.trim() || undefined,
         premise: d.premise.trim(),
@@ -273,7 +274,7 @@ export default function CreatePage() {
           lightModel: lightModel || undefined,
           thinkingMode: canThink ? thinkingMode : undefined,
           stageThinking: cleanedThinking,
-          budgetProfile: budgetProfile !== 'balanced' ? budgetProfile : undefined,
+          budgetProfile: budgetProfileOverride ?? undefined,
           stageBudgets: cleanedBudgets,
           temperature: d.temperature,
           timeoutMs: Math.max(30, d.timeoutSec) * 1000,
@@ -284,6 +285,8 @@ export default function CreatePage() {
       const res = await api.createJob(payload)
       setDraft(DEFAULT_DRAFT)
       setLightChoice(null)
+      setBudgetProfileOverride(null)
+      setStageBudgets({})
       onJobCreated(res.job)
     } catch (err) {
       setError(messageOf(err, '启动创作失败'))
@@ -520,10 +523,12 @@ export default function CreatePage() {
                     onThinkingModeChange={setThinkingMode}
                     stageThinking={stageThinking}
                     onStageThinkingChange={setStageThinking}
-                    budgetProfile={budgetProfile}
-                    onBudgetProfileChange={setBudgetProfile}
+                    budgetProfile={effectiveBudgetProfile}
+                    onBudgetProfileChange={setBudgetProfileOverride}
                     stageBudgets={stageBudgets}
-                    onStageBudgetsChange={setStageBudgets}
+                    onStageBudgetsChange={(next) => { setBudgetProfileOverride('custom'); setStageBudgets(next) }}
+                    totalChapters={draft.totalChapters}
+                    isAutoBudget={budgetProfileOverride === null}
                   />
                   <Switch checked={draft.autoResumeOnRateLimit} onChange={(v) => set('autoResumeOnRateLimit', v)} label="限流自动续跑" description="临时限流或超时后等待，从断点继续" />
                   <Switch checked={draft.enableEvaluation} onChange={(v) => set('enableEvaluation', v)} label="完本后自动评估" />
@@ -541,6 +546,14 @@ export default function CreatePage() {
                   { label: '篇幅', value: `${formatWords(draft.targetWords)}字 · ${draft.totalChapters} 章` },
                   { label: '选题', value: autoTopic ? '热点自动选题' : '按梗概' },
                   { label: '模型', value: model || '—' },
+                  {
+                    label: '预算',
+                    value: effectiveBudgetProfile === 'long_book'
+                      ? (budgetProfileOverride === null ? '长篇扩容 24K（自动）' : '长篇扩容 24K')
+                      : effectiveBudgetProfile === 'custom'
+                        ? '自定义预算'
+                        : '标准均衡 16K',
+                  },
                 ]}
               />
               <AnimatePresence initial={false}>

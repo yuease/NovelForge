@@ -14,6 +14,7 @@ DEFAULT_REPAIR_INPUT_BUDGET = 12_288
 DEFAULT_AUDIT_INPUT_BUDGET = 24_576
 CHAPTER_INPUT_RESERVE = 1_024
 MAX_STAGE_INPUT_BUDGET = 200_000
+LONG_BOOK_CHAPTER_THRESHOLD = 60
 ARC_PROMPT_BUDGET_EXCEEDED = "ARC_PROMPT_BUDGET_EXCEEDED"
 BUDGET_PROFILES = {
     "balanced": {
@@ -72,6 +73,16 @@ def read_review_input_budget(kind="verify", raw=_UNSET):
     return _read_input_budget(os.environ.get(env) if raw is _UNSET else raw, default, label=label, code=code)
 
 
+def default_budget_profile(total_chapters=None) -> str:
+    if total_chapters is None or isinstance(total_chapters, bool):
+        return "balanced"
+    try:
+        chapters = int(total_chapters)
+    except (TypeError, ValueError):
+        return "balanced"
+    return "long_book" if chapters >= LONG_BOOK_CHAPTER_THRESHOLD else "balanced"
+
+
 def normalize_budget_profile(raw) -> str | None:
     if not isinstance(raw, str):
         return None
@@ -98,9 +109,12 @@ def normalize_stage_budgets(raw) -> dict[str, int]:
 
 def resolve_stage_budgets(job=None) -> dict[str, int | None]:
     llm = job.get("llmConfig") if isinstance(job, dict) and isinstance(job.get("llmConfig"), dict) else {}
-    profile = normalize_budget_profile(llm.get("budgetProfile")) or "balanced"
+    explicit_profile = normalize_budget_profile(llm.get("budgetProfile"))
+    total_chapters = job.get("totalChapters") if isinstance(job, dict) else None
+    base_profile = default_budget_profile(total_chapters)
+    preset_name = base_profile if explicit_profile in (None, "custom") else explicit_profile
     overrides = normalize_stage_budgets(llm.get("stageBudgets"))
-    preset = BUDGET_PROFILES["long_book"] if profile == "long_book" else BUDGET_PROFILES["balanced"]
+    preset = BUDGET_PROFILES[preset_name]
     resolved = {}
     for key, (env_var, label, code) in _STAGE_BUDGET_ENV.items():
         if key in overrides:

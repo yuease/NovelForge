@@ -31,7 +31,7 @@ import {
   Textarea, Thinking, useToast,
 } from '../components/ui'
 import { ModelPicker, ModelSelect, isModelChoiceReady, resolveSelectedModel, useModelCatalog } from '../components/model/ModelPicker'
-import { StagePolicyControls, cleanStageBudgets, cleanStageThinking, supportsThinkingPolicy } from '../components/model/StagePolicyControls'
+import { StagePolicyControls, cleanStageBudgets, cleanStageThinking, defaultBudgetProfile, supportsThinkingPolicy } from '../components/model/StagePolicyControls'
 import { WorkflowGraph, useWorkflowMonitor } from './monitor/Workflow'
 
 const STAGES: Record<string, string> = {
@@ -627,20 +627,25 @@ function JobModelPanel({ job, busy, onSave, onResume }: { job: JobRecord; busy: 
     config?.thinkingModeSource === 'default' ? 'auto' : (config?.thinkingMode ?? 'auto'),
   )
   const [stageThinking, setStageThinking] = useState<StageThinkingMap>(config?.stageThinking ?? {})
+  const hasCustomBudgets = Boolean(config?.stageBudgets && Object.keys(config.stageBudgets).length)
   const [budgetProfile, setBudgetProfile] = useState<BudgetProfile>(
-    config?.budgetProfile ?? (config?.stageBudgets && Object.keys(config.stageBudgets).length ? 'custom' : 'balanced'),
+    config?.budgetProfile ?? (hasCustomBudgets ? 'custom' : defaultBudgetProfile(job.totalChapters)),
   )
   const [stageBudgets, setStageBudgets] = useState<StageBudgets>(config?.stageBudgets ?? {})
+  const [budgetTouched, setBudgetTouched] = useState(false)
   const [autoResume, setAutoResume] = useState(config?.autoResumeOnRateLimit !== false && job.autoResumeOnRateLimit !== false)
   const resolved = resolveSelectedModel(catalog, provider, model)
   const saved = isModelChoiceReady(catalog, provider, resolved)
   const canSave = saved || (provider === config?.provider && resolved === config.model)
   const canThink = supportsThinkingPolicy(provider, resolved, lightModel)
+  const persistBudget = budgetTouched || config?.budgetProfile !== undefined || hasCustomBudgets
   const patch: Partial<LLMConfig> = {
     provider, model: resolved, lightModel, timeoutMs: Math.max(timeout, 30) * 1000,
     maxRetries: Math.min(20, Math.max(retries, 0)), autoResumeOnRateLimit: autoResume,
-    budgetProfile,
-    stageBudgets: budgetProfile === 'custom' ? (cleanStageBudgets(stageBudgets) ?? {}) : {},
+    ...(persistBudget ? {
+      budgetProfile,
+      stageBudgets: budgetProfile === 'custom' ? (cleanStageBudgets(stageBudgets) ?? {}) : {},
+    } : {}),
     ...(canThink ? { thinkingMode, stageThinking: cleanStageThinking(stageThinking) ?? {} } : {}),
     ...(saved ? { useSavedConnection: true } : {}),
   }
@@ -666,9 +671,11 @@ function JobModelPanel({ job, busy, onSave, onResume }: { job: JobRecord; busy: 
         stageThinking={stageThinking}
         onStageThinkingChange={setStageThinking}
         budgetProfile={budgetProfile}
-        onBudgetProfileChange={setBudgetProfile}
+        onBudgetProfileChange={(next) => { setBudgetTouched(true); setBudgetProfile(next) }}
         stageBudgets={stageBudgets}
-        onStageBudgetsChange={setStageBudgets}
+        onStageBudgetsChange={(next) => { setBudgetTouched(true); setBudgetProfile('custom'); setStageBudgets(next) }}
+        totalChapters={job.totalChapters}
+        isAutoBudget={!budgetTouched && config?.budgetProfile === undefined && !hasCustomBudgets}
       />
       <div className="grid grid-cols-2 gap-3">
         <Field label="超时（秒）">{(id) => <Input id={id} type="number" min={30} value={timeout} onChange={(e) => setTimeoutSec(Number(e.target.value))} />}</Field>

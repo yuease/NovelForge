@@ -22,6 +22,14 @@ const STAGE_THINKING_ROWS: Array<{ key: StageThinkingBucket; label: string }> = 
   { key: 'full_audit', label: '全书终审' },
 ]
 
+export const LONG_BOOK_CHAPTER_THRESHOLD = 60
+
+export function defaultBudgetProfile(totalChapters?: number): 'balanced' | 'long_book' {
+  return typeof totalChapters === 'number' && Number.isFinite(totalChapters) && totalChapters >= LONG_BOOK_CHAPTER_THRESHOLD
+    ? 'long_book'
+    : 'balanced'
+}
+
 const STAGE_BUDGET_ROWS: Array<{ key: keyof StageBudgets; label: string; balanced: number; longBook: number }> = [
   { key: 'chapter', label: '写章输入', balanced: 16384, longBook: 24576 },
   { key: 'arc', label: '滚纲输入', balanced: 16384, longBook: 24576 },
@@ -73,6 +81,8 @@ export function StagePolicyControls({
   onBudgetProfileChange,
   stageBudgets,
   onStageBudgetsChange,
+  totalChapters,
+  isAutoBudget,
 }: {
   provider: LLMProvider
   model?: string
@@ -86,7 +96,10 @@ export function StagePolicyControls({
   onBudgetProfileChange: (value: BudgetProfile) => void
   stageBudgets: StageBudgets
   onStageBudgetsChange: (value: StageBudgets) => void
+  totalChapters?: number
+  isAutoBudget?: boolean
 }) {
+  const autoDefault = defaultBudgetProfile(totalChapters)
   const showThinking = supportsThinkingPolicy(provider, model, lightModel)
   const isOpenAiGemini =
     (provider === 'openai' || provider === 'openai-compatible')
@@ -170,10 +183,14 @@ export function StagePolicyControls({
           label="分阶段输入预算"
           hint={
             budgetProfile === 'long_book'
-              ? '适合 100–200+ 章超长篇与 Gemini 1M 模型：写章/滚纲 24K、审校 18K、返修 16K、终审 40K。'
+              ? (isAutoBudget
+                ? '已按当前篇幅（≥60 章）自动启用：写章/滚纲 24K、审校 18K、返修 16K、终审 40K。'
+                : '适合 60 章以上长篇与大上下文模型：写章/滚纲 24K、审校 18K、返修 16K、终审 40K。')
               : budgetProfile === 'custom'
-                ? '单位 tokens（>1024，上限 200,000；留空沿用标准均衡，填 0 不设上限）。'
-                : '标准均衡：写章/滚纲 16K、审校 14K、返修 12K、终审 24K（高信噪比，防长上下文稀释）。'
+                ? (autoDefault === 'long_book'
+                  ? '单位 tokens（>1024，上限 200,000；留空沿用长篇扩容默认，填 0 不设上限）。'
+                  : '单位 tokens（>1024，上限 200,000；留空沿用标准均衡默认，填 0 不设上限）。')
+                : '标准均衡（60 章以下默认）：写章/滚纲 16K、审校 14K、返修 12K、终审 24K（高信噪比，防长上下文稀释）。'
           }
         >
           {(id) => (
@@ -191,7 +208,7 @@ export function StagePolicyControls({
         </Field>
         {budgetProfile === 'custom' && (
           <div className="grid grid-cols-1 gap-2.5 rounded-md bg-surface-2 p-3 sm:grid-cols-2">
-            {STAGE_BUDGET_ROWS.map(({ key, label, balanced }) => (
+            {STAGE_BUDGET_ROWS.map(({ key, label, balanced, longBook }) => (
               <Field key={key} label={label} className={key === 'audit' ? 'sm:col-span-2' : undefined}>
                 {(id) => (
                   <Input
@@ -201,7 +218,7 @@ export function StagePolicyControls({
                     max={200000}
                     step={1024}
                     disabled={disabled}
-                    placeholder={`默认 ${balanced}`}
+                    placeholder={`默认 ${autoDefault === 'long_book' ? longBook : balanced}`}
                     value={stageBudgets[key] ?? ''}
                     onChange={(e) => updateBudget(key, e.target.value)}
                   />
