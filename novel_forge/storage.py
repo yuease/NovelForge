@@ -299,6 +299,9 @@ def _job_record(data, config, now):
         "timeoutMs": _number(_first_non_null(raw.get("timeoutMs"), data.get("timeoutMs"), 300000)) or 300000,
         "maxRetries": _number(retries, None),
     }
+    fast = raw.get("fastModel")
+    if isinstance(fast, str) and fast.strip():
+        llm["fastModel"] = fast.strip()
     if raw.get("lightModel"):
         llm["lightModel"] = str(raw["lightModel"]).strip()
     if isinstance(raw.get("autoResumeOnRateLimit"), bool):

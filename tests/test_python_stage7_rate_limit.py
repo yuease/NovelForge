@@ -420,11 +420,14 @@ class PipelineQuotaTests(unittest.IsolatedAsyncioTestCase):
                          ("interrupted", 2, 1))
         self.assertEqual(writes, {1: 1, 2: 1})
         self.assertIsNone(job["autoRetryState"])
+        connection = await llm.resolved_connection_metadata(provider="deepseek", model="writer",
+                                                             base_url=LOCAL, api_key="test-key")
         self.assertEqual(job["error"], {
             "code": "QUOTA_EXCEEDED", "message": job["error"]["message"], "chapterNumber": 2, "retryable": True,
             "resumePolicy": "manual", "quotaScope": "long", "quotaKind": "usage", "resetSource": "text:duration",
-            "retryAt": job["error"]["retryAt"], "provider": "deepseek", "model": "writer",
+            "retryAt": job["error"]["retryAt"], "stage": "chapter_writing", **connection,
         })
+        self.assertNotIn("test-key", json.dumps(job["error"]))
         self.assertIn("切换模型", job["error"]["message"])
         self.assertIn("15 小时", job["error"]["message"])
 
@@ -484,12 +487,15 @@ class PipelineQuotaTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.ASGITransport(app=app), base_url=LOCAL.removesuffix("/v1"),
         ))
         retry_at = retry_at_iso(3600)
+        connection = await llm.resolved_connection_metadata(provider="deepseek", model="writer",
+                                                             base_url=LOCAL, api_key="test-key")
         for change, pending in ((None, True), ({"model": "writer"}, True), ({"model": "another"}, False),
                                 ({"provider": "openai"}, False), (None, False)):
             expired = change is None and not pending
             job_id = self.book()
             self.store.update_job(job_id, {"status": "interrupted", "error": {
                 "code": "QUOTA_EXCEEDED", "retryAt": "2000-01-01T00:00:00Z" if expired else retry_at,
+                "stage": "chapter_writing", **connection,
             }})
             response = await client.post(f"/api/jobs/{job_id}/resume", json={"llmConfig": change})
             self.assertEqual(response.status_code, 200, response.text)
@@ -501,3 +507,39 @@ class PipelineQuotaTests(unittest.IsolatedAsyncioTestCase):
                 response = await client.post(f"/api/jobs/{job_id}/resume")
             self.assertEqual(response.status_code, 429)
             self.assertEqual(response.json(), {"error": str(error), "code": error.code, "retryAt": retry_at})
+
+    async def test_resume_quota_advisory_tracks_actual_failed_model_including_fast_role(self):
+        app = create_app(self.directory)
+        await self.enterAsyncContext(app.router.lifespan_context(app))
+        app.state.pipeline.runner = AsyncMock()
+        client = await self.enterAsyncContext(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url=LOCAL.removesuffix("/v1"),
+        ))
+        retry_at = retry_at_iso(3600)
+        for stage, failed_model, patch_config, pending in (
+            ("style_patch", "reader", {"fastModel": "fast-B"}, False),
+            ("style_patch", "reader", {"model": "different-writer"}, True),
+            ("chapter_writing", "writer", {"fastModel": "fast-B"}, True),
+            ("chapter_verify", "reader", {"lightModel": "new-reader"}, False),
+            ("chapter_verify", "reader", {"apiKey": "replacement-key"}, False),
+            ("chapter_verify", "reader", {"baseUrl": LOCAL + "/another", "apiKey": "test-key"}, False),
+            ("outline_handoff_verify", "writer", {"fastModel": "reader"}, True),
+            ("outline_handoff_verify", "writer", {"fastModel": "another"}, False),
+            ("arc_archive", "archive-only", {"lightModel": "new-reader"}, True),
+            ("arc_archive", "other-archive", {"lightModel": "new-reader"}, False),
+            (None, "reader", {"apiKey": "replacement-key"}, False),
+        ):
+            with (self.subTest(stage=stage, model=failed_model, patch=patch_config),
+                  patch.dict(os.environ, {"NOVEL_FORGE_ARC_REVIEW_MODEL": "archive-only", "NOVEL_FORGE_STORY_LEDGER": "1"})):
+                job_id = self.book(llmConfig={"provider": "deepseek", "model": "writer", "lightModel": "reader",
+                                              "fastModel": "reader", "baseUrl": LOCAL, "apiKey": "test-key"})
+                connection = await llm.resolved_connection_metadata(provider="deepseek", model=failed_model,
+                                                                     base_url=LOCAL, api_key="test-key")
+                self.store.update_job(job_id, {"status": "interrupted", "error": {
+                    "code": "QUOTA_EXCEEDED", "provider": "deepseek", "model": failed_model, "retryAt": retry_at,
+                    **({"stage": stage, **connection} if stage else {}),
+                }})
+                response = await client.post(f"/api/jobs/{job_id}/resume", json={"llmConfig": patch_config})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json().get("quotaPending"), {"retryAt": retry_at} if pending else None)
+                self.assertEqual("quotaUncertain" in response.json(), stage is None)

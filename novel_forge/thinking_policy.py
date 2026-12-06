@@ -16,9 +16,10 @@ _ARGON_MODEL = re.compile(r"^gemini-4-argon(?:-|$)", re.I)
 _UNSUPPORTED_WARNING = "当前题材含重算术或考据要素，但所选模型不支持思考开关，建议切换推理模型。"
 _DISABLED_WARNING = "当前题材含重算术或考据要素，但已手动关闭思考模式，可能增加数值或史实出错概率。"
 
-STAGE_THINKING_BUCKETS = ("book_plan", "chapter_outlines", "chapter_writing", "chapter_verify", "archive", "full_audit")
+STAGE_THINKING_BUCKETS = ("book_plan", "chapter_outlines", "chapter_writing", "chapter_verify", "fast_patch", "archive", "full_audit")
 STAGE_THINKING_LEVELS = ("auto", "off", "minimal", "low", "medium", "high")
 _STAGE_TO_BUCKET = {
+    "archive": "archive",
     "book_plan": "book_plan",
     "topic_selection": "book_plan",
     "chapter_outlines": "chapter_outlines",
@@ -26,11 +27,13 @@ _STAGE_TO_BUCKET = {
     "chapter_writing": "chapter_writing",
     "chapter_repair": "chapter_writing",
     "chapter_verify": "chapter_verify",
+    "outline_handoff_verify": "chapter_verify",
     "drift_patch": "chapter_verify",
     "fact_extraction": "archive",
     "arc_archive": "archive",
     "volume_archive": "archive",
-    "chapter_retitle": "archive",
+    **dict.fromkeys(("style_patch", "fact_patch", "seam_patch", "outline_patch", "word_adjust", "chapter_retitle"),
+                    "fast_patch"),
     "full_audit": "full_audit",
 }
 
@@ -174,6 +177,8 @@ def resolve_stage_thinking(stage: str, config: dict, *, profile: dict | None = N
     bucket = stage_thinking_bucket(stage)
     overrides = normalize_stage_thinking(cfg.get("stageThinking"))
     override = overrides.get(bucket)
+    if stage in ("chapter_retitle", "word_adjust") and not cfg.get("fastModel") and override is None:
+        override = overrides.get("archive")
     gemini_oai = is_openai_gemini_model(provider, model)
     requested = cfg.get("thinkingMode") or "disabled"
     source = cfg.get("thinkingModeSource") or (
@@ -221,3 +226,20 @@ def resolve_stage_thinking(stage: str, config: dict, *, profile: dict | None = N
     if requested == "enabled" and source == "user" and cap != "none" and bucket in ("book_plan", "chapter_outlines", "full_audit"):
         return {"thinkingMode": "enabled", "reasoningEffort": None}
     return {"thinkingMode": "disabled", "reasoningEffort": None}
+
+
+def stage_llm_config(stage, config, *, profile=None, role="primary"):
+    """Resolve stage settings against the original job connection and selected model."""
+    cfg = dict(_dict(config))
+    models = {"primary": (), "auxiliary": ("lightModel",), "fast": ("fastModel", "lightModel")}
+    for field in models[role]:
+        value = cfg.get(field)
+        if isinstance(value, str) and value.strip():
+            cfg["model"] = value.strip()
+            break
+    decision = resolve_stage_thinking(stage, cfg, profile=profile)
+    cfg["thinkingMode"] = decision["thinkingMode"]
+    cfg.pop("reasoningEffort", None)
+    if decision["reasoningEffort"]:
+        cfg["reasoningEffort"] = decision["reasoningEffort"]
+    return cfg

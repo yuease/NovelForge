@@ -495,6 +495,12 @@ _WRITE_STYLE_RED_LINES = (
     "公式、叠乘算法与完整案情用系统提示、证据或主角观察交代，禁止说明书式对白和背供词。"
     "冲突、反转或笑点演完就推进，禁止旁白抽象定性或替读者翻译意图。"
 )
+_WRITE_PREFLIGHT_RULES = (
+    "\n【写中风格红线】危急对白短而贴合人物。用动作和证据呈现算术，禁止说明书式对白和背供词。"
+    "冲突演完就推进，禁止旁白抽象定性。避免连续五句同主语、密集破折号和心理套语。"
+    "叙述中「瞬间」少于6次；瞬间、骤然、死寂、仿佛、一丝、一抹合计达到12次且每千字达到4.5次即超限。"
+    "嘴角或唇角套式本章少于2次，并留意近章复用；同族反应本章少于4次。"
+)
 _VOLUME_SUMMARY_SYSTEM = (
     "[TASK:VOLUME_SUMMARY]\n"
     "你是小说档案员。概括已保存的这十章，只记录有依据的主线进展与关键转折，节选正文优先于摘要，保持因果与章号。"
@@ -759,7 +765,7 @@ def build_chapter_outlines_prompt(*, book_plan=None, start_chapter=1, end_chapte
 _SKELETON_VOCABULARY = "、".join(f"{code}（{label}）" for code, label in SKELETON_CODES.items())
 _ARC_OUTLINES_SYSTEM = """[TASK:ARC_OUTLINES]
 你是剧情单元编剧。根据已经发生的正文事实与总纲路标，只规划当前单元。核心口径锁为不可变硬设定，动态数值与人物去向以有证据的前文为准。
-recentBeats 是最近单元的已演机制、大招和揭示，只供去重。themeLedger 是全书已解决的主题标签，再次触及时应推进后果或改变议题。patternStats 给出近期结构统计，遵守 allowedLengths，并主动更换高频或重复的骨架。
+recentBeats 是最近单元的已演机制、大招和揭示，只供去重。themeLedger 是全书已解决的主题标签，允许沿用常驻人物、组织和地点；旧事件只承接后果或改变议题，禁止把已完成目标再作新主线。patternStats 给出近期结构统计，遵守 allowedLengths，并主动更换高频或重复的骨架。
 可选 skeleton，按本单元剧情顺序列出 2–5 个功能代码。强化旧伏笔必须带来新的信息或后果。勿提前消耗终局破局。
 同一反派连续两个单元没有新增实质筹码，必须退场或转幕后。章名和断章方式要与近期章节有清晰差异。
 涉及疫病、医案、投毒、攻防或刑罚冲突时，仅采用常见风寒/细菌性热病、日常卫生防疫、普通化学杂质、机械装备或常规缉捕审讯等合规桥段，禁止设计烈性病原体播撒、芽孢/病菌提取、毒菌涂箭或药膏掺菌、水源投毒、气溶胶制毒、火药/炸药/起爆与延时自燃装置配比制法，或极端酷刑屠杀细节。
@@ -917,13 +923,19 @@ def build_arc_outlines_prompt(*, book_plan, canonical_facts, start_chapter, tota
               f"allowedLengths：{_json(rhythm['allowedLengths'])}\n{rhythm['directive']}\n"
               "从起始章起严格连续，按 allowedLengths 选择单元长度。无反派时 villainChips 返回空数组。\n")
     retry = f"\n上次校验未通过：{retry_note} 请纠正并完整重发本单元 JSON。" if retry_note else ""
+    relevant_themes = set(theme_hits(horizon["themes"], context, limit=3))
+    theme_rows = sorted(horizon["themes"], key=lambda row: not any(
+        f"{row['range']}:{tag}" in relevant_themes for tag in row["tags"]
+    ))
     slots = [
         {"key": "nearArcs", "entries": compact_arc_summaries(near, include_beats=False), "share": 18,
          "allocate_first": True},
         {"key": "facts", "entries": fact_entries, "share": 22},
-        {"key": "themeLedger", "entries": [row["range"] + ":" + "｜".join(row["tags"]) for row in horizon["themes"]],
+        {"key": "themeLedger", "entries": [row["range"] + ":" + "｜".join(
+            _text_excerpt(tag, 40) for tag in row["tags"][:4]) for row in theme_rows],
          "share": 14},
-        {"key": "capsules", "entries": horizon["capsules"], "share": 12},
+        {"key": "capsules", "entries": [{**row, "themes": [_text_excerpt(tag, 40) for tag in row["themes"][:4]]}
+                                         for row in horizon["capsules"]], "share": 12},
         {"key": "volumes", "entries": horizon["volumes"], "share": 10},
         {"key": "recentChapters", "entries": [
             {"chapter": row["chapterNumber"], "summary": _text_excerpt(row.get("summary") or "", 240)}
@@ -1152,12 +1164,16 @@ def _render_allocated_facts(parts, use_long_memory):
     return facts
 
 
+PROVISIONAL_CHAPTER_NOTICE = "\n上一章末尾和近期摘要中的上一章内容均为待核验临时草稿，须服从已核验事实。"
+
+
 def build_chapter_write_prompt(*, book_plan=None, outline=None, prev_chapter_ending="", recent_summaries=None,
                                prev_chapter_summary="", relevant_facts=None, canonical_facts=None,
                                pov=_DEFAULT_POV, target_words=2000, total_chapters=None, style_guide=_DEFAULT_STYLE,
                                meme_level="none", meme_samples=None, input_budget=None, draft_quality=False,
                                long_memory=False, chapter_ai_gate=False, rolling_arc_outlines=False, story_ledger=False,
-                               boundary_state=(), arc_plans=(), salience_index=None):
+                               boundary_state=(), arc_plans=(), salience_index=None, style_cap_warnings=None,
+                               provisional_previous=False):
     has_plan = book_plan is not None
     book_plan, outline, canonical = _dict(book_plan), _dict(outline), _dict(canonical_facts)
     chapter_number = outline.get("chapterNumber") or 1
@@ -1211,7 +1227,9 @@ def build_chapter_write_prompt(*, book_plan=None, outline=None, prev_chapter_end
         chapter_number=chapter_number, total_chapters=total_chapters,
     ) if total_chapters and _number(chapter_number) >= _number(total_chapters) else ""
     style_lines = compact_style_bible(book_plan.get("styleBible")) if draft_quality else []
-    draft_rule = (_DRAFT_RULE if draft_quality else "") + (_WRITE_STYLE_RED_LINES if chapter_ai_gate else "")
+    draft_rule = _DRAFT_RULE if draft_quality else ""
+    if chapter_ai_gate:
+        draft_rule += _WRITE_PREFLIGHT_RULES if style_cap_warnings is not None else _WRITE_STYLE_RED_LINES
     if rolling_arc_outlines or story_ledger or draft_quality and salience_index is not None:
         draft_rule += "\n章名中的数字仅为规划参考，若与已核验事实或台账冲突，正文以事实为准，切勿为迎合标题改写数值。"
     ledger = {}
@@ -1226,7 +1244,11 @@ def build_chapter_write_prompt(*, book_plan=None, outline=None, prev_chapter_end
         draft_rule += "\n已演破局、信息揭示与大招只可承接后果或升级，禁止原样复演。"
     pretty_outline = _json(outline, pretty=True)
 
-    def render(ending, summary, facts, samples, bible, card):
+    if style_cap_warnings is not None:
+        draft_rule += ("\n按已锁口径核对金额、单位、余额与时点，严守设定视角。"
+                       "正文禁止向读者提及上一章，故事内文献与已设定的元小说表达除外。")
+
+    def render(ending, summary, facts, samples, bible, card, caps=style_cap_warnings):
         summary_heading = "本卷滚动摘要" if use_long_memory else "近期章节摘要（最近2章）"
         summary_block = f"\n【{summary_heading}】\n{summary}" if summary else ""
         if input_budget is None:
@@ -1237,7 +1259,8 @@ def build_chapter_write_prompt(*, book_plan=None, outline=None, prev_chapter_end
         system = _CHAPTER_WRITE_SYSTEM.substitute(
             pov=pov, pov_rule=_pov_rule(pov), target_words=target_words,
             min_words=_round(target_words * 0.9), max_words=_round(target_words * 1.1), style_guide=style_guide,
-            meme_block=_meme_guidance(meme_level, samples, chapter_ai_gate=chapter_ai_gate), draft_rule=draft_rule,
+            meme_block=_meme_guidance(meme_level, samples, chapter_ai_gate=chapter_ai_gate),
+            draft_rule=draft_rule + ("\n" + "\n".join(caps) if caps else ""),
         )
         prompt = _CHAPTER_WRITE_PROMPT.substitute(
             chapter_number=chapter_number, total_suffix=f"/{total_chapters}" if total_chapters else "",
@@ -1247,6 +1270,8 @@ def build_chapter_write_prompt(*, book_plan=None, outline=None, prev_chapter_end
             outline=pretty_outline, style_block=style_block, summary_block=summary_block, ending_block=ending_block,
             facts=_json(facts, pretty=True),
         )
+        if provisional_previous:
+            system += PROVISIONAL_CHAPTER_NOTICE
         return {"system": system, "prompt": prompt}
 
     if input_budget is None:
@@ -1313,13 +1338,17 @@ def build_chapter_write_prompt(*, book_plan=None, outline=None, prev_chapter_end
         theme_context = " ".join(str(value or "") for value in (
             outline.get("title"), outline.get("goal"), outline.get("summary"), *_list(outline.get("keyEvents")),
         ))
-        entries = [("themeHits", hit) for hit in theme_hits(horizon["themes"], theme_context)]
+        entries = [("themeHits", _text_excerpt(hit, 60)) for hit in theme_hits(horizon["themes"], theme_context)]
         if earlier := _chapter_volume_summaries(canonical, current, arc_views):
             volume = earlier[0]
             entries.append(("earlierVolume", {key: volume[key] for key in ("volume", "startChapter", "endChapter") if key in volume}
                             | {"mainline": _text_excerpt(volume.get("mainline") or "", 140)}))
         continuity_slot["share"] -= 3
         slots.insert(slots.index(continuity_slot), {"key": "horizon", "entries": entries, "share": 3})
+
+    if style_cap_warnings:
+        continuity_slot["share"] -= 2
+        slots.append({"key": "styleCaps", "entries": list(style_cap_warnings), "share": 2})
 
     if volume_card:
         continuity_slot["share"] -= 4
@@ -1339,7 +1368,8 @@ def build_chapter_write_prompt(*, book_plan=None, outline=None, prev_chapter_end
             rendered_facts["horizon"] = horizon_facts
         # A partial card could state a ban or transition without its qualifying condition.
         card = volume_card if parts.get("volumeCard") == volume_card else ""
-        return render(parts["ending"], parts["summary"], rendered_facts, parts["samples"], parts.get("styleBible", []), card)
+        return render(parts["ending"], parts["summary"], rendered_facts, parts["samples"], parts.get("styleBible", []), card,
+                      parts.get("styleCaps", []))
 
     return fit_chapter_prompt(render=render_budgeted, slots=slots, input_budget=input_budget)
 
@@ -1637,7 +1667,7 @@ def _review_slots(review, chapter_text, *, repair=False, issues=(), ai_issues=()
                 exclude_near=[(row["startChapter"], row["endChapter"]) for row in horizon["near"]],
             )),
             *(("usedBeats", beat) for beat in horizon["recentBeats"]),
-            *(("themeHits", hit) for hit in theme_hits(horizon["themes"], context)),
+            *(("themeHits", _text_excerpt(hit, 60)) for hit in theme_hits(horizon["themes"], context)),
         ]
     if review["long_memory"]:
         for kind in ("constraints", "commitments"):
@@ -1715,7 +1745,7 @@ _ARC_SUMMARY_SYSTEM = """[TASK:ARC_SUMMARY]
 只返回 JSON。mainline 最多280字，turningPoints 至多3条，usedHooks 至多3条。
 usedBeats 只记录实际消耗的核心破局机制、大招与揭示；usedHooks 只记录实际出现的断章方式。每项提供章号、60字内可辨认的机制描述、4–120字的本章连续原文 quote。
 每章有实质桥段时先各记一条，再补第二条，同章类似器物或手段合并为一条。
-themes 给1–3个已解决议题、物件或场景的短名词短语，每条最多24字。skeleton 按已发生的顺序选择2–5个功能代码。shape 用一句不超过40字的话概括单元结构。
+themes 给1–3个已解决的冲突或处置结果，每条最多24字，专名仅作为参与者。skeleton 按已发生的顺序选择2–5个功能代码。shape 用一句不超过40字的话概括单元结构。
 villainStatus 最多120字，写清实际新增/失去的筹码和退场状态，说明无新增筹码；没有反派可留空。""" + "\n功能代码：" + _SKELETON_VOCABULARY
 
 

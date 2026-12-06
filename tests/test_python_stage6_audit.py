@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
+from novel_forge import verifier
 from novel_forge.app import create_app
 from novel_forge.audit_judge import adjudicate_audit, ground_blockers, select_audit_repairs
 from novel_forge.book_diagnostics import collect_book_diagnostics
@@ -171,6 +172,38 @@ class BookDiagnosticsTests(unittest.TestCase):
 
 
 class AuditPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_audit_cannot_patch_when_auto_repair_is_disabled_and_never_counts_patch_as_rewrite(self):
+        original = "印章底价为80元。" + "河面吹来的晚风推开了木窗。" * 42
+        plan = {"planVersion": 2, "canonLocks": {"currencyAndEra": "印章底价为90元。"}}
+        finding = {"type": "hard_value_conflict", "quote": "印章底价为80元", "message": "底价写错",
+                   "planRef": "canonLocks.currencyAndEra"}
+        for allowed, quoted in ((False, False), (False, True), (True, False)):
+            job = self.seed([chapter(1, original, repairCount=2)], maxRepairRetries=int(allowed))
+            job = self.store.update_job(job["id"], {"bookPlan": plan})
+            calls = []
+
+            async def model(**request):
+                task = request["system"].splitlines()[0]
+                calls.append(task)
+                if task == "[TASK:FACT_PATCH]":
+                    target, = json.loads(request["prompt"])["targets"]
+                    return model_reply({"edits": [{"id": target["id"], "old": target["old"], "new": target["authorizedNew"]}]})
+                return model_reply({"passed": len(calls) > 1, "issues": [] if len(calls) > 1 else [finding],
+                                    "aiIssues": [], "factsDelta": {}})
+
+            with (self.subTest(allowed=allowed, quoted=quoted), patch.object(verifier, "call_llm", side_effect=model),
+                  patch.object(self.runtime, "_audit_surgical_patch", wraps=self.runtime._audit_surgical_patch) as patch_audit):
+                chapters = self.store.get_chapters(job["id"])
+                config = job["llmConfig"]
+                await self.runtime._repair_audit_chapters(
+                    job, {}, chapters, [{"chapterNumber": 1, "findings": [finding] if quoted else []}], config, config, False,
+                )
+            saved = self.store.get_chapter(job["id"], 1)
+            patch_audit.assert_not_awaited()
+            self.assertEqual(saved["repairCount"], 2)
+            self.assertEqual(saved["content"], original.replace("80元", "90元") if allowed else original)
+            self.assertEqual("[TASK:FACT_PATCH]" in calls, allowed)
+
     async def test_pending_target_survives_other_commit_and_respects_manual_edit(self):
         for edit in (False, True):
             with self.subTest(manual_edit=edit):
@@ -464,6 +497,7 @@ class AuditPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report["passed"])
         self.assertEqual(report["unresolvedDrifts"], [])
         self.assertEqual(self.store.get_chapter(job["id"], 1)["status"], "repaired")
+        self.assertEqual(self.store.get_chapter(job["id"], 1)["repairCount"], 0)
         self.assertEqual(self.store.get_canonical_facts(job["id"])["driftLedger"][0]["status"], "repaired")
 
     async def test_style_and_rhythm_complete_with_revision_recommended(self):

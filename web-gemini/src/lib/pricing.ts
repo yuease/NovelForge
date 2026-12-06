@@ -58,19 +58,19 @@ export function resolveModelAlias(modelName?: string, provider?: LLMProvider): s
     if (provider === 'mock') return 'mock'
     return ''
   }
-  if (raw === '4a' || raw.includes('argon')) return 'gemini-4-argon'
-  if (raw === '4h' || raw.includes('hydrogen')) return 'gemini-4-hydrogen'
-  if (raw === '3.8f' || raw.includes('3.8-flash')) return 'gemini-3.8-flash'
-  if (raw.includes('3.5-flash-lite') || raw.includes('flash-lite')) return 'gemini-3.5-flash-lite'
-  if (raw.includes('3.5-flash')) return 'gemini-3.5-flash'
-  if (raw.includes('3.1-pro')) return 'gemini-3.1-pro-preview'
-  if (raw.includes('2.5-pro')) return 'gemini-2.5-pro'
-  if (raw.includes('2.5-flash')) return 'gemini-2.5-flash'
-  if (raw.includes('deepseek-v4-pro') || raw.includes('reasoner')) return 'deepseek-v4-pro'
-  if (raw.includes('deepseek-flash') || raw.includes('deepseek-chat')) return 'deepseek-flash'
-  if (raw.includes('sonnet')) return 'claude-sonnet'
-  if (raw.includes('gpt-4o')) return 'gpt-4o'
-  if (raw.includes('mock')) return 'mock'
+  if (raw === '4a' || /^gemini-4-argon(?:-(?:latest|preview|exp|\d+))?$/.test(raw)) return 'gemini-4-argon'
+  if (raw === '4h' || /^gemini-4-hydrogen(?:-(?:latest|preview|exp|\d+))?$/.test(raw)) return 'gemini-4-hydrogen'
+  if (raw === '3.8f' || /^gemini-3\.8-flash(?:-(?:latest|preview|exp|\d+))?$/.test(raw)) return 'gemini-3.8-flash'
+  if (/^(?:gemini-)?(?:3\.5-)?flash-lite(?:-latest)?$/.test(raw)) return 'gemini-3.5-flash-lite'
+  if (/^gemini-3\.5-flash(?:-(?:latest|preview|exp|\d+))?$/.test(raw)) return 'gemini-3.5-flash'
+  if (/^gemini-3\.1-pro(?:-preview)?$/.test(raw)) return 'gemini-3.1-pro-preview'
+  if (/^gemini-2\.5-pro(?:-(?:latest|preview|exp|\d+))?$/.test(raw)) return 'gemini-2.5-pro'
+  if (/^gemini-2\.5-flash(?:-(?:latest|preview|exp|\d+))?$/.test(raw)) return 'gemini-2.5-flash'
+  if (raw === 'deepseek-v4-pro' || raw === 'deepseek-reasoner') return 'deepseek-v4-pro'
+  if (raw === 'deepseek-flash' || raw === 'deepseek-chat') return 'deepseek-flash'
+  if (/^claude-(?:\d+(?:[.-]\d+)?-)?sonnet(?:-\d+(?:[.-]\d+)?)?(?:-\d{8}|-latest)?$/.test(raw)) return 'claude-sonnet'
+  if (raw === 'gpt-4o' || /^gpt-4o-\d{4}-\d{2}-\d{2}$/.test(raw)) return 'gpt-4o'
+  if (raw === 'mock') return 'mock'
   return raw
 }
 
@@ -205,12 +205,82 @@ export interface JobCostEstimate {
   remainingCny: number
   primaryRate: ModelRateSpec
   auxRate: ModelRateSpec | null
+  fastRate?: ModelRateSpec | null
+  hasApproximateRate: boolean
   predictionBasis: 'mock' | 'completed' | 'measured_chapters' | 'word_budget'
   basisLabel: string
 }
 
-const SETUP_STAGES = new Set(['topic_selection', 'book_plan', 'chapter_outlines'])
-const AUX_STAGES = new Set(['chapter_verify', 'fact_extraction', 'arc_archive', 'volume_archive'])
+const ONE_TIME_STAGES = new Set(['topic_selection', 'book_plan', 'chapter_outlines', 'full_audit'])
+const AUX_STAGES = new Set(['chapter_verify', 'fact_extraction', 'arc_archive', 'volume_archive', 'drift_patch'])
+const FAST_STAGES = new Set(['style_patch', 'fact_patch', 'seam_patch', 'outline_patch', 'word_adjust', 'chapter_retitle'])
+
+function stageCostCny(
+  stageKey: string,
+  st: {
+    promptTokens?: number
+    completionTokens?: number
+    cacheHitTokens?: number
+    byModel?: Record<string, Partial<TokenUsageSummary>>
+  },
+  provider: LLMProvider,
+  now: Date,
+  primaryRate: ModelRateSpec,
+  auxRate: ModelRateSpec | null,
+  effectiveFastRate: ModelRateSpec,
+  residualRate?: ModelRateSpec | null,
+): { cost: number; assumedRole: boolean; hasApproximate: boolean; coveredPrompt: number; coveredCompletion: number; coveredCache: number } {
+  const stagePrompt = Math.max(0, Number(st.promptTokens) || 0)
+  const stageCompletion = Math.max(0, Number(st.completionTokens) || 0)
+  const stageCache = Math.max(0, Number(st.cacheHitTokens) || 0)
+  const fallbackRoleRate = FAST_STAGES.has(stageKey)
+    ? effectiveFastRate
+    : AUX_STAGES.has(stageKey)
+      ? (auxRate ?? primaryRate)
+      : primaryRate
+
+  if (st.byModel && Object.keys(st.byModel).length > 0) {
+    let total = 0
+    let hasApproximate = false
+    let coveredPrompt = 0
+    let coveredCompletion = 0
+    let coveredCache = 0
+    for (const [mName, bucket] of Object.entries(st.byModel)) {
+      const mRate = getOfficialModelRate(mName, provider, now)
+      if (mRate.isApproximate) hasApproximate = true
+      total += computeUsageCostCny(bucket, mRate)
+      coveredPrompt += Math.max(0, Number(bucket.promptTokens) || 0)
+      coveredCompletion += Math.max(0, Number(bucket.completionTokens) || 0)
+      coveredCache += Math.max(0, Number(bucket.cacheHitTokens) || 0)
+    }
+    const resPrompt = Math.max(0, stagePrompt - coveredPrompt)
+    const resCompletion = Math.max(0, stageCompletion - coveredCompletion)
+    const resCache = Math.max(0, stageCache - coveredCache)
+    let assumedRole = false
+    if (resPrompt > 0 || resCompletion > 0) {
+      const rate = residualRate ?? fallbackRoleRate
+      if (rate.isApproximate) hasApproximate = true
+      total += computeUsageCostCny({ promptTokens: resPrompt, completionTokens: resCompletion, cacheHitTokens: resCache }, rate)
+      if (!residualRate) assumedRole = true
+    }
+    return {
+      cost: total,
+      assumedRole,
+      hasApproximate,
+      coveredPrompt: Math.max(stagePrompt, coveredPrompt),
+      coveredCompletion: Math.max(stageCompletion, coveredCompletion),
+      coveredCache: Math.max(stageCache, coveredCache),
+    }
+  }
+  return {
+    cost: computeUsageCostCny(st, fallbackRoleRate),
+    assumedRole: true,
+    hasApproximate: Boolean(fallbackRoleRate.isApproximate),
+    coveredPrompt: stagePrompt,
+    coveredCompletion: stageCompletion,
+    coveredCache: stageCache,
+  }
+}
 
 export function estimateJobCostCny(
   job: JobRecord | null | undefined,
@@ -220,11 +290,26 @@ export function estimateJobCostCny(
   const provider = job?.llmConfig?.provider || 'mock'
   const primaryModelName = job?.llmConfig?.model || fallbackModel
   const lightModelName = job?.llmConfig?.lightModel
+  const fastModelName = job?.llmConfig?.fastModel
+  const primaryAlias = resolveModelAlias(primaryModelName, provider)
+  const lightAlias = lightModelName ? resolveModelAlias(lightModelName, provider) : ''
+  const fastAlias = fastModelName ? resolveModelAlias(fastModelName, provider) : ''
   const primaryRate = getOfficialModelRate(primaryModelName, provider, now)
   const auxRate =
-    lightModelName && resolveModelAlias(lightModelName, provider) !== resolveModelAlias(primaryModelName, provider)
+    lightModelName && lightAlias !== primaryAlias
       ? getOfficialModelRate(lightModelName, provider, now)
       : null
+  const fastRate =
+    fastModelName && fastAlias !== primaryAlias && fastAlias !== lightAlias
+      ? getOfficialModelRate(fastModelName, provider, now)
+      : null
+  const effectiveFastRate = fastModelName
+    ? (fastAlias === primaryAlias
+      ? primaryRate
+      : fastAlias === lightAlias
+        ? (auxRate ?? primaryRate)
+        : (fastRate ?? primaryRate))
+    : (auxRate ?? primaryRate)
 
   if (provider === 'mock') {
     return {
@@ -233,37 +318,120 @@ export function estimateJobCostCny(
       remainingCny: 0,
       primaryRate,
       auxRate: null,
+      fastRate: null,
+      hasApproximateRate: false,
       predictionBasis: 'mock',
       basisLabel: 'Mock 调试免费',
     }
   }
 
-  // 1. Compute actual spent cost so far
+  // 1. Compute actual spent cost so far (choose most complete per-model coverage, never drop residual tokens)
   let spentCny = 0
+  let usedStageFallbackAssumption = false
+  let usedHistoricalMixAssumption = false
+  let usedApproximateRate = false
   const byModel = job?.tokenUsageByModel
-  if (byModel && Object.keys(byModel).length > 0) {
+  const byModelKeys = byModel ? Object.keys(byModel) : []
+  const hasByModel = byModelKeys.length > 0
+  const soleHistoricalRate = byModelKeys.length === 1
+    ? getOfficialModelRate(byModelKeys[0], provider, now)
+    : null
+  const stageEntries = job?.stageStats ? Object.entries(job.stageStats) : []
+  const hasStageByModel = stageEntries.some(([, st]) => Boolean(st?.byModel && Object.keys(st.byModel).length > 0))
+
+  const totPrompt = Math.max(0, Number(job?.tokenUsage?.promptTokens) || 0)
+  const totCompletion = Math.max(0, Number(job?.tokenUsage?.completionTokens) || 0)
+  const totCache = Math.max(0, Number(job?.tokenUsage?.cacheHitTokens) || 0)
+
+  let globalCoveredPrompt = 0
+  let globalCoveredCompletion = 0
+  let globalCoveredCache = 0
+  if (hasByModel && byModel) {
+    for (const bucket of Object.values(byModel)) {
+      globalCoveredPrompt += Math.max(0, Number(bucket.promptTokens) || 0)
+      globalCoveredCompletion += Math.max(0, Number(bucket.completionTokens) || 0)
+      globalCoveredCache += Math.max(0, Number(bucket.cacheHitTokens) || 0)
+    }
+  }
+  const globalCoveredTokens = globalCoveredPrompt + globalCoveredCompletion
+
+  let stageByModelTokens = 0
+  if (hasStageByModel) {
+    for (const [, st] of stageEntries) {
+      if (!st?.byModel) continue
+      for (const bucket of Object.values(st.byModel)) {
+        stageByModelTokens += Math.max(0, Number(bucket.promptTokens) || 0) + Math.max(0, Number(bucket.completionTokens) || 0)
+      }
+    }
+  }
+
+  const preferStagePath = stageEntries.length > 0 && (
+    (!hasByModel && (hasStageByModel || auxRate || fastRate))
+    || (hasStageByModel && stageByModelTokens > globalCoveredTokens)
+  )
+
+  if (hasByModel && byModel && !preferStagePath) {
     for (const [mName, bucket] of Object.entries(byModel)) {
       const mRate = getOfficialModelRate(mName, provider, now)
+      if (mRate.isApproximate) usedApproximateRate = true
       spentCny += computeUsageCostCny(bucket, mRate)
     }
-  } else if (job?.stageStats && Object.keys(job.stageStats).length > 0 && auxRate) {
-    for (const [stageKey, st] of Object.entries(job.stageStats)) {
-      const rate = AUX_STAGES.has(stageKey) ? auxRate : primaryRate
-      spentCny += computeUsageCostCny(st, rate)
+    const resPrompt = Math.max(0, totPrompt - globalCoveredPrompt)
+    const resCompletion = Math.max(0, totCompletion - globalCoveredCompletion)
+    const resCache = Math.max(0, totCache - globalCoveredCache)
+    if (resPrompt > 0 || resCompletion > 0) {
+      if (primaryRate.isApproximate) usedApproximateRate = true
+      spentCny += computeUsageCostCny(
+        { promptTokens: resPrompt, completionTokens: resCompletion, cacheHitTokens: resCache },
+        primaryRate,
+      )
+      usedStageFallbackAssumption = true
+    }
+  } else if (preferStagePath) {
+    let coveredPrompt = 0
+    let coveredCompletion = 0
+    let coveredCache = 0
+    for (const [stageKey, st] of stageEntries) {
+      const res = stageCostCny(stageKey, st, provider, now, primaryRate, auxRate, effectiveFastRate)
+      spentCny += res.cost
+      if (res.assumedRole) usedStageFallbackAssumption = true
+      if (res.hasApproximate) usedApproximateRate = true
+      coveredPrompt += res.coveredPrompt
+      coveredCompletion += res.coveredCompletion
+      coveredCache += res.coveredCache
+    }
+    const residualPrompt = Math.max(0, totPrompt - coveredPrompt)
+    const residualCompletion = Math.max(0, totCompletion - coveredCompletion)
+    const residualCache = Math.max(0, totCache - coveredCache)
+    if (residualPrompt > 0 || residualCompletion > 0) {
+      if (primaryRate.isApproximate) usedApproximateRate = true
+      spentCny += computeUsageCostCny(
+        { promptTokens: residualPrompt, completionTokens: residualCompletion, cacheHitTokens: residualCache },
+        primaryRate,
+      )
+      usedStageFallbackAssumption = true
     }
   } else {
+    if (primaryRate.isApproximate) usedApproximateRate = true
     spentCny = computeUsageCostCny(job?.tokenUsage, primaryRate)
   }
 
   if (job?.status === 'completed') {
+    const completedBasis = usedStageFallbackAssumption
+      ? (usedApproximateRate ? '已完本 · 含残差及参考费率估算' : '已完本 · 缺完整分模型明细，按默认角色估算')
+      : usedApproximateRate
+        ? '已完本 · 含参考费率估算'
+        : '已完本 · 按官网费率实算'
     return {
       spentCny,
       predictedTotalCny: spentCny,
       remainingCny: 0,
       primaryRate,
       auxRate,
+      fastRate,
+      hasApproximateRate: usedApproximateRate,
       predictionBasis: 'completed',
-      basisLabel: '已完本 · 按官网费率实算',
+      basisLabel: completedBasis,
     }
   }
 
@@ -276,27 +444,71 @@ export function estimateJobCostCny(
   let basisLabel = '按目标字数与调用密度估算'
 
   if (completedChapters >= 1 && (job?.tokenUsage?.totalTokens || 0) > 0) {
-    // Separate one-time setup usage from chapter loop usage when stageStats is available
-    let setupPrompt = 0
-    let setupCompletion = 0
-    let setupCache = 0
-    if (job?.stageStats) {
-      for (const [k, st] of Object.entries(job.stageStats)) {
-        if (SETUP_STAGES.has(k)) {
-          setupPrompt += Number(st.promptTokens) || 0
-          setupCompletion += Number(st.completionTokens) || 0
-          setupCache += Number(st.cacheHitTokens) || 0
+    // Separate one-time setup + historical full_audit usage from recurring chapter-loop usage
+    let oneTimePrompt = 0
+    let oneTimeCompletion = 0
+    let oneTimeCache = 0
+    let oneTimeCostCny = 0
+    const totTokens = Math.max(1, Number(job?.tokenUsage?.totalTokens) || totPrompt + totCompletion)
+
+    if (stageEntries.length > 0) {
+      for (const [k, st] of stageEntries) {
+        if (!ONE_TIME_STAGES.has(k)) continue
+        const p = Math.max(0, Number(st.promptTokens) || 0)
+        const c = Math.max(0, Number(st.completionTokens) || 0)
+        const h = Math.max(0, Number(st.cacheHitTokens) || 0)
+        oneTimePrompt += p
+        oneTimeCompletion += c
+        oneTimeCache += h
+        if (st.byModel && Object.keys(st.byModel).length > 0) {
+          let coveredP = 0
+          let coveredC = 0
+          let coveredH = 0
+          for (const [mName, bucket] of Object.entries(st.byModel)) {
+            const mRate = getOfficialModelRate(mName, provider, now)
+            if (mRate.isApproximate) usedApproximateRate = true
+            oneTimeCostCny += computeUsageCostCny(bucket, mRate)
+            coveredP += Math.max(0, Number(bucket.promptTokens) || 0)
+            coveredC += Math.max(0, Number(bucket.completionTokens) || 0)
+            coveredH += Math.max(0, Number(bucket.cacheHitTokens) || 0)
+          }
+          const resP = Math.max(0, p - coveredP)
+          const resC = Math.max(0, c - coveredC)
+          const resH = Math.max(0, h - coveredH)
+          if (resP > 0 || resC > 0) {
+            if (soleHistoricalRate && globalCoveredTokens >= totPrompt + totCompletion) {
+              if (soleHistoricalRate.isApproximate) usedApproximateRate = true
+              oneTimeCostCny += computeUsageCostCny({ promptTokens: resP, completionTokens: resC, cacheHitTokens: resH }, soleHistoricalRate)
+            } else if (hasByModel && spentCny > 0) {
+              oneTimeCostCny += spentCny * Math.min(1, (resP + resC) / totTokens)
+              usedHistoricalMixAssumption = true
+            } else {
+              if (primaryRate.isApproximate) usedApproximateRate = true
+              oneTimeCostCny += computeUsageCostCny({ promptTokens: resP, completionTokens: resC, cacheHitTokens: resH }, primaryRate)
+              usedStageFallbackAssumption = true
+            }
+          }
+        } else if (soleHistoricalRate && globalCoveredTokens >= totPrompt + totCompletion) {
+          // Single historical model covering all tokens: deduct one-time stages at that exact historical rate
+          if (soleHistoricalRate.isApproximate) usedApproximateRate = true
+          oneTimeCostCny += computeUsageCostCny({ promptTokens: p, completionTokens: c, cacheHitTokens: h }, soleHistoricalRate)
+        } else if (hasByModel && spentCny > 0) {
+          // Multi-model or partial history without per-stage byModel: approximate deduction by historical token share
+          const stageTokens = Math.max(0, Number(st.totalTokens) || p + c)
+          oneTimeCostCny += spentCny * Math.min(1, stageTokens / totTokens)
+          usedHistoricalMixAssumption = true
+        } else {
+          const res = stageCostCny(k, st, provider, now, primaryRate, auxRate, effectiveFastRate)
+          oneTimeCostCny += res.cost
+          if (res.assumedRole) usedStageFallbackAssumption = true
+          if (res.hasApproximate) usedApproximateRate = true
         }
       }
     }
 
-    const totPrompt = Math.max(0, Number(job?.tokenUsage?.promptTokens) || 0)
-    const totCompletion = Math.max(0, Number(job?.tokenUsage?.completionTokens) || 0)
-    const totCache = Math.max(0, Number(job?.tokenUsage?.cacheHitTokens) || 0)
-
-    const chPrompt = Math.max(0, totPrompt - setupPrompt)
-    const chCompletion = Math.max(0, totCompletion - setupCompletion)
-    const chCache = Math.max(0, totCache - setupCache)
+    const chPrompt = Math.max(0, totPrompt - oneTimePrompt)
+    const chCompletion = Math.max(0, totCompletion - oneTimeCompletion)
+    const chCache = Math.max(0, totCache - oneTimeCache)
 
     const remainingChapters = Math.max(0, totalChapters - completedChapters)
     const scale = remainingChapters / completedChapters
@@ -308,17 +520,42 @@ export function estimateJobCostCny(
       cacheHitTokens: chCache * scale,
     }
 
-    if (auxRate) {
-      // With lightModel enabled: ~45% tokens stay on primary model (chapter prose), ~55% run on lightModel (word adjust, verify, facts)
+    const measuredChapterCost = spentCny - oneTimeCostCny
+    if (hasByModel && !preferStagePath && measuredChapterCost > 0) {
+      // Measured multi-model cost (excluding one-time setup & historical full_audit) reflects actual model ratios
+      remainingCny = measuredChapterCost * scale
+    } else if (stageEntries.length > 0 && (hasStageByModel || auxRate || fastRate)) {
+      let stageChapterCost = 0
+      for (const [stageKey, st] of stageEntries) {
+        if (ONE_TIME_STAGES.has(stageKey)) continue
+        const res = stageCostCny(stageKey, st, provider, now, primaryRate, auxRate, effectiveFastRate)
+        stageChapterCost += res.cost
+        if (res.assumedRole) usedStageFallbackAssumption = true
+        if (res.hasApproximate) usedApproximateRate = true
+      }
+      if (stageChapterCost > 0) {
+        remainingCny = stageChapterCost * scale
+      } else if (auxRate) {
+        if (primaryRate.isApproximate || auxRate.isApproximate) usedApproximateRate = true
+        remainingCny = computeUsageCostCny(remUsage, primaryRate) * 0.45 + computeUsageCostCny(remUsage, auxRate) * 0.55
+      } else {
+        if (primaryRate.isApproximate) usedApproximateRate = true
+        remainingCny = computeUsageCostCny(remUsage, primaryRate)
+      }
+    } else if (auxRate) {
+      // With lightModel enabled: ~45% tokens stay on primary model (chapter prose), ~55% run on lightModel
+      if (primaryRate.isApproximate || auxRate.isApproximate) usedApproximateRate = true
       const remPrimaryCost = computeUsageCostCny(remUsage, primaryRate) * 0.45
       const remAuxCost = computeUsageCostCny(remUsage, auxRate) * 0.55
       remainingCny = remPrimaryCost + remAuxCost
     } else {
+      if (primaryRate.isApproximate) usedApproximateRate = true
       remainingCny = computeUsageCostCny(remUsage, primaryRate)
     }
 
     // Reserve ~1 average chapter on primaryModel for final full-book audit if not yet done
-    if (!job?.stageStats?.full_audit) {
+    if (!job?.stageStats?.full_audit && remainingChapters > 0) {
+      if (primaryRate.isApproximate) usedApproximateRate = true
       remainingCny +=
         computeUsageCostCny(
           {
@@ -331,7 +568,12 @@ export function estimateJobCostCny(
     }
 
     predictionBasis = 'measured_chapters'
-    basisLabel = `按已完 ${completedChapters} 章均耗推算`
+    const approxSuffix = usedApproximateRate ? ' · 含参考费率' : ''
+    basisLabel = usedHistoricalMixAssumption
+      ? `按已完 ${completedChapters} 章均耗推算（历史多模型缺阶段明细，按占比估算${approxSuffix}）`
+      : usedStageFallbackAssumption
+        ? `按已完 ${completedChapters} 章均耗推算（含阶段默认角色估算${approxSuffix}）`
+        : `按已完 ${completedChapters} 章均耗推算${approxSuffix}`
   } else {
     const remainingChapters = Math.max(0, totalChapters - completedChapters)
     const targetWords = Math.max(2000, Number(job?.targetWords) || totalChapters * 2000)
@@ -342,11 +584,16 @@ export function estimateJobCostCny(
     const chCompletion = wordsPerCh * 1.5 * 1.75 * remainingChapters
 
     if (auxRate) {
+      if (primaryRate.isApproximate || auxRate.isApproximate) usedApproximateRate = true
       remainingCny =
         computeUsageCostCny({ promptTokens: chPrompt * 0.35, completionTokens: chCompletion * 0.55 }, primaryRate) +
         computeUsageCostCny({ promptTokens: chPrompt * 0.65, completionTokens: chCompletion * 0.45 }, auxRate)
     } else {
+      if (primaryRate.isApproximate) usedApproximateRate = true
       remainingCny = computeUsageCostCny({ promptTokens: chPrompt, completionTokens: chCompletion }, primaryRate)
+    }
+    if (usedApproximateRate) {
+      basisLabel = '按目标字数与参考费率估算'
     }
   }
 
@@ -356,6 +603,8 @@ export function estimateJobCostCny(
     remainingCny,
     primaryRate,
     auxRate,
+    fastRate,
+    hasApproximateRate: usedApproximateRate,
     predictionBasis,
     basisLabel,
   }

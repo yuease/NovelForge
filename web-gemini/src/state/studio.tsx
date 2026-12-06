@@ -57,7 +57,10 @@ export interface StudioValue {
   /** Registers a new job and selects it for its first action. */
   onJobCreated: (job: JobRecord, destination?: 'monitor' | 'evaluation') => void
   updateJobConfig: (jobId: string, llmConfig: Partial<LLMConfig>) => Promise<void>
-  resumeJob: (jobId: string, llmConfig?: Partial<LLMConfig>) => Promise<{ quotaPending?: { retryAt?: string } }>
+  resumeJob: (
+    jobId: string,
+    llmConfig?: Partial<LLMConfig>,
+  ) => Promise<{ quotaPending?: { retryAt?: string }; quotaUncertain?: { retryAt?: string; reason?: string } }>
   pauseJob: (jobId: string) => Promise<void>
   extendJob: (jobId: string, payload: ExtendPayload) => Promise<void>
   replaceChapter: (jobId: string, chapter: ChapterRecord) => void
@@ -159,8 +162,14 @@ const STAGE_LABELS: Record<string, string> = {
   topic_selection: '构建选题',
   book_plan: '全书规划',
   chapter_outlines: '分章细纲',
+  outline_patch: '局部章纲替换',
   chapter_writing: '章节撰写',
   chapter_verify: '章节审校',
+  style_patch: '句级风格快修',
+  fact_patch: '局部事实补丁',
+  seam_patch: '章首接缝补丁',
+  word_adjust: '字数校准',
+  chapter_retitle: '章节标题重写',
   chapter_repair: '章节返修',
   fact_extraction: '事实提取',
   arc_archive: '单元归档',
@@ -700,7 +709,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     const res = await api.resumeJob(jobId, llmConfig)
     if (res.job) mergeJob(res.job)
     await loadJobDetails(jobId, { afterEvent: true })
-    return { quotaPending: res.quotaPending }
+    return { quotaPending: res.quotaPending, quotaUncertain: res.quotaUncertain }
   }, [mergeJob, loadJobDetails])
 
   const pauseJob = useCallback(async (jobId: string) => {

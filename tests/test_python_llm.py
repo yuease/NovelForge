@@ -53,6 +53,29 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def client(self, handler):
         return await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
+    async def test_empty_truncation_reports_upstream_usage_once_per_paid_attempt(self):
+        usage = {"prompt_tokens": 120, "completion_tokens": 100, "total_tokens": 220,
+                 "completion_tokens_details": {"reasoning_tokens": 100}}
+        for retries in (0, 1):
+            charges = []
+            calls = []
+
+            def handler(request):
+                calls.append(json.loads(request.content))
+                return chat("", "length", usage)
+
+            client = await self.client(handler)
+            with self.subTest(retries=retries), self.assertRaises(llm.LLMError) as caught:
+                await llm.call_llm(**OPTIONS, api_key="fixture", prompt="正文", client=client, max_tokens=1024,
+                                   retries=retries, on_attempt=lambda *charge: charges.append(charge))
+            self.assertEqual(caught.exception.code, "OUTPUT_TRUNCATED")
+            self.assertEqual(len(charges), len(calls))
+            self.assertEqual(len(calls), retries + 1)
+            for counted, _, name in charges:
+                self.assertEqual(counted, {"promptTokens": 120, "completionTokens": 100, "totalTokens": 220,
+                                           "cacheHitTokens": 0, "thoughtsTokens": 100})
+                self.assertEqual(name, OPTIONS["model"])
+
     async def test_nonstream_body_overflow_is_closed_and_never_replayed(self):
         streams = []
 
@@ -1113,3 +1136,158 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                                system="规则", prompt="内容", retries=0, client=client)
         self.assertEqual(short_err.exception.code, "HTTP_429")
         self.assertTrue(short_err.exception.retryable)
+
+
+
+class ModelAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_thinking_parameter_compatibility_retry_reenters_fifo(self):
+        now = 0.0
+        started, release = asyncio.Event(), asyncio.Event()
+        posts = []
+
+        async def sleep(seconds):
+            nonlocal now
+            now += seconds
+            await asyncio.sleep(0)
+
+        async def handler(request):
+            data = json.loads(request.content)
+            prompt = data["messages"][-1]["content"]
+            posts.append((prompt, now, data.get("thinking")))
+            if len(posts) == 1:
+                started.set()
+                await release.wait()
+                return httpx.Response(400, text="unknown parameter thinking")
+            return chat()
+
+        client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        options = {"provider": "deepseek", "base_url": "https://compat.fixture.invalid", "api_key": "key",
+                   "model": "thinking-fifo-fixture", "retries": 0, "client": client, "allow_parallel": False}
+        with (patch.object(llm, "_clock", side_effect=lambda: now), patch.object(llm, "_sleep", side_effect=sleep)):
+            first = asyncio.create_task(llm.call_llm(prompt="first", **options))
+            await asyncio.wait_for(started.wait(), 1)
+            next_request = asyncio.create_task(llm.call_llm(prompt="queued", **options))
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first, next_request), 1)
+        self.assertEqual([row[:2] for row in posts], [("first", 0), ("queued", 0.25), ("first", 0.5)])
+        self.assertIsNotNone(posts[0][2])
+        self.assertEqual([row[2] for row in posts[1:]], [None, None])
+
+    async def test_official_openai_short_429_delays_all_waiters_without_retrying_current_request(self):
+        now = 0.0
+        primed, release = asyncio.Event(), asyncio.Event()
+        starts = []
+
+        async def sleep(seconds):
+            nonlocal now
+            now += seconds
+            await asyncio.sleep(0)
+
+        async def handler(request):
+            prompt = json.loads(request.content)["messages"][-1]["content"]
+            starts.append((prompt, now))
+            if prompt == "limited":
+                primed.set()
+                await release.wait()
+                return httpx.Response(429, headers={"Retry-After": "22"}, text="rate limit")
+            return chat()
+
+        client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        options = {"provider": "openai", "base_url": "https://official.fixture.invalid", "api_key": "key",
+                   "model": "cooldown-fixture", "retries": 3, "client": client, "allow_parallel": False}
+        with (patch.object(llm, "_clock", side_effect=lambda: now), patch.object(llm, "_sleep", side_effect=sleep)):
+            limited = asyncio.create_task(llm.call_llm(prompt="limited", **options))
+            await asyncio.wait_for(primed.wait(), 1)
+            waiters = [asyncio.create_task(llm.call_llm(prompt=name, **options)) for name in ("next", "last")]
+            await asyncio.sleep(0)
+            release.set()
+            with self.assertRaises(llm.LLMError) as caught:
+                await asyncio.wait_for(limited, 1)
+            await asyncio.wait_for(asyncio.gather(*waiters), 1)
+        self.assertEqual(caught.exception.code, "OPENAI_RATE_LIMIT")
+        self.assertEqual(starts, [("limited", 0), ("next", 22), ("last", 22.25)])
+
+    async def test_fifo_limits_parallel_calls_and_preserves_exclusive_waiter(self):
+        now = 0.0
+        started = asyncio.Queue()
+        releases = {name: asyncio.Event() for name in ("a", "b", "exclusive", "last", "cancelled")}
+        credentials = llm._Credentials("openai-compatible", "https://rate.fixture.invalid", "key", "Model-A", "disabled")
+
+        async def fake_sleep(seconds):
+            nonlocal now
+            now += seconds
+            await asyncio.sleep(0)
+
+        async def run(name, parallel):
+            async with llm._rate_slot(credentials, "openai", parallel):
+                started.put_nowait((name, now))
+                await releases[name].wait()
+
+        tasks = []
+        with (patch.object(llm, "_clock", side_effect=lambda: now), patch.object(llm, "_sleep", side_effect=fake_sleep),
+              patch.dict(os.environ, {"NOVEL_FORGE_MODEL_CONCURRENCY": "2"})):
+            try:
+                for name, parallel in (("a", True), ("b", True), ("exclusive", False), ("cancelled", True), ("last", True)):
+                    tasks.append(asyncio.create_task(run(name, parallel)))
+                self.assertEqual(await asyncio.wait_for(started.get(), 1), ("a", 0))
+                self.assertEqual(await asyncio.wait_for(started.get(), 1), ("b", 0.25))
+                self.assertTrue(started.empty())
+                tasks[3].cancel()
+                await asyncio.gather(tasks[3], return_exceptions=True)
+                releases["a"].set()
+                await tasks[0]
+                self.assertTrue(started.empty())
+                releases["b"].set()
+                self.assertEqual((await asyncio.wait_for(started.get(), 1))[0], "exclusive")
+                self.assertTrue(started.empty())
+                releases["exclusive"].set()
+                self.assertEqual((await asyncio.wait_for(started.get(), 1))[0], "last")
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_short_429_extends_pacing_while_fifo_head_is_asleep(self):
+        now = 0.0
+        sleeps = asyncio.Queue()
+        pacing, penalize, primed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        credentials = llm._Credentials("openai-compatible", "https://cooldown.fixture.invalid", "key", "Model-B", "disabled")
+
+        async def fake_sleep(seconds):
+            nonlocal now
+            sleeps.put_nowait(seconds)
+            if seconds < 1:
+                await pacing.wait()
+            now += seconds
+
+        async def active():
+            async with llm._rate_slot(credentials, "openai", True):
+                primed.set()
+                await penalize.wait()
+                raise llm.LLMError("short 429", status=429, code="HTTP_429", retry_after_ms=22_000)
+
+        async def pending():
+            async with llm._rate_slot(credentials, "openai", True):
+                return now
+
+        with (patch.object(llm, "_clock", side_effect=lambda: now), patch.object(llm, "_sleep", side_effect=fake_sleep),
+              patch.dict(os.environ, {"NOVEL_FORGE_MODEL_CONCURRENCY": "2"})):
+            first = asyncio.create_task(active())
+            second = None
+            try:
+                await asyncio.wait_for(primed.wait(), 1)
+                second = asyncio.create_task(pending())
+                self.assertEqual(await asyncio.wait_for(sleeps.get(), 1), 0.25)
+                penalize.set()
+                with self.assertRaises(llm.LLMError):
+                    await first
+                pacing.set()
+                self.assertEqual(await asyncio.wait_for(sleeps.get(), 1), 21.75)
+                self.assertEqual(await asyncio.wait_for(second, 1), 22)
+            finally:
+                if second is not None:
+                    second.cancel()
+                    await asyncio.gather(second, return_exceptions=True)
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)

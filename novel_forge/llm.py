@@ -13,6 +13,7 @@ import threading
 import time
 import weakref
 from asyncio import sleep as _sleep
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -70,6 +71,7 @@ class LLMError(RuntimeError):
         self.reset_source = reset_source
         self.provider_code = provider_code
         self.no_replay = no_replay
+        self.attempt_usage = None
 
 
 def _siwc_llm_error(error):
@@ -140,12 +142,15 @@ class _Credentials:
     siwc_epoch: int = 0
 
 
-async def _resolve_credentials(provider, base_url, api_key, model, thinking_mode, use_saved_connection, store):
+async def _resolve_credentials(provider, base_url, api_key, model, thinking_mode, use_saved_connection, store,
+                               connection_defaults=None):
     provider = str(provider or "mock").lower()
     if provider == "mock":
         return _Credentials(provider, "", "", model or "mock-novel-v1", thinking_mode or "disabled")
     definition = get_provider_definition(provider) or {}
-    if store is None:
+    if connection_defaults is not None:
+        stored = connection_defaults
+    elif store is None:
         presets = definition.get("models") or [""]
         stored = {
             "baseUrl": definition.get("baseUrl", ""),
@@ -213,6 +218,27 @@ def _circuit_key(creds):
         return None
     url = _public_base_url(creds.base_url)
     return (creds.provider, url) if url is not None else None
+
+
+def _connection_metadata(creds, profile=None):
+    base_url = _public_base_url(creds.base_url)
+    identity = profile if creds.provider == SIWC else creds.api_key
+    fingerprint = hashlib.sha256(f"novel-forge-credential:{creds.provider}:{identity}".encode()).hexdigest()
+    return {"provider": creds.provider, "model": creds.model, "baseUrl": base_url,
+            "credentialFingerprint": fingerprint if identity is not None and base_url is not None else None}
+
+
+async def resolved_connection_metadata(*, provider="mock", base_url="", api_key="", model="", use_saved_connection=False,
+                                       store=None, siwc_profile=None):
+    if str(provider).lower() == SIWC:
+        service = getattr(store, "openai_siwc", None)
+        try:
+            profile = service.check_selection(model, siwc_profile) if service is not None else None
+        except SiwcError:
+            return None
+        return _connection_metadata(_Credentials(SIWC, SIWC_RESOURCE, "", model, "disabled"), profile)
+    creds = await _resolve_credentials(provider, base_url, api_key, model, None, use_saved_connection, store)
+    return _connection_metadata(creds)
 
 
 @dataclass
@@ -384,19 +410,28 @@ def _settle_circuit(claim, error=None, *, cancelled=False):
 
 @dataclass
 class _RateGate:
+    active: int = 0
+    exclusive: bool = False
     last_started: float = -math.inf
     cooldown_until: float = 0
-    lock_ref: weakref.ReferenceType | None = None
+    waiters: deque = field(default_factory=deque)
 
-    def lock(self):
-        lock = self.lock_ref() if self.lock_ref else None
-        if lock is None:
-            lock = asyncio.Lock()
-            self.lock_ref = weakref.ref(lock)
-        return lock
+    def wake_head(self):
+        if self.waiters:
+            self.waiters[0].set()
 
 
 _rate_gates = weakref.WeakKeyDictionary()
+
+
+def model_cooling_down(provider, model, base_url=""):
+    loop = asyncio.get_running_loop()
+    now = _clock()
+    endpoint = _public_base_url(base_url)
+    with _state_lock:
+        gate = _rate_gates.get(loop, {}).get((provider, (model or "").lower()))
+        circuit = _circuits.get((provider, endpoint)) if endpoint else None
+    return bool(gate and gate.cooldown_until > now or circuit and (circuit.open_until > now or circuit.probing))
 
 
 @asynccontextmanager
@@ -411,26 +446,45 @@ async def _rate_slot(creds, transport, allow_parallel):
     minimum_gap = 0.25
     if transport == "vertex":
         minimum_gap = 2.5 if re.search(r"argon|pro", creds.model, re.I) else 0.9
-    lock = gate.lock()
-    held = False
     try:
-        await lock.acquire()
-        held = True
-        while (remaining := max(gate.cooldown_until, gate.last_started + minimum_gap) - _clock()) > 0:
-            await _sleep(remaining)
-        gate.last_started = _clock()
-        if allow_parallel:
-            lock.release()
-            held = False
+        limit = max(1, int(os.environ.get("NOVEL_FORGE_MODEL_CONCURRENCY", "2")))
+    except ValueError:
+        limit = 2
+    waiter = asyncio.Event()
+    gate.waiters.append(waiter)
+    admitted = False
+    try:
+        # Each gate lives on one loop. State transitions between awaits are atomic.
+        while True:
+            capacity = not gate.exclusive and gate.active < (limit if allow_parallel else 1)
+            if gate.waiters[0] is waiter and capacity:
+                remaining = max(gate.cooldown_until, gate.last_started + minimum_gap) - _clock()
+                if remaining <= 0:
+                    gate.waiters.popleft()
+                    gate.active += 1
+                    gate.exclusive = not allow_parallel
+                    gate.last_started = _clock()
+                    admitted = True
+                    gate.wake_head()
+                    break
+                await _sleep(remaining)
+            else:
+                waiter.clear()
+                await waiter.wait()
         yield
     except LLMError as error:
-        if error.code == "HTTP_429" and not is_long_quota(error):
+        if admitted and error.status == 429 and not is_long_quota(error):
             penalty = max(15, (error.retry_after_ms or 0) / 1000)
             gate.cooldown_until = max(gate.cooldown_until, _clock() + penalty)
         raise
     finally:
-        if held:
-            lock.release()
+        if admitted:
+            gate.active -= 1
+            if not allow_parallel:
+                gate.exclusive = False
+        else:
+            gate.waiters.remove(waiter)
+        gate.wake_head()
 
 
 _CONTENT_BLOCK_RE = re.compile(
@@ -818,14 +872,23 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
         except SiwcError as error:
             if tools and error.code == "SIWC_CAPABILITY_UNSUPPORTED" and "（tools）" in str(error):
                 raise LLMError("ChatGPT 当前模型不支持原生工具调用。", code="TOOLS_UNSUPPORTED", status=400) from None
-            raise _siwc_llm_error(error) from None
+            failure = _siwc_llm_error(error)
+            failure.finish_reason = getattr(error, "finish_reason", None)
+            usage = _object(getattr(error, "usage", None))
+            if usage:
+                prompt_tokens = _stat(usage, "input_tokens")
+                completion_tokens = _stat(usage, "output_tokens")
+                failure.attempt_usage = {
+                    "promptTokens": prompt_tokens, "completionTokens": completion_tokens,
+                    "totalTokens": _stat(usage, "total_tokens", prompt_tokens + completion_tokens),
+                    "cacheHitTokens": _stat(_object(usage.get("input_tokens_details")), "cached_tokens"),
+                    "thoughtsTokens": _stat(_object(usage.get("output_tokens_details")), "reasoning_tokens"),
+                }
+            raise failure from None
         text = response["text"]
         finish = response["finishReason"]
         tool_calls = response.get("toolCalls") or []
         raw_output = response.get("rawOutput") or []
-        if output_was_truncated(finish):
-            raise LLMError("ChatGPT 输出被截断，请缩小任务范围或换模型后继续。",
-                           code="OUTPUT_TRUNCATED", status=502, finish_reason=finish)
         usage = _object(response.get("usage"))
         assistant_msg = {
             "role": "assistant",
@@ -837,13 +900,18 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
                        cache_hit_tokens=_stat(_object(usage.get("input_tokens_details")), "cached_tokens"),
                        tool_calls=tool_calls, assistant_message=assistant_msg, include_turn=include_turn)
         reply["usage"]["thoughtsTokens"] = _stat(_object(usage.get("output_tokens_details")), "reasoning_tokens")
+        if output_was_truncated(finish):
+            error = LLMError("ChatGPT 输出被截断，请缩小任务范围或换模型后继续。",
+                             code="OUTPUT_TRUNCATED", status=502, finish_reason=finish, no_replay=True)
+            error.attempt_usage = reply["usage"] if usage else None
+            raise error
         return reply
     root = creds.base_url.rstrip("/")
     if not root:
         raise LLMError("请先保存供应商的 API 地址。", code="CONFIG_REQUIRED", status=400)
     headers = {}
     label = get_provider_definition(provider)["label"]
-    thinking_field = None
+    sent_thinking = False
     thinking_key = (provider, creds.base_url, creds.model)
     with _state_lock:
         allow_thinking_field = thinking_key not in _UNSUPPORTED_THINKING_KEYS
@@ -874,14 +942,14 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
             label = "DeepSeek"
             if allow_thinking_field:
                 body["thinking"] = {"type": "enabled" if creds.thinking_mode == "enabled" else "disabled"}
-                thinking_field = body, "thinking"
+                sent_thinking = True
         elif transport == "openai":
             effort = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
             if effort is None and is_openai_gemini_model(provider, model) and creds.thinking_mode == "enabled":
                 effort = preferred_enabled_effort(model)
             if effort and allow_thinking_field:
                 body["reasoning_effort"] = effort
-                thinking_field = body, "reasoning_effort"
+                sent_thinking = True
     elif transport == "anthropic":
         label = "Anthropic"
         endpoint = root + ("/messages" if root.endswith("/v1") else "/v1/messages")
@@ -923,7 +991,7 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
             writing_task = system.startswith(("[TASK:CHAPTER_WRITE]", "[TASK:REPAIR]"))
             if thinking and allow_thinking_field and (not writing_task or creds.thinking_mode == "enabled"):
                 generation["thinkingConfig"] = thinking
-                thinking_field = generation, "thinkingConfig"
+                sent_thinking = True
             body["safetySettings"] = _VERTEX_SAFETY_SETTINGS
         else:
             label = "Gemini"
@@ -932,12 +1000,10 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
             headers = {"x-goog-api-key": api_key}
 
     response = await _post(client, endpoint, body, headers)
-    if thinking_field is not None and response.status_code == 400 and _rejects_thinking(response.text):
+    if sent_thinking and response.status_code == 400 and _rejects_thinking(response.text):
         with _state_lock:
             _UNSUPPORTED_THINKING_KEYS.add(thinking_key)
-        fields, field = thinking_field
-        del fields[field]
-        response = await _post(client, endpoint, body, headers)
+        raise LLMError(f"{label} 拒绝思考参数。", code="THINKING_PARAMETER_UNSUPPORTED", status=400)
     if not response.is_success:
         if tools and _rejects_tools(response.status_code, response.text):
             raise LLMError(f"{label} 当前模型或接口不支持原生工具调用。", code="TOOLS_UNSUPPORTED", status=400)
@@ -969,16 +1035,6 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
                     "arguments": _parse_tool_args(raw_args),
                     "rawArguments": raw_str,
                 })
-        if ((_unexpected_tool_call(finish) and (not tools or not tool_calls))
-                or (not tools and raw_tool_calls and not text.strip())):
-            raise LLMError(f"{label} 意外触发了未声明的工具调用（{finish or 'tool_calls'}），正在重试。",
-                           code="UNEXPECTED_TOOL_CALL", status=502, retryable=True, finish_reason=finish)
-        if str(finish or "").lower() == "content_filter" and not text.strip() and not tool_calls:
-            raise LLMError(f"{label} 触发上游内容安全拦截（{finish}），建议微调当前章节章纲敏感词或切换模型后从断点继续。",
-                           code="CONTENT_BLOCKED", status=422, retryable=False, finish_reason=finish)
-        if not text.strip() and not tool_calls and max_tokens >= 500:
-            raise LLMError("OpenAI API returned empty content", code="EMPTY_RESPONSE", status=502,
-                           retryable=True, finish_reason=finish)
         usage = _object(data.get("usage"))
         cache_hit = (_stat(usage, "prompt_cache_hit_tokens")
                      or _stat(_object(usage.get("prompt_tokens_details")), "cached_tokens"))
@@ -997,6 +1053,20 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
         reasoning_tokens = _object(usage.get("completion_tokens_details")).get("reasoning_tokens")
         if type(reasoning_tokens) in (int, float) and math.isfinite(reasoning_tokens) and reasoning_tokens > 0:
             reply["usage"]["thoughtsTokens"] = reasoning_tokens
+        error = None
+        if ((_unexpected_tool_call(finish) and (not tools or not tool_calls))
+                or (not tools and raw_tool_calls and not text.strip())):
+            error = LLMError(f"{label} 意外触发了未声明的工具调用（{finish or 'tool_calls'}），正在重试。",
+                             code="UNEXPECTED_TOOL_CALL", status=502, retryable=True, finish_reason=finish)
+        elif str(finish or "").lower() == "content_filter" and not text.strip() and not tool_calls:
+            error = LLMError(f"{label} 触发上游内容安全拦截（{finish}），建议微调当前章节章纲敏感词或切换模型后从断点继续。",
+                             code="CONTENT_BLOCKED", status=422, finish_reason=finish)
+        elif not text.strip() and not tool_calls and max_tokens >= 500:
+            error = LLMError("OpenAI API returned empty content", code="EMPTY_RESPONSE", status=502,
+                             retryable=True, finish_reason=finish)
+        if error is not None:
+            error.attempt_usage = reply["usage"] if usage else None
+            raise error
         return reply
 
     if transport == "anthropic":
@@ -1049,18 +1119,6 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
                 })
     prompt_block = _object(data.get("promptFeedback")).get("blockReason")
     finish = candidate.get("finishReason")
-    if ((_unexpected_tool_call(finish) and (not tools or not tool_calls))
-            or (not tools and raw_calls and not text.strip())):
-        raise LLMError(f"{label} 意外触发了未声明的工具调用（{finish or 'functionCall'}），正在重试。",
-                       code="UNEXPECTED_TOOL_CALL", status=502, retryable=True, finish_reason=finish)
-    if ((prompt_block or str(finish or "").upper() in {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"})
-            and not text.strip() and not tool_calls):
-        reason = str(prompt_block or finish)
-        raise LLMError(f"{label} 触发上游内容安全拦截（{reason}），建议微调当前章节章纲敏感词或切换模型后从断点继续。",
-                       code="CONTENT_BLOCKED", status=422, retryable=False, finish_reason=reason)
-    if transport == "vertex" and not text.strip() and not tool_calls and finish == "MAX_TOKENS":
-        raise LLMError("Vertex 返回空内容 (finishReason: MAX_TOKENS，思考消耗完输出预算，请调大 maxTokens)",
-                       code="EMPTY_RESPONSE", status=502, retryable=True, finish_reason=finish)
     usage = _object(data.get("usageMetadata"))
     assistant_msg = {
         "role": "assistant",
@@ -1068,14 +1126,33 @@ async def _call_transport(client, transport, creds, system, prompt, temperature,
         "toolCalls": tool_calls,
         "providerState": {"transport": transport, "parts": parts},
     }
-    return _reply(text, finish, usage, "promptTokenCount", "candidatesTokenCount", "totalTokenCount", system, estimate_input,
-                  cache_hit_tokens=_stat(usage, "cachedContentTokenCount"),
-                  thoughts_tokens=_stat(usage, "thoughtsTokenCount") if transport == "vertex" else None,
-                  tool_calls=tool_calls, assistant_message=assistant_msg, include_turn=include_turn)
+    reply = _reply(text, finish, usage, "promptTokenCount", "candidatesTokenCount", "totalTokenCount", system, estimate_input,
+                   cache_hit_tokens=_stat(usage, "cachedContentTokenCount"),
+                   thoughts_tokens=_stat(usage, "thoughtsTokenCount")
+                   if transport == "vertex" or "thoughtsTokenCount" in usage else None,
+                   tool_calls=tool_calls, assistant_message=assistant_msg, include_turn=include_turn)
+    error = None
+    if ((_unexpected_tool_call(finish) and (not tools or not tool_calls))
+            or (not tools and raw_calls and not text.strip())):
+        error = LLMError(f"{label} 意外触发了未声明的工具调用（{finish or 'functionCall'}），正在重试。",
+                         code="UNEXPECTED_TOOL_CALL", status=502, retryable=True, finish_reason=finish)
+    elif ((prompt_block or str(finish or "").upper() in {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"})
+            and not text.strip() and not tool_calls):
+        reason = str(prompt_block or finish)
+        error = LLMError(f"{label} 触发上游内容安全拦截（{reason}），建议微调当前章节章纲敏感词或切换模型后从断点继续。",
+                         code="CONTENT_BLOCKED", status=422, finish_reason=reason)
+    elif transport == "vertex" and not text.strip() and not tool_calls and finish == "MAX_TOKENS":
+        error = LLMError("Vertex 返回空内容 (finishReason: MAX_TOKENS，思考消耗完输出预算，请调大 maxTokens)",
+                         code="EMPTY_RESPONSE", status=502, retryable=True, finish_reason=finish)
+    if error is not None:
+        error.attempt_usage = reply["usage"] if usage else None
+        raise error
+    return reply
 
 
 async def _provider_attempt(client, transport, creds, key, system, prompt, temperature, budget, timeout_ms, parallel, *,
-                            messages=None, tools=None, reasoning_effort=None, cache_key=None, quota_key=None):
+                            messages=None, tools=None, reasoning_effort=None, cache_key=None, quota_key=None,
+                            on_attempt=None):
     claim = None
     try:
         async with asyncio.timeout(timeout_ms / 1000):
@@ -1087,10 +1164,21 @@ async def _provider_attempt(client, transport, creds, key, system, prompt, tempe
                         # Another call may have claimed the probe during pacing.
                         claim, waiter = _enter_circuit(key, claim=True)
                         if waiter is None:
-                            result = await _call_transport(
-                                client, transport, creds, system, prompt, temperature, budget,
-                                messages=messages, tools=tools, reasoning_effort=reasoning_effort, cache_key=cache_key,
-                            )
+                            started = _clock()
+                            usage = None
+                            try:
+                                result = await _call_transport(
+                                    client, transport, creds, system, prompt, temperature, budget,
+                                    messages=messages, tools=tools, reasoning_effort=reasoning_effort, cache_key=cache_key,
+                                )
+                                usage = result.get("usage")
+                            except LLMError as error:
+                                usage = error.attempt_usage
+                                raise
+                            finally:
+                                if on_attempt is not None and usage is not None:
+                                    name = strip_vertex_model_suffix(creds.model) if transport == "vertex" else creds.model
+                                    on_attempt(usage, _elapsed(started), name)
                             break
                 await _wait_for_probe(waiter)
     except TimeoutError as timeout:
@@ -1134,7 +1222,8 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
                    use_saved_connection=False, allow_parallel=False, retry_empty_response=True,
                    apply_output_floor=True, store=None, client: httpx.AsyncClient | None = None,
                    siwc_context=None, siwc_profile=None, messages=None, tools=None,
-                   reasoning_effort=None, cache_key=None, _bypass_quota_blocks=False):
+                   reasoning_effort=None, cache_key=None, _bypass_quota_blocks=False, on_attempt=None,
+                   connection_defaults=None):
     """Call a model, returning the same camelCase response fields as the Node gateway."""
     started = _clock()
     effective_timeout = max(1000, int(timeout_ms or DEFAULT_TIMEOUT_MS))
@@ -1150,12 +1239,16 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
             raise _siwc_llm_error(error) from None
         creds = _Credentials(SIWC, SIWC_RESOURCE, "", model, "disabled", service, service.epoch)
     else:
-        creds = await _resolve_credentials(provider, base_url, api_key, model, thinking_mode, use_saved_connection, store)
+        creds = await _resolve_credentials(provider, base_url, api_key, model, thinking_mode, use_saved_connection, store,
+                                           connection_defaults=connection_defaults)
     if creds.provider == "mock":
         result = await call_mock_llm(system=system, prompt=prompt, timeout_ms=effective_timeout,
                                      test_scenario=test_scenario)
-        return {**result, "durationMs": _elapsed(started), "cacheHitTokens": 0,
-                "usage": {**result["usage"], "cacheHitTokens": 0}}
+        usage = {**result["usage"], "cacheHitTokens": 0}
+        duration = _elapsed(started)
+        if on_attempt is not None:
+            on_attempt(usage, duration, creds.model)
+        return {**result, "model": creds.model, "durationMs": duration, "cacheHitTokens": 0, "usage": usage}
     definition = get_provider_definition(creds.provider)
     if definition is None:
         raise LLMError(f"Unsupported LLM provider: {provider}", code="UNSUPPORTED_PROVIDER", status=400)
@@ -1186,6 +1279,7 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
     truncation = None
     tried = set()
     fallbacks = 0
+    thinking_fallback = False
     attempt = 1
     endpoint_key = _circuit_key(creds)
     key = endpoint_key if os.environ.get("NOVEL_FORGE_PROVIDER_CIRCUIT") != "0" else None
@@ -1196,8 +1290,6 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
         ).hexdigest()
         quota_key = endpoint_key, creds.model, identity
 
-    _check_quota_block(quota_key)
-    _check_circuit(key)
     async with _http_client(client, creds, transport) as active_client:
         while attempt <= attempts:
             try:
@@ -1208,7 +1300,7 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
                     active_client, transport, creds, key, system, prompt,
                     temperature, budget, effective_timeout, allow_parallel,
                     messages=messages, tools=tools, reasoning_effort=reasoning_effort, cache_key=cache_key,
-                    quota_key=quota_key,
+                    quota_key=quota_key, on_attempt=on_attempt,
                 )
                 finish = result.get("finishReason")
                 if guard and output_was_truncated(finish):
@@ -1216,9 +1308,15 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
                 if guard and not result["text"].strip() and not result.get("toolCalls"):
                     raise LLMError("模型未返回可见内容。", code="EMPTY_RESPONSE", status=502,
                                    retryable=True, finish_reason=finish)
-                return {**result, "durationMs": _elapsed(started)}
+                requested_model = strip_vertex_model_suffix(creds.model) if transport == "vertex" else creds.model
+                return {**result, "model": requested_model, "durationMs": _elapsed(started)}
             except LLMError as error:
                 error.provider, error.model = creds.provider, creds.model
+                if error.status == 429 or is_long_quota(error):
+                    error.connection_metadata = _connection_metadata(creds, siwc_profile)
+                if error.code == "THINKING_PARAMETER_UNSUPPORTED" and not thinking_fallback:
+                    thinking_fallback = True
+                    continue
                 if is_long_quota(error):
                     _remember_quota_block(quota_key, error)
                     raise
@@ -1251,7 +1349,8 @@ async def call_llm(*, provider="mock", base_url="", api_key="", model="", thinki
                 if _rejects_output_limit(error):
                     rejected_at = min(rejected_at, budget)
                     next_budget = next_output_budget(truncation.request_max_tokens, rejected_at) if truncation else budget // 2
-                    if fallbacks < 2 and budget >= 2048 and next_budget is not None and next_budget not in tried:
+                    bounded_patch = stage in {"STYLE_PATCH", "FACT_PATCH", "SEAM_PATCH", "OUTLINE_PATCH", "RETITLE"}
+                    if not bounded_patch and fallbacks < 2 and budget >= 2048 and next_budget is not None and next_budget not in tried:
                         budget = next_budget
                         fallbacks += 1
                         continue

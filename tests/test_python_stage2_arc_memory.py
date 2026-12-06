@@ -19,6 +19,7 @@ from novel_forge.storage import Store, volume_source_hash
 
 REPEATED_SKELETON = ["investigation", "confrontation"]
 OLD_THEMES = ["长绒棉保暖内衣", "跪坐改高脚椅"]
+HANDOFF_ACCEPTED = {"1-2": {"available": True, "causal": True}, "2-3": {"available": True, "causal": True}}
 QUOTE = "掌柜提起木箱，露出背面的封印。"
 TOKEN_LIMIT = 16_384 - 1024
 
@@ -405,6 +406,416 @@ class Stage2PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["canonicalFacts"]["volumeSummaries"][0]["endChapter"], 10)
         self.assertTrue(any(row["level"] == "warn" and "重试后保留" in row["message"] for row in saved["logs"]))
 
+    async def test_outline_patch_replaces_only_conflicted_chapter_then_saves_once(self):
+        job_id = self.book(6)
+        job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+        raw = candidate(1, 6)
+        raw["chapters"][1]["keyEvents"] = ["焚毁伪造账本"]
+        replacement = {**raw["chapters"][1], "keyEvents": ["发现船工的信笺"]}
+        horizon = {"themes": [{"range": "旧卷1-4", "tags": ["烧毁伪造账本"]}]}
+        args = {"provider": "mock", "model": "main", "lightModel": "aux", "fastModel": "quick"}
+        with (patch("novel_forge.pipeline.horizon_memory", return_value=horizon),
+              patch.object(self.runtime, "_llm", side_effect=[
+                  {"text": json.dumps(raw)}, {"text": json.dumps({"chapters": [replacement]})},
+                  {"text": json.dumps(HANDOFF_ACCEPTED)},
+              ]) as ask, patch.object(self.store, "save_arc_plan", wraps=self.store.save_arc_plan) as save):
+            outlines = {}
+            await self.runtime._plan_arc(job, [], outlines, 1, args, args)
+        save.assert_called_once()
+        self.assertEqual([call.args[1] for call in ask.await_args_list],
+                         ["chapter_outlines", "outline_patch", "outline_handoff_verify"])
+        self.assertEqual(ask.await_args_list[1].args[2]["model"], "quick")
+        self.assertEqual(ask.await_args_list[2].args[2]["model"], "aux")
+        self.assertEqual(outlines[2], replacement)
+        self.assertEqual(outlines[1], raw["chapters"][0])
+
+    async def test_incompatible_or_unconfirmed_handoff_retries_full_outline_before_saving(self):
+        raw = candidate(1, 6)
+        raw["chapters"][1].update(goal="取出唯一解药", hook="将唯一解药交到药师手里", keyEvents=["焚毁伪造账本"])
+        raw["chapters"][2].update(goal="服用药师刚接过的唯一解药", summary="从药师手中取过解药饮下")
+        replacement = {**raw["chapters"][1], "keyEvents": ["发现船工的信笺"]}
+        destructive = {**replacement, "hook": "唯一解药彻底化为灰烬"}
+        pronoun = {**replacement, "hook": "药师接过唯一解药。它随即化为灰烬。"}
+        cross_field = {**replacement, "summary": "药师接过唯一解药", "hook": "最终损毁。"}
+        missing = {**replacement, "goal": "取出一封信笺", "hook": "将信笺交到药师手里"}
+        retry = candidate(1, 6)
+        horizon = {"themes": [{"range": "旧卷1-4", "tags": ["烧毁伪造账本"]}]}
+        config = {"provider": "mock", "model": "main", "lightModel": "reader", "fastModel": "quick"}
+        for patch_row, verdict in (
+            (destructive, None),
+            (pronoun, None),
+            (cross_field, None),
+            ({**replacement, "hook": "药师接过唯一解药。它已经化为灰烬。"}, None),
+            ({**replacement, "hook": "药师接过唯一解药。它在火中彻底化为灰烬。"}, None),
+            ({**replacement, "hook": "药师接过唯一解药。最终已经化为灰烬。"}, None),
+            ({**replacement, "hook": "唯一解药早已被彻底烧成灰烬。"}, None),
+            (missing, None),
+            (replacement, {**HANDOFF_ACCEPTED, "2-3": {"available": False, "causal": True}}),
+            (replacement, {**HANDOFF_ACCEPTED, "2-3": {"available": True, "causal": False}}),
+            (replacement, {"1-2": HANDOFF_ACCEPTED["1-2"]}),
+            (replacement, {"1-2": True, "2-3": True}),
+        ):
+            job_id = self.book(6)
+            job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+            outlines = {}
+            async def respond(_, stage, config, request, *args, **kwargs):
+                if stage == "outline_patch":
+                    self.assertIn("解药", json.loads(request["prompt"])["frozenHandoffs"]["2-3"]["required"])
+                    result = {"chapters": [patch_row]}
+                elif stage == "outline_handoff_verify":
+                    # The mock unconditionally accepts the destructive patch if called.
+                    result = HANDOFF_ACCEPTED if verdict is None else verdict
+                else:
+                    result = retry if "复用已解决主题" in request["prompt"] else raw
+                return {"text": json.dumps(result)}
+
+            with (self.subTest(hook=patch_row["hook"], verdict=verdict),
+                  patch("novel_forge.pipeline.horizon_memory", return_value=horizon),
+                  patch.object(self.runtime, "_llm", side_effect=respond) as ask,
+                  patch.object(self.store, "save_arc_plan", wraps=self.store.save_arc_plan) as save):
+                await self.runtime._plan_arc(job, [], outlines, 1, config, config)
+            save.assert_called_once()
+            stages = [call.args[1] for call in ask.await_args_list]
+            self.assertEqual(stages, ["chapter_outlines", "outline_patch",
+                                     *(["outline_handoff_verify"] if verdict is not None else []), "chapter_outlines"])
+            self.assertEqual(outlines[2], retry["chapters"][1])
+            saved = self.store.get_job_record(job_id)
+            self.assertEqual(len(saved["arcPlans"]), 1)
+            self.assertEqual(saved["outlines"], retry["chapters"])
+
+    async def test_full_retry_still_checks_handoffs_before_saving(self):
+        for initial_collision, hook in (
+            (False, "唯一解药彻底化为灰烬"),
+            (True, "唯一解药已经化为灰烬"),
+            (True, "唯一解药早已被彻底烧成灰烬"),
+            (True, "唯一解药早已被药师烧成灰烬"),
+            (True, "唯一解药整瓶化为灰烬"),
+            (True, "唯一解药在火中渐渐化为灰烬"),
+            (True, "药师接过唯一解药。它在火中化为灰烬。"),
+            (True, "药师接过唯一解药。随即化为灰烬。"),
+        ):
+            with self.subTest(initial_collision=initial_collision, hook=hook):
+                job_id = self.book(6)
+                job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+                raw = candidate(1, 6)
+                raw["chapters"][1].update(goal="取出唯一解药", hook=hook)
+                raw["chapters"][2].update(goal="服用药师刚接过的唯一解药")
+                initial = candidate(1, 6)
+                initial["chapters"][1].update(goal="取出唯一解药", keyEvents=["焚毁伪造账本"],
+                                              hook="将唯一解药交到药师手里")
+                initial["chapters"][2] = raw["chapters"][2]
+                horizon = {"themes": [{"range": "旧卷1-4", "tags": ["烧毁伪造账本"]}]}
+                config = {"provider": "mock", "model": "main", "lightModel": "reader", "fastModel": "quick"}
+                replies = [initial, {"chapters": []}, raw] if initial_collision else [raw, raw]
+                with (patch("novel_forge.pipeline.horizon_memory", return_value=horizon),
+                      patch.object(self.runtime, "_llm", side_effect=[{"text": json.dumps(row)} for row in replies]) as ask,
+                      patch.object(self.store, "save_arc_plan", wraps=self.store.save_arc_plan) as save):
+                    with self.assertRaises(LLMError) as caught:
+                        await self.runtime._plan_arc(job, [], {}, 1, config, config)
+                self.assertEqual(caught.exception.code, "OUTLINE_PARSE_FAILED")
+                self.assertIn("仍需要交接使用", str(caught.exception))
+                self.assertEqual([call.args[1] for call in ask.await_args_list],
+                                 ["chapter_outlines", *(["outline_patch"] if initial_collision else []), "chapter_outlines"])
+                save.assert_not_called()
+                saved = self.store.get_job_record(job_id)
+                self.assertEqual(saved.get("arcPlans") or [], [])
+                self.assertEqual(saved["outlines"], [])
+
+    async def test_handoff_preserves_negation_and_explicit_subjects(self):
+        for hook in (
+            "唯一解药并未在火中化为灰烬。",
+            "药师接过唯一解药。它没有很快化为灰烬。",
+            "药师接过唯一解药，拒绝当众焚毁唯一解药。",
+            "药师接过唯一解药。证人在火中身亡。",
+            "唯一解药交给药师后证人当场失踪。",
+            "唯一解药的木盒在火中化为灰烬。",
+            "药师接过唯一解药。随后烧毁账本。",
+            "药师接过唯一解药。由证人保管的账本在火中化为灰烬。",
+        ):
+            with self.subTest(hook=hook):
+                job_id = self.book(6)
+                job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+                raw = candidate(1, 6)
+                raw["chapters"][1].update(hook=hook)
+                raw["chapters"][2].update(goal="服用药师刚接过的唯一解药")
+                config = {"provider": "mock"}
+                with patch.object(self.runtime, "_llm", return_value={"text": json.dumps(raw)}) as ask:
+                    await self.runtime._plan_arc(job, [], {}, 1, config, config)
+                ask.assert_awaited_once()
+                self.assertEqual(self.store.get_job_record(job_id)["outlines"], raw["chapters"])
+
+    async def test_handoff_scope_and_subjects_on_both_saving_paths(self):
+        initial = candidate(1, 6)
+        initial["chapters"][1].update(goal="取出唯一解药", hook="将唯一解药交到药师手里", keyEvents=["焚毁伪造账本"])
+        initial["chapters"][2].update(goal="服用药师刚接过的唯一解药")
+        clean = candidate(1, 6)
+        horizon = {"themes": [{"range": "旧卷1-4", "tags": ["烧毁伪造账本"]}]}
+        config = {"provider": "mock", "model": "main", "lightModel": "reader", "fastModel": "quick"}
+        for hook, blocked in (
+            ("药师接过唯一解药。它不知何时已经化为灰烬。", True),
+            ("药师毫不犹豫地焚毁唯一解药", True),
+            ("唯一解药在不知不觉中化为灰烬", True),
+            ("药师接过唯一解药。不知何时竟已化为灰烬。", True),
+            ("药师不愿却不得不当众焚毁唯一解药", True),
+            ("药师不能不当众焚毁唯一解药", True),
+            ("药师接过唯一解药。木盒随即化为灰烬。", False),
+            ("药师接过唯一解药。它的木盒随即化为灰烬。", False),
+            ("药师接过唯一解药。随后箱子被彻底烧成灰烬。", False),
+            ("药师接过唯一解药。信纸化为灰烬。", False),
+            ("药师接过唯一解药。它没有化为灰烬。", False),
+            ("药师接过唯一解药。它未遭烧毁。", False),
+            ("药师接过唯一解药。他将其焚毁了个干净。", True),
+            ("药师接过唯一解药。他将其焚毁了以免落入敌手。", True),
+            ("药师接过唯一解药。他随即将其焚毁。", True),
+            ("药师接过唯一解药。他随即将其交给病人。", False),
+            ("药师接过唯一解药。他把它烧成灰烬。", True),
+            ("药师接过唯一解药。他将此物焚毁。", True),
+            ("药师把唯一解药当众焚毁。", True),
+            ("药师把唯一解药的木盒当众焚毁。", False),
+            ("药师接过唯一解药。他把它的木盒烧毁。", False),
+            ("唯一解药即将彻底化为灰烬。", True),
+            ("药师烧毁了唯一解药。", True),
+            ("药师烧毁了唯一解药的木盒。", False),
+            ("药师在焚毁唯一解药的同时封住了退路", True),
+            ("药师焚毁唯一解药的全过程被拍了下来", True),
+            ("药师焚毁唯一解药的木盒", False),
+            ("药师焚毁了唯一解药的现场照片。", False),
+            ("药师焚毁了唯一解药的全过程录像。", False),
+            ("药师焚毁了唯一解药的木盒。", False),
+            ("药师接过唯一解药。他将其收好后焚毁了木盒。", False),
+            ("药师接过唯一解药。他将其收好后焚毁木盒。", False),
+            ("药师接过唯一解药。他将其收好焚毁木盒。", False),
+            ("药师接过唯一解药。他将其揣入怀中焚毁了木盒。", False),
+            ("药师接过唯一解药。他随即将其焚毁了随后离开。", True),
+            ("险些跌倒的药师亲手焚毁了唯一解药", True),
+            ("药师险些焚毁了唯一解药", False),
+            ("药师不愿在病人的面前焚毁了唯一解药。", False),
+            ("药师不曾在后院焚毁唯一解药。", False),
+            ("药师在后院焚毁唯一解药。", True),
+            ("药师绝不焚毁唯一解药。", False),
+            ("药师没在码头焚毁唯一解药。", False),
+        ):
+            batch = candidate(1, 6)
+            batch["chapters"][1].update(goal="取出唯一解药", hook=hook)
+            batch["chapters"][2] = initial["chapters"][2]
+            for local_patch in (True, False):
+                with self.subTest(hook=hook, local_patch=local_patch):
+                    job_id = self.book(6)
+                    job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+                    replies = [initial]
+                    stages = ["chapter_outlines", "outline_patch"]
+                    if local_patch:
+                        replies.append({"chapters": [batch["chapters"][1]]})
+                        replies.append(clean if blocked else HANDOFF_ACCEPTED)
+                        stages.append("chapter_outlines" if blocked else "outline_handoff_verify")
+                    else:
+                        replies.extend([{"chapters": []}, batch])
+                        stages.append("chapter_outlines")
+                    with (patch("novel_forge.pipeline.horizon_memory", return_value=horizon),
+                          patch.object(self.runtime, "_llm", side_effect=[{"text": json.dumps(row)} for row in replies]) as ask):
+                        if blocked and not local_patch:
+                            with self.assertRaises(LLMError) as caught:
+                                await self.runtime._plan_arc(job, [], {}, 1, config, config)
+                            self.assertEqual(caught.exception.code, "OUTLINE_PARSE_FAILED")
+                            self.assertIn("仍需要交接使用", str(caught.exception))
+                        else:
+                            await self.runtime._plan_arc(job, [], {}, 1, config, config)
+                    self.assertEqual([call.args[1] for call in ask.await_args_list], stages)
+                    saved = self.store.get_job_record(job_id)
+                    self.assertEqual(len(saved.get("arcPlans") or []), int(not blocked or local_patch))
+                    expected = (clean["chapters"] if local_patch else []) if blocked else batch["chapters"]
+                    self.assertEqual(saved["outlines"], expected)
+
+    async def test_single_model_uses_full_retry_when_handoff_requires_review(self):
+        job_id = self.book(6)
+        job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+        raw = candidate(1, 6)
+        raw["chapters"][1].update(hook="将唯一解药交到药师手里", keyEvents=["焚毁伪造账本"])
+        raw["chapters"][2].update(goal="服用药师刚接过的唯一解药")
+        retry = candidate(1, 6)
+        retry["chapters"][1].update(hook="唯一解药彻底化为灰烬")
+        retry["chapters"][2].update(goal="药师另寻备用解药")
+        horizon = {"themes": [{"range": "旧卷1-4", "tags": ["烧毁伪造账本"]}]}
+        config = {"provider": "mock", "model": "quick", "fastModel": "quick"}
+        with (patch("novel_forge.pipeline.horizon_memory", return_value=horizon),
+              patch.object(self.runtime, "_llm", side_effect=[{"text": json.dumps(row)} for row in (raw, retry)]) as ask):
+            await self.runtime._plan_arc(job, [], {}, 1, config, config)
+        self.assertEqual([call.args[1] for call in ask.await_args_list], ["chapter_outlines", "chapter_outlines"])
+        self.assertEqual(len(self.store.get_job_record(job_id)["arcPlans"]), 1)
+
+    async def test_rolling_plan_blocks_completed_replay_but_allows_unperformed_actions(self):
+        horizon = {"themes": [{"range": "旧卷1-4", "tags": ["烧毁伪造账本"]}]}
+        config = {"provider": "mock", "model": "quick"}
+        for phrase, blocked in (
+            ("药师不愿焚毁伪造账本", False),
+            ("药师不愿当众焚毁伪造账本", False),
+            ("药师不愿草率焚毁伪造账本", False),
+            ("药师不愿随后焚毁伪造账本", False),
+            ("药师没有打算焚毁伪造账本", False),
+            ("药师无意焚毁伪造账本", False),
+            ("药师无意在码头焚毁伪造账本", False),
+            ("药师不愿草率处理却最终还是焚毁伪造账本", True),
+            ("药师不愿却不得不当众焚毁伪造账本", True),
+            ("药师不能不当众焚毁伪造账本", True),
+            ("药师毫不犹豫地焚毁伪造账本", True),
+            ("药师不慌不忙地焚毁伪造账本", True),
+            ("药师不知何时已经焚毁伪造账本", True),
+            ("药师未再焚毁伪造账本", False),
+            ("药师没去焚毁伪造账本", False),
+            ("药师不曾当众焚毁伪造账本", False),
+            ("药师没在码头焚毁伪造账本", False),
+            ("药师险些焚毁伪造账本", False),
+            ("药师差点焚毁伪造账本", False),
+            ("药师差点儿焚毁伪造账本", False),
+            ("药师毫不犹豫地焚毁了伪造账本", True),
+            ("药师焚毁后门的图纸", False),
+            ("药师焚毁伪造账本鉴定报告", False),
+            ("药师焚毁伪造账本的副本", False),
+            ("药师焚毁伪造账本后人群散去", True),
+            ("药师焚毁伪造账本后离开码头", True),
+            ("药师焚毁伪造账本后才离开码头", True),
+            ("药师焚毁伪造账本后走出码头", True),
+            ("药师焚毁伪造账本后悄然离去", True),
+            ("药师焚毁伪造账本后退回船舱", True),
+            ("药师焚毁伪造账本后悔恨不已", True),
+            ("药师焚毁伪造账本后怕得发抖", True),
+            ("药师焚毁伪造账本后门外传来脚步声", True),
+            ("药师焚毁伪造账本并折回仓库", True),
+            ("药师焚毁伪造账本背后的登记表", False),
+        ):
+            with self.subTest(phrase=phrase):
+                job_id = self.book(6)
+                job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+                raw = candidate(1, 6)
+                raw["chapters"][1]["keyEvents"] = [phrase]
+
+                async def respond(_job_id, stage, *_args, **_kwargs):
+                    return {"text": json.dumps({"chapters": [raw["chapters"][1]]} if stage == "outline_patch" else raw)}
+
+                with (patch("novel_forge.pipeline.horizon_memory", return_value=horizon),
+                      patch.object(self.runtime, "_llm", side_effect=respond)):
+                    if blocked:
+                        with self.assertRaises(LLMError) as caught:
+                            await self.runtime._plan_arc(job, [], {}, 1, config, config)
+                        self.assertEqual(caught.exception.code, "OUTLINE_PARSE_FAILED")
+                        self.assertIn("复用已解决主题", str(caught.exception))
+                    else:
+                        await self.runtime._plan_arc(job, [], {}, 1, config, config)
+                saved = self.store.get_job_record(job_id)
+                self.assertEqual(len(saved.get("arcPlans") or []), 0 if blocked else 1)
+                self.assertEqual(saved["outlines"], [] if blocked else raw["chapters"])
+
+    async def test_rolling_plan_distinguishes_location_modifiers_and_subsequent_clauses(self):
+        horizon = {"themes": [{"range": "旧卷1-4", "tags": ["烧毁伪造账本"]}]}
+        config = {"provider": "mock"}
+        for goal, blocked in (
+            ("药师不愿在病人的面前焚毁伪造账本", False),
+            ("药师不曾在后院焚毁伪造账本", False),
+            ("药师在后院焚毁伪造账本", True),
+            ("药师焚毁伪造账本后人们纷纷离场", True),
+            ("药师焚毁伪造账本后人群散去", True),
+            ("药师焚毁伪造账本后人们终于安心了", True),
+        ):
+            with self.subTest(goal=goal):
+                job_id = self.book(6)
+                job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+                raw = candidate(1, 6)
+                raw["chapters"][1]["goal"] = goal
+                with (patch("novel_forge.pipeline.horizon_memory", return_value=horizon),
+                      patch.object(self.runtime, "_llm", return_value={"text": json.dumps(raw)}) as ask):
+                    if blocked:
+                        with self.assertRaises(LLMError) as caught:
+                            await self.runtime._plan_arc(job, [], {}, 1, config, config)
+                        self.assertEqual(caught.exception.code, "OUTLINE_PARSE_FAILED")
+                        self.assertIn("复用已解决主题", str(caught.exception))
+                    else:
+                        await self.runtime._plan_arc(job, [], {}, 1, config, config)
+                self.assertEqual([call.args[1] for call in ask.await_args_list], ["chapter_outlines"] * (2 if blocked else 1))
+                saved = self.store.get_job_record(job_id)
+                self.assertEqual(len(saved.get("arcPlans") or []), 0 if blocked else 1)
+                self.assertEqual(saved["outlines"], [] if blocked else raw["chapters"])
+
+    async def test_theme_scope_and_descendant_boundaries_on_both_saving_paths(self):
+        initial = candidate(1, 6)
+        initial["chapters"][1]["keyEvents"] = ["焚毁伪造账本"]
+        clean = candidate(1, 6)
+        horizon = {"themes": [{"range": "旧卷1-4", "tags": ["烧毁伪造账本", "击败魔王"]}]}
+        config = {"provider": "mock", "model": "main", "lightModel": "reader", "fastModel": "quick"}
+        for event, blocked in (
+            ("险些跌倒的药师亲手焚毁了伪造账本", True),
+            ("差点落水的药师焚毁了伪造账本", True),
+            ("药师不曾离开码头便焚毁了伪造账本", True),
+            ("药师险些跌倒后亲手焚毁了伪造账本", True),
+            ("药师险些焚毁了伪造账本", False),
+            ("药师不曾当众焚毁伪造账本", False),
+            ("药师没在码头焚毁伪造账本", False),
+            ("药师不愿当众焚毁伪造账本", False),
+            ("王子击败魔王后人中的长子", False),
+            ("王子击败魔王后人", False),
+            ("王子击败魔王后人的长子", False),
+            ("王子击败魔王后人群散去", True),
+            ("药师焚毁伪造账本后人群散去", True),
+        ):
+            batch = candidate(1, 6)
+            batch["chapters"][1]["keyEvents"] = [event]
+            replacement = {"chapters": [batch["chapters"][1]]}
+            for local_patch in (True, False):
+                with self.subTest(event=event, local_patch=local_patch):
+                    job_id = self.book(6)
+                    job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+                    if local_patch:
+                        replies = [initial, replacement, clean if blocked else HANDOFF_ACCEPTED]
+                    else:
+                        replies = [initial, {"chapters": []}, batch]
+                    stages = ["chapter_outlines", "outline_patch",
+                              "outline_handoff_verify" if local_patch and not blocked else "chapter_outlines"]
+                    with (patch("novel_forge.pipeline.horizon_memory", return_value=horizon),
+                          patch.object(self.runtime, "_llm", side_effect=[{"text": json.dumps(row)} for row in replies]) as ask):
+                        if blocked and not local_patch:
+                            with self.assertRaises(LLMError) as caught:
+                                await self.runtime._plan_arc(job, [], {}, 1, config, config)
+                            self.assertEqual(caught.exception.code, "OUTLINE_PARSE_FAILED")
+                            self.assertIn("复用已解决主题", str(caught.exception))
+                        else:
+                            await self.runtime._plan_arc(job, [], {}, 1, config, config)
+                    self.assertEqual([call.args[1] for call in ask.await_args_list], stages)
+                    saved = self.store.get_job_record(job_id)
+                    self.assertEqual(len(saved.get("arcPlans") or []), int(local_patch or not blocked))
+                    expected = (clean["chapters"] if local_patch else []) if blocked else batch["chapters"]
+                    self.assertEqual(saved["outlines"], expected)
+
+    async def test_legacy_only_chapter_never_joins_strong_replacement_targets(self):
+        job_id = self.book(6)
+        job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+        raw = candidate(1, 6)
+        raw["chapters"][1]["keyEvents"] = ["焚毁伪造账本"]
+        raw["chapters"][2]["keyEvents"] = ["重新核验保暖内衣"]
+        replacement = {**raw["chapters"][1], "keyEvents": ["发现船工的信笺"]}
+        horizon = {"themes": [{"range": "1-4", "tags": ["烧毁伪造账本"]}, {"range": "5-8", "tags": ["保暖内衣"]}]}
+        config = {"provider": "mock", "model": "main", "lightModel": "reader", "fastModel": "quick"}
+        replies = [{"text": json.dumps(item)} for item in (raw, {"chapters": [replacement]}, HANDOFF_ACCEPTED)]
+        with (patch("novel_forge.pipeline.horizon_memory", return_value=horizon),
+              patch.object(self.runtime, "_llm", side_effect=replies) as ask):
+            outlines = {}
+            await self.runtime._plan_arc(job, [], outlines, 1, config, config)
+        self.assertEqual(json.loads(ask.await_args_list[1].args[3]["prompt"])["replace"], [2])
+        self.assertEqual(outlines[3], raw["chapters"][2])
+
+    async def test_unit_level_replay_retries_full_outline_without_local_patch(self):
+        job_id = self.book(6)
+        job = self.store.update_job(job_id, {"bookPlan": {"title": "港口调查"}})
+        retry = candidate(1, 6)
+        raw = {**retry, "arcTitle": "再次焚毁伪造账本"}
+        horizon = {"themes": [{"range": "旧卷1-4", "tags": ["烧毁伪造账本"]}]}
+        self.assertIn("单元复用", find_theme_collisions(raw, horizon["themes"])[0])
+        with (patch("novel_forge.pipeline.horizon_memory", return_value=horizon),
+              patch.object(self.runtime, "_llm", side_effect=[{"text": json.dumps(raw)},
+                                                               {"text": json.dumps(retry)}]) as ask,
+              patch.object(self.store, "save_arc_plan", wraps=self.store.save_arc_plan) as save):
+            await self.runtime._plan_arc(job, [], {}, 1, {"provider": "mock"}, {"provider": "mock"})
+        self.assertEqual([call.args[1] for call in ask.await_args_list], ["chapter_outlines", "chapter_outlines"])
+        save.assert_called_once()
+
     async def test_volume_catchup_skips_gaps_and_replaces_stale_hashes(self):
         job_id = self.book(30)
         config = {"provider": "mock"}
@@ -446,3 +857,82 @@ class Stage2PipelineTests(unittest.IsolatedAsyncioTestCase):
         planned = json.loads(reply["text"])
         self.assertIn(len(planned["chapters"]), [3, 4, 6])
         self.assertEqual(planned["skeleton"], normalize_skeleton(planned["skeleton"]))
+
+
+
+class ThemeEvidenceTests(unittest.TestCase):
+    def test_object_head_and_punctuation_scoped_outcome_checks(self):
+        themes = [{"range": "1-4", "tags": ["烧毁伪造账本"]}]
+        for event, hard_collision in (
+            ("焚毁伪造账本鉴定报告", False),
+            ("焚毁伪造账本核验记录", False),
+            ("再次焚毁伪造账本，随后处理善后", True),
+            ("避免再次焚毁伪造账本，随后处理善后", False),
+            ("药师拒绝焚毁伪造账本", False),
+            ("药师不愿焚毁伪造账本", False),
+            ("药师没有打算焚毁伪造账本", False),
+            ("药师无意焚毁伪造账本", False),
+            ("药师无意把伪造账本焚毁", False),
+            ("药师计划焚毁伪造账本", False),
+            ("药师焚毁伪造账本后离开码头", True),
+            ("药师焚毁伪造账本之后离开码头", True),
+            ("药师焚毁伪造账本并离开码头", True),
+            ("药师焚毁伪造账本前先离开码头", False),
+            ("药师尚未焚毁伪造账本", False),
+            ("药师尚未把伪造账本焚毁", False),
+            ("药师阻止他焚毁伪造账本", False),
+            ("保管员未能阻止他焚毁伪造账本", True),
+            ("药师并未焚毁伪造账本再核验真伪", False),
+            ("药师先核验真伪再焚毁伪造账本", True),
+            ("药师没有核验真伪再焚毁伪造账本", True),
+            ("再次焚毁伪造账本以销毁证据", True),
+            ("核验真伪以便焚毁伪造账本", False),
+        ):
+            with self.subTest(event=event):
+                arc = {"chapters": [{"chapterNumber": 5, "keyEvents": [event]}]}
+                self.assertEqual(bool(find_theme_collisions(arc, themes)), hard_collision)
+        themes = [{"range": "1-4", "tags": ["烧毁青炉工厂的旧账本"]}]
+        arc = {"chapters": [{"chapterNumber": 5, "keyEvents": ["焚毁长桥工厂的旧账本"]}]}
+        self.assertEqual(find_theme_collisions(arc, themes, entities=["青炉工厂", "长桥工厂"]), [])
+
+    def test_object_start_keeps_nouns_beginning_with_hou(self):
+        for obj in ("后门的图纸", "后院的木棚", "后路的路标", "后台的幕布"):
+            with self.subTest(obj=obj):
+                arc = {"chapters": [{"chapterNumber": 5, "keyEvents": [f"焚毁了{obj}"]}]}
+                self.assertTrue(find_theme_collisions(arc, [{"range": "1-4", "tags": [f"烧毁{obj}"]}]))
+
+    def test_reversal_adverbs_can_be_part_of_an_object(self):
+        for obj in ("最终审查报告", "被迫签署的协议"):
+            with self.subTest(obj=obj):
+                arc = {"chapters": [{"chapterNumber": 5, "keyEvents": [f"焚毁{obj}"]}]}
+                self.assertTrue(find_theme_collisions(arc, [{"range": "1-4", "tags": [f"烧毁{obj}"]}]))
+
+    def test_legacy_evidence_uses_full_fields_and_generic_words_are_not_masked(self):
+        from novel_forge.arc_planning import arc_entity_names
+
+        row = {"arcTitle": "港口的故事", "usedBeats": [{"text": "公开码头名册"}, {"text": "焚毁伪造账本"}],
+               "turningPoints": [{"text": "移交长桥控制权"}], "mainline": "灯光照过长街" * 12 + "，收购沿河盐铺"}
+        memory = horizon_memory({"arcSummaries": [{**row, "arc": 1, "startChapter": 1, "endChapter": 4}]}, [], 5)
+        self.assertEqual(memory["themes"][0]["tags"], derive_arc_themes(row))
+        self.assertEqual(memory["themeEvidence"][0]["tags"],
+                         [row["arcTitle"], *(beat["text"] for beat in row["usedBeats"]),
+                          row["turningPoints"][0]["text"], row["mainline"]])
+        names = arc_entity_names({"worldview": {"organizations": ["公司", "商会", "组织", "部门", "协会", "集团",
+                                                                 "焚毁", "长桥商会"]}}, {})
+        self.assertEqual(names, ["长桥商会"])
+        arc = {"chapters": [{"chapterNumber": 5, "keyEvents": ["买下沿河盐铺"]}]}
+        self.assertTrue(find_theme_collisions(arc, memory["themeEvidence"]))
+    def test_longest_entities_do_not_mask_actions_and_late_consequences_do_not_replay(self):
+        from novel_forge.arc_planning import arc_entity_names, theme_collision_evidence
+
+        plan = {"title": "青炉旧事", "mainCharacters": [{"name": "乔青", "aliases": ["长桥乔青"]}],
+                "worldview": {"organizations": ["长桥青炉工厂", "青炉工厂"]}}
+        entities = arc_entity_names(plan, {})
+        themes = [{"range": "1-4", "tags": ["长桥乔青在长桥青炉工厂销毁伪造账本", "青炉工厂"]}]
+        arc = {"arcTitle": "长桥青炉工厂的清晨", "chapters": [
+            {"chapterNumber": 5, "summary": "长桥乔青把旧料送去长桥青炉工厂。"},
+            {"chapterNumber": 6, "keyEvents": ["吸取烧毁伪造账本的教训", "在长桥青炉工厂公开伪造账本"]},
+            {"chapterNumber": 7, "keyEvents": ["长桥乔青焚毁伪造账本"], "summary": "乔青烧毁伪造账本。"},
+        ]}
+        hit, = theme_collision_evidence(arc, themes, entities=entities)
+        self.assertEqual((hit["chapterNumber"], hit["action"], hit["sourceRange"]), (7, "destroy", "1-4"))

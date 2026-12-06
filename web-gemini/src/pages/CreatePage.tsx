@@ -134,6 +134,7 @@ export default function CreatePage() {
   const { catalog, loading: catalogLoading, refreshing: catalogRefreshing, catalogStale, error: catalogError, refresh: refreshCatalog } = useModelCatalog()
   const [modelChoice, setModelChoice] = useState<ModelChoice | null>(loadModelChoice)
   const [lightChoice, setLightChoice] = useSessionState<ModelChoice | null>('nf_create_light_choice', null)
+  const [fastChoice, setFastChoice] = useSessionState<ModelChoice | null>('nf_create_fast_choice', null)
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto')
   const [stageThinking, setStageThinking] = useState<StageThinkingMap>({})
   const [budgetProfileOverride, setBudgetProfileOverride] = useState<BudgetProfile | null>(null)
@@ -163,7 +164,16 @@ export default function CreatePage() {
   const lightInCatalog = Boolean(hasExplicitLight && !lightProviderMismatch && available.includes(lightChoice!.model))
   const lightModel = hasExplicitLight ? lightChoice!.model : ''
 
-  const hasExplicitSelectionForProvider = Boolean(hasExplicitMain || (hasExplicitLight && !lightProviderMismatch))
+  const hasExplicitFast = Boolean(fastChoice && fastChoice.model)
+  const fastProviderMismatch = Boolean(hasExplicitFast && fastChoice!.provider !== provider)
+  const fastInCatalog = Boolean(hasExplicitFast && !fastProviderMismatch && available.includes(fastChoice!.model))
+  const fastModel = hasExplicitFast ? fastChoice!.model : ''
+
+  const hasExplicitSelectionForProvider = Boolean(
+    hasExplicitMain
+    || (hasExplicitLight && !lightProviderMismatch)
+    || (hasExplicitFast && !fastProviderMismatch),
+  )
   const requiresDiscoveryConfirmation = Boolean(
     hasCatalog && providerEntry?.configured && providerEntry.discoverySupported && hasExplicitSelectionForProvider,
   )
@@ -185,10 +195,11 @@ export default function CreatePage() {
     }
     const wantedMain = modelChoice?.provider === provider ? modelChoice.model : ''
     const wantedLight = lightChoice?.provider === provider ? lightChoice.model : ''
-    if ((wantedMain && !available.includes(wantedMain)) || (wantedLight && !available.includes(wantedLight))) {
+    const wantedFast = fastChoice?.provider === provider ? fastChoice.model : ''
+    if ((wantedMain && !available.includes(wantedMain)) || (wantedLight && !available.includes(wantedLight)) || (wantedFast && !available.includes(wantedFast))) {
       ensureProviderModels(catalog, provider)
     }
-  }, [hasCatalog, catalog, provider, providerEntry?.configured, providerEntry?.discoverySupported, hasExplicitSelectionForProvider, discoveryConfirmed, modelChoice, lightChoice, available])
+  }, [hasCatalog, catalog, provider, providerEntry?.configured, providerEntry?.discoverySupported, hasExplicitSelectionForProvider, discoveryConfirmed, modelChoice, lightChoice, fastChoice, available])
 
   const catalogUnavailable = Boolean(!catalogLoading && !catalogRefreshing && (catalogStale || catalogError) && (!hasCatalog || provider !== 'mock'))
   const mainModelInvalid = Boolean(
@@ -202,6 +213,11 @@ export default function CreatePage() {
   const lightModelInvalid = Boolean(
     lightProviderMismatch
     || (hasExplicitLight && hasCatalog && !catalogLoading && !catalogRefreshing && !discoveryPending && (!providerEntry?.configured || !discoveryConfirmed || !lightInCatalog)),
+  )
+
+  const fastModelInvalid = Boolean(
+    fastProviderMismatch
+    || (hasExplicitFast && hasCatalog && !catalogLoading && !catalogRefreshing && !discoveryPending && (!providerEntry?.configured || !discoveryConfirmed || !fastInCatalog)),
   )
 
   const selectionPending = Boolean(catalogRefreshing || discoveryPending)
@@ -219,13 +235,20 @@ export default function CreatePage() {
             ? (discoveryFallback
               ? `模型列表刷新失败，无法确认辅助模型「${lightModel}」仍可用，请重试刷新列表或重新选择。`
               : `所选辅助模型「${lightModel}」在当前配置下不可用，请重新选择或改回「与主模型相同」。`)
-            : null
+            : fastProviderMismatch
+              ? `主供应商已切换，原快速修改模型「${fastModel}」不再适用，请重新选择或改回「跟随辅助 / 主模型」。`
+              : fastModelInvalid
+                ? (discoveryFallback
+                  ? `模型列表刷新失败，无法确认快速修改模型「${fastModel}」仍可用，请重试刷新列表或重新选择。`
+                  : `所选快速修改模型「${fastModel}」在当前配置下不可用，请重新选择或改回「跟随辅助 / 主模型」。`)
+                : null
   const modelReady = Boolean(
     hasCatalog
     && !catalogUnavailable
     && !selectionPending
     && !mainModelInvalid
     && !lightModelInvalid
+    && !fastModelInvalid
     && providerEntry?.configured
     && Boolean(model)
     && (provider === 'mock' || available.includes(model) || isModelChoiceReady(catalog, provider, model)),
@@ -244,12 +267,12 @@ export default function CreatePage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!modelReady || catalogLoading || submitting || selectionPending || catalogUnavailable || mainModelInvalid || lightModelInvalid) return
+    if (!modelReady || catalogLoading || submitting || selectionPending || catalogUnavailable || mainModelInvalid || lightModelInvalid || fastModelInvalid) return
     setSubmitting(true)
     setError(null)
     try {
       const d = draft
-      const canThink = supportsThinkingPolicy(provider, model, lightModel)
+      const canThink = supportsThinkingPolicy(provider, model, lightModel, fastModel)
       const cleanedThinking = canThink ? cleanStageThinking(stageThinking) : undefined
       const cleanedBudgets = effectiveBudgetProfile === 'custom' ? cleanStageBudgets(stageBudgets) : undefined
       const payload: CreateJobInput = {
@@ -272,6 +295,7 @@ export default function CreatePage() {
           useSavedConnection: true,
           model,
           lightModel: lightModel || undefined,
+          fastModel: fastModel || undefined,
           thinkingMode: canThink ? thinkingMode : undefined,
           stageThinking: cleanedThinking,
           budgetProfile: budgetProfileOverride ?? undefined,
@@ -285,6 +309,7 @@ export default function CreatePage() {
       const res = await api.createJob(payload)
       setDraft(DEFAULT_DRAFT)
       setLightChoice(null)
+      setFastChoice(null)
       setBudgetProfileOverride(null)
       setStageBudgets({})
       onJobCreated(res.job)
@@ -478,7 +503,20 @@ export default function CreatePage() {
                     emptyLabel="与主模型相同"
                     disabled={submitting || catalogLoading || catalogRefreshing}
                     includeLegacy={lightModelInvalid}
-                    hint="审校、事实提取和字数调整可用更轻量的模型。"
+                    hint="用于审校、事实提取和归档纠偏，可用更轻量的模型。"
+                  />
+                )}
+                {(provider !== 'mock' || hasExplicitFast) && (
+                  <ModelSelect
+                    provider={provider}
+                    model={fastModel}
+                    onChange={(v) => setFastChoice(v ? { provider, model: v, explicit: true } : null)}
+                    catalog={catalog}
+                    label="快速修改模型"
+                    emptyLabel="跟随辅助 / 主模型"
+                    disabled={submitting || catalogLoading || catalogRefreshing}
+                    includeLegacy={fastModelInvalid}
+                    hint="用于句级风格快修、局部补丁与标题微调，推荐 gemini-3.8-flash。"
                   />
                 )}
                 {selectionIssue && (
@@ -491,6 +529,10 @@ export default function CreatePage() {
                     ) : lightProviderMismatch ? (
                       <Button size="sm" variant="secondary" onClick={() => setLightChoice(null)}>
                         改为与主模型相同
+                      </Button>
+                    ) : fastProviderMismatch ? (
+                      <Button size="sm" variant="secondary" onClick={() => setFastChoice(null)}>
+                        改为跟随辅助 / 主模型
                       </Button>
                     ) : discoveryFallback && providerEntry?.discoverySupported ? (
                       <Button size="sm" variant="secondary" onClick={() => ensureProviderModels(catalog, provider, true)}>
@@ -519,6 +561,7 @@ export default function CreatePage() {
                     provider={provider}
                     model={model}
                     lightModel={lightModel}
+                    fastModel={fastModel}
                     thinkingMode={thinkingMode}
                     onThinkingModeChange={setThinkingMode}
                     stageThinking={stageThinking}

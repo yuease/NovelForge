@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import httpx
 
+from novel_forge import pipeline
 from novel_forge.arc_planning import CANON_LOCKS_MARKER
 from novel_forge.llm import LLMError, call_mock_llm, reset_mock_state, reset_provider_circuit_state
 from novel_forge.long_memory import drift_id
@@ -24,6 +25,65 @@ from novel_forge.workflow import SUCCESSORS
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stage_usage_preserves_and_accumulates_actual_model_buckets(self):
+        job_id = self.book(2)
+        historical = {"promptTokens": 8000, "completionTokens": 1000, "totalTokens": 9000, "cacheHitTokens": 600}
+        self.store.update_job(job_id, {"stageStats": {"full_audit": {
+            **historical, "calls": 1, "byModel": {"gpt-4o": historical},
+        }}})
+        continuation = {"promptTokens": 100, "completionTokens": 30, "totalTokens": 130, "cacheHitTokens": 60}
+        await self.runtime._record_usage(job_id, "full_audit", continuation, 8, model="gemini-3.8-flash")
+        await self.runtime._record_usage(job_id, "full_audit", continuation, 7, model="gemini-3.8-flash")
+        await self.runtime._record_usage(job_id, "full_audit", None, 2, model="unused")
+        self.assertEqual(self.saved_job(job_id)["stageStats"]["full_audit"], {
+            "promptTokens": 8200, "completionTokens": 1060, "totalTokens": 9260, "cacheHitTokens": 720,
+            "calls": 4, "retries": 0, "durationMs": 17,
+            "byModel": {"gpt-4o": historical, "gemini-3.8-flash": {key: 2 * value for key, value in continuation.items()}},
+        })
+
+    async def test_cancelled_topic_persists_each_received_attempt_charge(self):
+        job_id = self.book(2)
+        entered = asyncio.Event()
+
+        async def select(**kwargs):
+            kwargs["llm_config"]["onAttempt"]({"promptTokens": 120, "completionTokens": 100, "totalTokens": 220},
+                                              5, "topic-writer")
+            entered.set()
+            await asyncio.Future()
+
+        job = self.saved_job(job_id)
+        with patch.object(pipeline, "select_or_generate_concept", side_effect=select):
+            task = asyncio.create_task(self.runtime._topic(job, job["llmConfig"]))
+            await asyncio.wait_for(entered.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        job = self.saved_job(job_id)
+        self.assertIsNone(job.get("topicPackage"))
+        self.assertEqual(job["stageStats"]["topic_selection"]["calls"], 1)
+        self.assertEqual(job["stageStats"]["topic_selection"]["totalTokens"], 220)
+
+    async def test_live_stage_budgets_apply_to_next_chapter_and_next_rolling_outline(self):
+        job_id = self.book(12)
+        updates = {"chapter": 13_001, "verify": 12_002, "repair": 13_003, "arc": 14_004}
+        with (patch.dict(os.environ, {"NOVEL_FORGE_ROLLING_ARC_OUTLINES": "1", "NOVEL_FORGE_PIPELINE_OVERLAP": "0"}),
+              patch.object(pipeline, "build_chapter_write_prompt", wraps=build_chapter_write_prompt) as write_prompt,
+              patch.object(pipeline, "review_chapter_stages", wraps=pipeline.review_chapter_stages) as review,
+              patch.object(self.runtime, "_plan_arc", wraps=self.runtime._plan_arc) as plan_arc):
+            async with aclosing(self.runtime._run_once(job_id)) as stages:
+                async for phase in stages:
+                    if phase["phase"] == "chapter" and phase["chapter"] == 2:
+                        await self.runtime.update_job_llm_config(job_id, {"stageBudgets": updates})
+                    if len(plan_arc.await_args_list) == 2:
+                        break
+        write = next(call.kwargs for call in write_prompt.call_args_list if call.kwargs["outline"]["chapterNumber"] == 2)
+        verify = next(call.kwargs for call in review.call_args_list if call.kwargs["chapter_number"] == 2)
+        self.assertEqual(write["input_budget"], updates["chapter"])
+        self.assertEqual(verify["verify_input_budget"], updates["verify"])
+        self.assertEqual(verify["repair_input_budget"], updates["repair"])
+        self.assertNotEqual(plan_arc.await_args_list[0].kwargs["arc_input_budget"], updates["arc"])
+        self.assertEqual(plan_arc.await_args_list[1].kwargs["arc_input_budget"], updates["arc"])
+
     async def test_reextract_rereads_dirty_earlier_chapter_before_retrying_later_facts(self):
         job_id = self.book(2)
         first = self.store.save_chapter(job_id, 1, {"content": "旧前章"}, facts_delta={})

@@ -18,6 +18,7 @@ const STAGE_THINKING_ROWS: Array<{ key: StageThinkingBucket; label: string }> = 
   { key: 'chapter_outlines', label: '滚纲 / 细纲' },
   { key: 'chapter_writing', label: '写正文 / 返修' },
   { key: 'chapter_verify', label: '审校 / 局部回修' },
+  { key: 'fast_patch', label: '句级快修 / 局部补丁' },
   { key: 'archive', label: '事实提取 / 归档' },
   { key: 'full_audit', label: '全书终审' },
 ]
@@ -38,10 +39,19 @@ const STAGE_BUDGET_ROWS: Array<{ key: keyof StageBudgets; label: string; balance
   { key: 'audit', label: '全书终审', balanced: 24576, longBook: 40960 },
 ]
 
-export function supportsThinkingPolicy(provider: LLMProvider | string, model?: string, lightModel?: string): boolean {
+export function supportsThinkingPolicy(
+  provider: LLMProvider | string,
+  model?: string,
+  lightModel?: string,
+  fastModel?: string,
+): boolean {
   if (provider === 'deepseek' || provider === 'vertex' || provider === 'vertex-new') return true
   if (provider === 'openai' || provider === 'openai-compatible') {
-    return OPENAI_THINKING_MODEL_RE.test(model ?? '') || OPENAI_THINKING_MODEL_RE.test(lightModel ?? '')
+    return (
+      OPENAI_THINKING_MODEL_RE.test(model ?? '')
+      || OPENAI_THINKING_MODEL_RE.test(lightModel ?? '')
+      || OPENAI_THINKING_MODEL_RE.test(fastModel ?? '')
+    )
   }
   return false
 }
@@ -72,6 +82,7 @@ export function StagePolicyControls({
   provider,
   model,
   lightModel,
+  fastModel,
   disabled,
   thinkingMode,
   onThinkingModeChange,
@@ -87,6 +98,7 @@ export function StagePolicyControls({
   provider: LLMProvider
   model?: string
   lightModel?: string
+  fastModel?: string
   disabled?: boolean
   thinkingMode: ThinkingMode
   onThinkingModeChange: (value: ThinkingMode) => void
@@ -100,17 +112,17 @@ export function StagePolicyControls({
   isAutoBudget?: boolean
 }) {
   const autoDefault = defaultBudgetProfile(totalChapters)
-  const showThinking = supportsThinkingPolicy(provider, model, lightModel)
+  const showThinking = supportsThinkingPolicy(provider, model, lightModel, fastModel)
   const isOpenAiGemini =
     (provider === 'openai' || provider === 'openai-compatible')
-    && (OPENAI_GEMINI_RE.test(model ?? '') || OPENAI_GEMINI_RE.test(lightModel ?? ''))
+    && (OPENAI_GEMINI_RE.test(model ?? '') || OPENAI_GEMINI_RE.test(lightModel ?? '') || OPENAI_GEMINI_RE.test(fastModel ?? ''))
   const isArgon = ARGON_MODEL_RE.test(model ?? '')
 
   const thinkingHint = isArgon
-    ? '已针对 gemini-4-argon 自动校准：总纲 / 滚纲 / 终审及重考据正文自动映射 high 档，审校 low，提取与归档压至 minimal。'
+    ? '已针对 gemini-4-argon 自动校准：总纲 / 滚纲 / 终审及重考据正文自动映射 high 档，审校 low，快修与归档压至 minimal。'
     : isOpenAiGemini
-      ? '默认分阶段控档：总纲 / 滚纲 / 终审 medium，重考据正文自动开启，审校 low，事实提取与归档 minimal。'
-      : '重算术 / 考据题材正文自动开启思考；如需为总纲、终审或归档单独指定档位，可在下方微调。'
+      ? '默认分阶段控档：总纲 / 滚纲 / 终审 medium，重考据正文自动开启，审校 low，快修、事实提取与归档 minimal。'
+      : '重算术 / 考据题材正文自动开启思考；快修默认关闭思考，如需为特定阶段单独指定档位可在下方微调。'
 
   const updateBudget = (key: keyof StageBudgets, text: string) => {
     const next = { ...stageBudgets }

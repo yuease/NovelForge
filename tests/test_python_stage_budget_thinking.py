@@ -357,3 +357,54 @@ class StagePolicyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await runtime._request_drift_patch(job_id, {**hydrogen, "stageThinking": {"chapter_verify": "high"}}, prompt)
             self.assertEqual(sent[3], ("gemini-4-hydrogen", "high", 16_384))
 
+
+
+
+class FastModelPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_calibration_large_word_rewrite_keeps_auxiliary_archive_effort_and_budget(self):
+        store = Store(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = PipelineRuntime(store)
+        self.addAsyncCleanup(runtime.close)
+        auxiliary = {"provider": "openai-compatible", "model": "gemini-3.8-flash", "maxTokens": 12_345,
+                     "stageThinking": {"chapter_writing": "high", "archive": "medium"}}
+        body = "渡船系在岸边。" * 50
+        words = count_chinese_words(body)
+        job = {"id": "calibrate", "totalChapters": 1, "targetWords": words * 2, "wordsPerChapter": words * 2}
+        chapters = {1: {"chapterNumber": 1, "content": body, "wordCount": words}}
+        with patch("novel_forge.pipeline.call_llm", return_value={"text": body}) as call:
+            with patch.object(runtime, "_record_usage"):
+                await runtime._calibrate(job, {}, chapters, words, (words * 2, words * 3), auxiliary)
+        request = call.await_args.kwargs
+        self.assertEqual((request["model"], request["reasoning_effort"], request["max_tokens"]),
+                         ("gemini-3.8-flash", "medium", 12_345))
+
+    async def test_job_configuration_roundtrip_and_stage_overrides(self):
+        from novel_forge.thinking_policy import stage_llm_config
+
+        store = Store(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = PipelineRuntime(store)
+        self.addAsyncCleanup(runtime.close)
+        original = {"provider": "openai-compatible", "baseUrl": LOCAL, "apiKey": "test-private-key",
+                    "model": "gemini-4-argon", "lightModel": "gemini-3.8-flash", "fastModel": "  gemini-3.8-flash-lite ",
+                    "stageThinking": {"chapter_writing": "high", "archive": "medium"}}
+        job = store.create_job({"title": "纸船", "premise": "守住账本", "totalChapters": 1, "llmConfig": original})
+        config = store.get_job_record(job["id"])["llmConfig"]
+        self.assertEqual(config["fastModel"], "gemini-3.8-flash-lite")
+        main = stage_llm_config("chapter_writing", config)
+        fast = stage_llm_config("chapter_retitle", config, role="fast")
+        self.assertEqual((main["model"], main["reasoningEffort"]), ("gemini-4-argon", "high"))
+        self.assertEqual((fast["model"], fast["reasoningEffort"]), ("gemini-3.8-flash-lite", "minimal"))
+        public = await runtime.update_job_llm_config(job["id"], {"model": "gemini-4-argon-build"})
+        self.assertEqual(public["llmConfig"]["fastModel"], config["fastModel"])
+        self.assertNotIn("test-private-key", json.dumps(public))
+        cleared = await runtime.update_job_llm_config(job["id"], {"fastModel": "   "})
+        self.assertNotIn("fastModel", cleared["llmConfig"])
+        for stage in ("word_adjust", "chapter_retitle"):
+            legacy = stage_llm_config(stage, cleared["llmConfig"], role="fast")
+            self.assertEqual((legacy["model"], legacy["reasoningEffort"]), ("gemini-3.8-flash", "medium"))
+        await runtime.update_job_llm_config(job["id"], {"fastModel": "temporary"})
+        switched = await runtime.update_job_llm_config(job["id"], {"provider": "mock"})
+        self.assertNotIn("fastModel", switched["llmConfig"])
+        switched = await runtime.update_job_llm_config(job["id"], {"provider": "deepseek", "fastModel": "deepseek-reasoner"})
+        self.assertEqual(switched["llmConfig"]["fastModel"], "deepseek-reasoner")
+        self.assertNotIn("fastModel", store.create_job({"llmConfig": {"provider": "mock", "fastModel": None}})["llmConfig"])

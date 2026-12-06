@@ -3,8 +3,10 @@
 import asyncio
 import inspect
 import json
+import logging
 import math
 import re
+import time
 from contextlib import aclosing
 
 from .arc_planning import character_name_registry, normalize_character_name
@@ -17,11 +19,18 @@ from .chapter_style import (
     run_deterministic_checks,
     verified_ai_blockers,
 )
+from .drift_repair import identity_alias_conflicts
 from .llm import LLMError, call_llm, output_was_truncated
 from .ledger_checks import assess_ledger_delta, is_dialogue_evidence
 from .long_memory import story_ledger_label_key, story_ledger_view
 from .prompts import build_repair_prompt, build_review_context, build_verify_prompt
-from .storage import StorageError, _chapter_fact_view, _fact_body_hashes, _rollback_facts
+from .rate_limits import is_long_quota
+from .storage import StorageError, _chapter_fact_view, _fact_body_hashes, _rollback_facts, valid_extracted_facts
+from .surgical_patch import (
+    apply_edits, body_hash, build_patch_prompt, exact_span, numeric_tokens, paragraph_targets,
+    protected_names, strict_json, style_targets,
+)
+from .thinking_policy import stage_llm_config, thinking_capability
 from .text_evidence import locate_quote, normalize_quote
 
 
@@ -49,8 +58,11 @@ _CONNECTION_FIELDS = {
 
 def _llm_options(config):
     config = config or {}
-    return {snake: config[snake] if snake in config else config[camel]
-            for camel, snake in _CONNECTION_FIELDS.items() if snake in config or camel in config}
+    options = {snake: config[snake] if snake in config else config[camel]
+               for camel, snake in _CONNECTION_FIELDS.items() if snake in config or camel in config}
+    if callable(config.get("onAttempt")):
+        options["on_attempt"] = config["onAttempt"]
+    return options
 
 
 async def _notify(callback, *args):
@@ -237,24 +249,51 @@ def _min_words(minimum, target):
     return max(200, math.floor(target * 0.75 + 0.5)) if minimum is None else minimum
 
 
+def _local_preflight(text, facts, *, chapter_number, pov, minimum, maximum, chapter_title, book_plan,
+                     chapter_ai_gate, recent_chapters, reaction_history):
+    checks = run_deterministic_checks(chapter_number=chapter_number, chapter_text=text, canonical_facts=facts,
+                                      pov=pov, min_words=minimum, max_words=maximum, title=chapter_title, book_plan=book_plan)
+    local, word_count = checks["issues"], checks["wordCount"]
+    if chapter_ai_gate:
+        local.extend(find_chapter_style_issues(text, facts, word_count, recent_chapters=recent_chapters))
+    local.extend(reaction_window_issues(text, reaction_history, chapter_number=chapter_number, ai_gate=chapter_ai_gate))
+    return local, word_count
+
+
+def _local_verification(chapter_number, word_count, issues):
+    return {"passed": False, "chapterNumber": chapter_number, "wordCount": word_count, "issues": issues,
+            "aiIssues": [], "factsDelta": None, "usage": None,
+            "summary": f"第{chapter_number}章发现 {len(issues)} 处问题"}
+
+
 async def verify_chapter(*, chapter_number, chapter_text, outline=None, canonical_facts=None, prev_chapter_ending="",
                          pov=_DEFAULT_POV, target_words=1500, min_words=None, max_words=None, llm_config=None,
                          verify_llm_config=None, test_scenario=None, chapter_ai_gate=False, long_memory=False,
                          strict_review_result=False, store=None, client=None, book_plan=None, recent_chapters=None,
                          rolling_arc_outlines=False, story_ledger=False, boundary_state=(), chapter_title=None,
                          reaction_history=None, input_budget=None, review_context=None, arc_plans=()):
+    return await _verify_chapter(**locals())
+
+
+async def _verify_chapter(*, chapter_number, chapter_text, outline=None, canonical_facts=None, prev_chapter_ending="",
+                         pov=_DEFAULT_POV, target_words=1500, min_words=None, max_words=None, llm_config=None,
+                         verify_llm_config=None, test_scenario=None, chapter_ai_gate=False, long_memory=False,
+                         strict_review_result=False, store=None, client=None, book_plan=None, recent_chapters=None,
+                         rolling_arc_outlines=False, story_ledger=False, boundary_state=(), chapter_title=None,
+                         reaction_history=None, input_budget=None, review_context=None, arc_plans=(),
+                          on_usage=None, strict_patch_review=False, require_remote_pass=False, preflight=None):
+    chapter_text = str(chapter_text or "")
     facts = canonical_facts or {}
     minimum = _min_words(min_words, target_words)
     maximum = math.floor(target_words * 1.35 + 0.5) if max_words is None else max_words
-    checks = run_deterministic_checks(chapter_number=chapter_number, chapter_text=chapter_text, canonical_facts=facts,
-                                      pov=pov, min_words=minimum, max_words=maximum, title=chapter_title, book_plan=book_plan)
-    local, word_count = checks["issues"], checks["wordCount"]
-    if chapter_ai_gate and (style := find_chapter_style_issues(str(chapter_text or ""), facts, word_count,
-                                                              recent_chapters=recent_chapters)):
-        issues = [*local, *style]
-        return {"passed": False, "chapterNumber": chapter_number, "wordCount": word_count, "issues": issues,
-                "aiIssues": [], "factsDelta": None, "usage": None,
-                "summary": f"第{chapter_number}章发现 {len(issues)} 处问题"}
+    local, word_count = preflight if preflight is not None else _local_preflight(
+        chapter_text, facts, chapter_number=chapter_number, pov=pov, minimum=minimum, maximum=maximum,
+        chapter_title=chapter_title, book_plan=book_plan, chapter_ai_gate=chapter_ai_gate,
+        recent_chapters=recent_chapters, reaction_history=reaction_history,
+    )
+    local = list(local)
+    if any(issue["type"] == "ai_flavor" and issue["severity"] == "error" for issue in local):
+        return _local_verification(chapter_number, word_count, local)
 
     if review_context is None and input_budget is not None:
         review_context = build_review_context(
@@ -272,16 +311,22 @@ async def verify_chapter(*, chapter_number, chapter_text, outline=None, canonica
     budget_meta = prompt.pop("budgetMeta", None)
     config = _llm_options(verify_llm_config if verify_llm_config is not None else llm_config)
     scenario = test_scenario if test_scenario is not None else _llm_options(llm_config).get("test_scenario")
-    reply = await call_llm(**{**config, "test_scenario": scenario}, **prompt, temperature=0.2, store=store, client=client)
-    strict = chapter_ai_gate or strict_review_result
-    parsed = parse_json_from_llm(reply.get("text")) if not output_was_truncated(reply.get("finishReason")) else None
+    if strict_patch_review:
+        prompt["system"] += "\n仅返回一个严格 JSON 对象，逐项复核全文，按最终正文重新提取事实与边界变化。"
+    config["test_scenario"] = scenario
+    reply = await _review_request(on_usage, "chapter_verify", config, prompt, 0.2, store, client)
+    strict = chapter_ai_gate or strict_review_result or strict_patch_review or require_remote_pass
+    parsed = None
+    if not output_was_truncated(reply.get("finishReason")):
+        try:
+            parsed = strict_json(reply.get("text")) if strict_patch_review else parse_json_from_llm(reply.get("text"))
+        except (TypeError, ValueError, RecursionError):
+            pass
     if strict and (not isinstance(parsed, dict) or type(parsed.get("passed")) is not bool
                    or not isinstance(parsed.get("issues"), list) or not isinstance(parsed.get("aiIssues"), list)):
         raise LLMError(f"第{chapter_number}章审校响应缺少有效 JSON，无法核验该章。",
                        code="CHAPTER_REVIEW_INVALID_JSON", status=502)
     parsed = parsed if isinstance(parsed, dict) else {}
-    local.extend(reaction_window_issues(str(chapter_text or ""), reaction_history,
-                                        chapter_number=chapter_number, ai_gate=chapter_ai_gate))
     has_word_error = any(issue["type"] == "word_count" and issue["severity"] == "error" for issue in local)
     remote = []
     hard_quotes = set()
@@ -379,6 +424,10 @@ async def verify_chapter(*, chapter_number, chapter_text, outline=None, canonica
     passed = not any((issue.get("severity") or "error") == "error" for issue in issues) and (
         all(issue.get("severity") == "warning" for issue in issues) or parsed.get("passed") is not False
     )
+    if require_remote_pass:
+        passed = passed and parsed["passed"]
+    if strict_patch_review:
+        passed = passed and not (parsed["issues"] or parsed["aiIssues"])
     changes = verified_boundary_changes(parsed.get("boundaryChanges"), book_plan=book_plan, chapter_text=chapter_text) if passed else []
     return {
         "passed": passed, "chapterNumber": chapter_number, "wordCount": word_count, "issues": issues,
@@ -391,6 +440,204 @@ async def verify_chapter(*, chapter_number, chapter_text, outline=None, canonica
     }
 
 
+async def _review_request(callback, stage, config, prompt, temperature, store, client):
+    charges = []
+    started = time.monotonic()
+    options = {**config, "allow_parallel": True, "on_attempt": lambda *charge: charges.append(charge)}
+    try:
+        reply = await call_llm(**options, **prompt, temperature=temperature, store=store, client=client)
+        if not charges:
+            charges.append((reply.get("usage"), reply.get("durationMs", (time.monotonic() - started) * 1000),
+                            reply.get("model") or config.get("model") or config.get("provider")))
+        return reply
+    except LLMError as error:
+        error.call_stage = stage
+        raise
+    finally:
+        for usage, duration, model in charges:
+            await _notify(callback, stage, usage, duration, model)
+
+
+def _patch_error_propagates(error):
+    return (getattr(error, "no_replay", False) or is_long_quota(error)
+            or getattr(error, "status", None) == 429 or getattr(error, "code", None) == "CIRCUIT_OPEN")
+
+
+def _blockers(issues):
+    return [issue for issue in issues if issue.get("severity", "error") == "error"]
+
+
+def _evidence_quotes(value):
+    if isinstance(value, dict):
+        if isinstance(value.get("quote"), str):
+            yield value["quote"]
+        for item in value.values():
+            yield from _evidence_quotes(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _evidence_quotes(item)
+
+
+def _plan_value(plan, ref):
+    if not valid_plan_ref(plan, ref):
+        return None
+    value = plan
+    for key, index in re.findall(r"([A-Za-z]\w*)(?:\[(\d+)\])?", ref):
+        value = value[key]
+        if index:
+            value = value[int(index)]
+    return value
+
+
+def _fact_clause(value):
+    for number in numeric_tokens(value):
+        masked = re.sub(r"[+＋\-－0-9０-９零〇一二两三四五六七八九十百千万亿兆点壹贰叁肆伍陆柒捌玖拾佰仟]+"
+                        r"(?:[,，.．:/：][0-9０-９]+)*", "□", number, count=1)
+        if masked == "□" and len(number.lstrip("+＋-－")) > 1 and number.endswith("两"):
+            masked += "两"
+        value = value.replace(number, masked, 1)
+    return re.sub(r"\s+", "", value).strip("。！？，、；:：")
+
+
+def _authority(issue, plan, ledger, facts):
+    values = []
+    if issue.get("planRef"):
+        value = _plan_value(plan, issue["planRef"])
+        if not isinstance(value, str):
+            return None
+        if not issue["planRef"].endswith(".alias"):
+            clause = _fact_clause(issue["quote"])
+            if len(clause.replace("□", "")) < 3 or clause != _fact_clause(value):
+                return None
+        values.append(value)
+    ref = issue.get("ledgerRef")
+    if isinstance(ref, dict):
+        key = ref.get("key")
+        if ref.get("kind") == "clock":
+            values.append(ledger.get("storyClock", {}).get(key))
+        elif ref.get("kind") == "balance" and isinstance(key, str):
+            balance = next((row for row in ledger.get("ledgerBalances", [])
+                            if story_ledger_label_key(row["label"]) == story_ledger_label_key(key)), {})
+            label, value = balance.get("label"), balance.get("value")
+            if not isinstance(label, str) or not isinstance(value, str):
+                return None
+            prefixes = (f"{label}为", f"{label}是") if label.endswith("余额") else (
+                f"{label}余额为", f"{label}余额是", f"{label}的余额为", f"{label}的余额是",
+            )
+            if _fact_clause(issue["quote"]) not in {_fact_clause(prefix + value) for prefix in prefixes}:
+                return None
+            values.append(value)
+        else:
+            return None
+    if not values and issue.get("sourceChapter"):
+        for row in facts.get("factHistory", []):
+            if row.get("chapter") == issue["sourceChapter"]:
+                clause = _fact_clause(issue["quote"])
+                values.extend(proof for proof in _evidence_quotes(row.get("delta"))
+                              if len(clause.replace("□", "")) >= 4 and clause == _fact_clause(proof))
+    if not values or any(not isinstance(value, str) for value in values):
+        return None
+    return values[0] if len(set(values)) == 1 else None
+
+
+_ACCOUNT = r"@[\w.-]+"
+_ASCII_ACCOUNT = r"@[A-Za-z0-9_.-]+"
+_SPACE_BOUNDED_ACCOUNT = re.compile(rf"(?P<alias>{_ASCII_ACCOUNT})(?=[^\S\r\n]+\S)")
+_ACCOUNT_DELIMITERS = dict(zip('「『“"《（(【', '」』”"》）)】'))
+
+
+def _bounded_alias(value, *, key_value=False):
+    closing = _ACCOUNT_DELIMITERS.get(value[:1])
+    if closing:
+        return re.match(rf"{re.escape(value[0])}(?P<alias>{_ACCOUNT}){re.escape(closing)}", value)
+    if key_value:
+        if structured := re.match(rf"(?P<alias>{_ASCII_ACCOUNT})(?=[ \t]*[；;|])", value):
+            return structured
+    return re.fullmatch(rf"(?P<alias>{_ASCII_ACCOUNT})", value) or _SPACE_BOUNDED_ACCOUNT.match(value)
+
+
+def _fact_targets(text, blockers, plan, ledger, facts):
+    if not 1 <= len(blockers) <= 2:
+        return []
+    replacements, quoted_values, alias_values = [], [], []
+    for issue in blockers:
+        passage = issue.get("quote")
+        span = exact_span(text, passage)
+        if not span:
+            return []
+        # Evidence excerpts cannot omit a qualifier, subject or scope elsewhere in the sentence.
+        left, right = span
+        start = max(text.rfind(separator, 0, left) for separator in "。！？\n\r") + 1
+        tail = re.split(r"[。！？\n\r]", text[right:], maxsplit=1)[0]
+        if (text[start:left].strip() or (passage[-1] not in "。！？" and tail.strip())
+                or re.search(r"[。！？\r\n]", passage.rstrip("。！？"))):
+            return []
+        authority = _authority(issue, plan, ledger, facts)
+        if not authority:
+            return []
+        ref = issue.get("planRef") or ""
+        if ref.startswith("canonLocks.identityAliases[") and ref.endswith(".alias"):
+            lock = _plan_value(plan, ref.removesuffix(".alias"))
+            if not isinstance(lock, dict) or not all(isinstance(lock.get(key), str) and lock[key].strip()
+                                                    for key in ("character", "scope")):
+                return []
+            character, scope = (re.escape(lock[key]) for key in ("character", "scope"))
+            field_pattern = re.compile(
+                rf"(?:{character}在{scope}(?:上|里|中)?(?:的)?|(?:在)?{scope}(?:上|里|中)?[，,]?{character}的)"
+                r"(?:网名|账号|昵称|别名|化名)(?P<separator>是|为|叫|：|:)\s*(?P<value>.+)",
+            )
+            field = field_pattern.fullmatch(passage.strip().rstrip("。！？"))
+            if field is None or not re.fullmatch(_ACCOUNT, authority):
+                return []
+            value = field["value"].rstrip()
+            observed = _bounded_alias(value, key_value=field["separator"] in ("：", ":"))
+            if observed is None:
+                # A report's assertion can be exact while its unquoted account is ambiguous.
+                # Historical proof must independently delimit the same scoped account.
+                proven = {match["alias"] for quote in _evidence_quotes(facts)
+                          if (assertion := field_pattern.fullmatch(quote.strip().rstrip("。！？")))
+                          and (match := _bounded_alias(assertion["value"].rstrip(),
+                                                       key_value=assertion["separator"] in ("：", ":")))}
+                matches = [alias for alias in proven if re.match(
+                    rf"""{re.escape(alias)}(?=\Z|[，,。！？!?；;：:、\s」』"”》）)】])""", value,
+                )]
+                if len(matches) != 1:
+                    return []
+                pair = matches[0], authority
+                replacements.append(pair)
+                alias_values.append(pair)
+                continue
+            old = observed[0]
+            if not exact_span(text, old):
+                return []
+            a, b = observed.span("alias")
+            pair = old, old[:a] + authority + old[b:]
+            replacements.append(pair)
+            alias_values.append(pair)
+            if old[:1] in _ACCOUNT_DELIMITERS:
+                quoted_values.append(pair)
+            continue
+        if issue["type"] not in ("hard_value_conflict", "timeline_conflict", "timeline_contradiction"):
+            return []
+        observed, expected = numeric_tokens(passage), numeric_tokens(authority)
+        if len(observed) != 1 or len(expected) != 1:
+            return []
+        scalar = re.escape(observed[0])
+        claim = re.fullmatch(r"(?P<subject>[\w·-]{2,}?)(?:的)?(?:底价|售价|价格|单价|总价|余额|数量|重量|长度|"
+                             rf"高度|距离|金额|时长|倒计时|截止日期|年龄|持有量)(?:是|为|：|:){scalar}",
+                             passage.strip().rstrip("。！？"))
+        if not claim or claim["subject"].startswith(("他", "她", "它", "其", "此", "该", "这", "那", "某")):
+            return []
+        if isinstance(issue.get("ledgerRef"), dict) and issue["ledgerRef"].get("kind") == "clock":
+            if _fact_clause(passage) != _fact_clause(authority):
+                return []
+        old, new = observed[0], expected[0]
+        if _fact_clause(old) != _fact_clause(new):
+            return []
+        replacements.append((old, new))
+    return paragraph_targets(text, replacements, quoted_values=quoted_values, alias_values=alias_values)
+
+
 async def review_chapter_stages(*, chapter_number, chapter_text, job_id=None, outline=None, canonical_facts=None,
                                 prev_chapter_ending="", pov=_DEFAULT_POV, target_words=1500, min_words=None,
                                 max_words=None, llm_config=None, verify_llm_config=None, test_scenario=None,
@@ -398,13 +645,16 @@ async def review_chapter_stages(*, chapter_number, chapter_text, job_id=None, ou
                                 degrade_on_verify_exhausted=False, store=None, client=None, book_plan=None,
                                 recent_chapters=None, rolling_arc_outlines=False, story_ledger=False,
                                 extract_missing_facts=None, boundary_state=(), chapter_title=None, reaction_history=None,
-                                verify_input_budget=None, repair_input_budget=None, arc_plans=()):
+                                verify_input_budget=None, repair_input_budget=None, arc_plans=(),
+                                raw_llm_config=None, on_usage=None, on_local_ready=None, on_speed=None,
+                                allow_surgical_patches=True):
     """Yield verify/review phases. Send 'repair' or advance normally to accept repair."""
     current = chapter_text
     repair_count = 0
     repair_input = None
     repairs = []
-    usage = dict.fromkeys(("promptTokens", "completionTokens", "totalTokens"), 0)
+    accepted_patches = []
+    usage = dict.fromkeys(("promptTokens", "completionTokens", "totalTokens", "cacheHitTokens"), 0)
     facts = canonical_facts or {}
     review_context = build_review_context(
         chapter_number=chapter_number, outline=outline, canonical_facts=facts, book_plan=book_plan,
@@ -421,18 +671,149 @@ async def review_chapter_stages(*, chapter_number, chapter_text, job_id=None, ou
     check_options = {"chapter_number": chapter_number, "canonical_facts": facts, "pov": pov,
                      "min_words": _min_words(min_words, target_words), "title": chapter_title, "book_plan": book_plan}
 
-    def add_usage(reply_usage):
+    maximum = math.floor(target_words * 1.35 + 0.5) if max_words is None else max_words
+    attempted = set()
+    notified = False
+    raw_llm_config = raw_llm_config if raw_llm_config is not None else llm_config
+    resolved_verify = verify_llm_config if verify_llm_config is not None else stage_llm_config(
+        "chapter_verify", raw_llm_config, role="auxiliary",
+    )
+    ledger = review_context.get("story_ledger_view", {})
+
+    async def account(stage, reply_usage, duration, model):
         for key in usage:
             usage[key] += (reply_usage or {}).get(key) or 0
+        await _notify(on_usage, stage, reply_usage, duration, model)
+
+    def preflight(body):
+        return _local_preflight(
+            body, facts, chapter_number=chapter_number, pov=pov, minimum=check_options["min_words"], maximum=maximum,
+            chapter_title=chapter_title, book_plan=book_plan, chapter_ai_gate=chapter_ai_gate,
+            recent_chapters=recent_chapters, reaction_history=reaction_history,
+        )
+
+    async def verify(body, local, *, patch_stage=None):
+        return await _verify_chapter(
+            **context, chapter_text=body, min_words=min_words, max_words=max_words, llm_config=llm_config,
+            verify_llm_config=resolved_verify, test_scenario=test_scenario,
+            strict_review_result=degrade_on_verify_exhausted, store=store, client=client, recent_chapters=recent_chapters,
+            input_budget=verify_input_budget, chapter_title=chapter_title, reaction_history=reaction_history,
+            on_usage=account, strict_patch_review=patch_stage == "fact_patch",
+            require_remote_pass=patch_stage is not None, preflight=local,
+        )
+
+    async def attempt_patch(stage, blockers, targets, previous=None):
+        if not targets or not max_retries or not allow_surgical_patches or stage in attempted:
+            return None
+        attempted.add(stage)
+        decision = "invalid_edit"
+        try:
+            config = stage_llm_config(stage, raw_llm_config, role="fast")
+            options = _llm_options(config)
+            capability = thinking_capability(config.get("provider"), config.get("model"), config.get("baseUrl"))
+            budget = 4096 if capability == "always" or config["thinkingMode"] == "enabled" else 2048
+            if test_scenario is not None:
+                options["test_scenario"] = test_scenario
+            options.update(retries=0, max_retries=0, allow_parallel=True, apply_output_floor=False,
+                           retry_empty_response=False, max_tokens=budget)
+            request = build_patch_prompt(stage, current, targets, blockers)
+            reply = await _review_request(account, stage, options, request, 0.2, store, client)
+            if output_was_truncated(reply.get("finishReason")):
+                return None
+            # Fact targets already contain the only permitted replacement at each byte-exact anchor.
+            names = protected_names(book_plan, facts) if stage == "style_patch" else ()
+            candidate = apply_edits(
+                current, body_hash(current), targets, reply.get("text"), names=names,
+                evidence=_evidence_quotes(facts), min_words=check_options["min_words"], max_words=maximum,
+            )
+            if candidate is None:
+                return None
+            local = preflight(candidate)
+            decision = "local_recheck"
+            alias_text = candidate
+            if any(target.alias_check is not None for target in targets):
+                alias_text = current
+                for target in reversed(targets):
+                    value = target.alias_check if target.alias_check is not None else target.expected
+                    alias_text = alias_text[:target.start] + value + alias_text[target.end:]
+            if _blockers(local[0]) or identity_alias_conflicts(alias_text, facts, book_plan, chapter_number=chapter_number):
+                return None
+            if previous is None and stage == "style_patch":
+                await local_ready(candidate)
+            decision = "remote_recheck"
+            result = await verify(candidate, local, patch_stage=stage)
+            if not result["passed"]:
+                return None
+            if stage == "fact_patch":
+                if not valid_extracted_facts(result["factsDelta"]) or story_ledger and not result["factsDelta"]:
+                    if extract_missing_facts is None:
+                        return None
+                    try:
+                        result["factsDelta"] = await extract_missing_facts(candidate)
+                    except ValueError:
+                        decision = "FACT_EXTRACTION_INVALID"
+                        return None
+                    except RuntimeError as error:
+                        if getattr(error, "code", None) != "FACTS_STALE" or _patch_error_propagates(error):
+                            raise
+                        decision = error.code
+                        return None
+                if not valid_extracted_facts(result["factsDelta"]):
+                    return None
+                if story_ledger:
+                    assessment = assess_ledger_delta(result["factsDelta"], candidate, ledger, book_plan=book_plan)
+                    if assessment["issues"] or any(issue not in previous["issues"] for issue in assessment["warnings"]):
+                        return None
+                    result["factsDelta"] = assessment["cleanedDelta"]
+                if any(issue not in previous["issues"] for issue in result["issues"]):
+                    return None
+            accepted_patches.append(stage)
+            decision = "accepted"
+            return candidate, result
+        except LLMError as error:
+            if _patch_error_propagates(error):
+                raise
+            decision = error.code
+            return None
+        finally:
+            await _notify(on_speed, stage, decision)
+
+    async def local_ready(body):
+        nonlocal notified
+        if not notified:
+            notified = True
+            try:
+                await _notify(on_local_ready, body, {"bodyHash": body_hash(body)})
+            except Exception:
+                logging.getLogger(__name__).warning("第 %s 章投机预写准备失败，继续审校当前章。", chapter_number,
+                                                    exc_info=True)
 
     while True:
         yield {"phase": "verify", "chapter": chapter_number}
-        verification = await verify_chapter(
-            **context, chapter_text=current, min_words=min_words, max_words=max_words, llm_config=llm_config,
-            verify_llm_config=verify_llm_config, test_scenario=test_scenario,
-            strict_review_result=degrade_on_verify_exhausted, store=store, client=client, recent_chapters=recent_chapters,
-            input_budget=verify_input_budget, chapter_title=chapter_title, reaction_history=reaction_history,
-        )
+        local = preflight(current)
+        blockers = _blockers(local[0])
+
+        def stylistic_targets(issues):
+            return style_targets(current, issues, recent_chapters=recent_chapters, reaction_history=reaction_history,
+                                 chapter_number=chapter_number)
+
+        patched = await attempt_patch("style_patch", blockers, stylistic_targets(blockers)) if blockers else None
+        if patched:
+            current, verification = patched
+            blockers = []
+        if not blockers:
+            await local_ready(current)
+        if not patched:
+            verification = await verify(current, local)
+        if not verification["passed"] and max_retries:
+            blockers = _blockers(verification["issues"])
+            patched = await attempt_patch("style_patch", blockers, stylistic_targets(blockers), verification)
+            if not patched:
+                patched = await attempt_patch(
+                    "fact_patch", blockers, _fact_targets(current, blockers, book_plan, ledger, facts), verification,
+                )
+            if patched:
+                current, verification = patched
         if story_ledger and extract_missing_facts and verification["passed"] and not isinstance(verification["factsDelta"], dict):
             delta = await extract_missing_facts(current)
             if not isinstance(delta, dict):
@@ -448,7 +829,6 @@ async def review_chapter_stages(*, chapter_number, chapter_text, job_id=None, ou
             if conflicts:
                 verification.pop("boundaryChanges", None)
                 verification.update(passed=False, summary=f"第{chapter_number}章补提事实时发现余额硬冲突")
-        add_usage(verification.get("usage"))
         passed = verification["passed"]
         if repair_input is not None:
             entry = {"chapterNumber": chapter_number, "attempt": repair_count, "issues": repair_input,
@@ -470,6 +850,7 @@ async def review_chapter_stages(*, chapter_number, chapter_text, job_id=None, ou
             "chapterNumber": chapter_number, "chapterText": current, "verification": verification,
             "aiIssues": verification["aiIssues"], "factsDelta": verification["factsDelta"] if passed else None,
             "repairCount": repair_count, "repairs": list(repairs), "usage": dict(usage),
+            **({"surgicalPatches": list(accepted_patches)} if accepted_patches else {}),
         }
         action = yield {"phase": "review", "chapter": chapter_number, "passed": passed, "canRepair": can_repair,
                         "canCommitForReview": can_commit, "result": result}
@@ -488,8 +869,7 @@ async def review_chapter_stages(*, chapter_number, chapter_text, job_id=None, ou
         config = _llm_options(llm_config)
         if test_scenario is not None:
             config["test_scenario"] = test_scenario
-        reply = await call_llm(**config, **prompt, temperature=0.4, store=store, client=client)
-        add_usage(reply.get("usage"))
+        reply = await _review_request(account, "chapter_repair", config, prompt, 0.4, store, client)
         rewritten = normalize_mock_chapter_prose(str(reply.get("text") or "").strip(), chapter_number)
         if not output_was_truncated(reply.get("finishReason")) and len(rewritten.encode("utf-16-le", "surrogatepass")) >= 100:
             current = rewritten

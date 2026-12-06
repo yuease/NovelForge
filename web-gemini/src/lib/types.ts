@@ -180,6 +180,7 @@ export type StageThinkingBucket =
   | 'chapter_outlines'
   | 'chapter_writing'
   | 'chapter_verify'
+  | 'fast_patch'
   | 'archive'
   | 'full_audit'
 
@@ -193,6 +194,7 @@ export interface LLMConfig {
   apiKey?: string
   model?: string
   lightModel?: string
+  fastModel?: string
   temperature?: number
   thinkingMode?: ThinkingMode
   thinkingModeSource?: 'user' | 'default' | 'auto' | string
@@ -237,6 +239,7 @@ export interface StageStat {
   completionTokens?: number
   totalTokens?: number
   cacheHitTokens?: number
+  byModel?: Record<string, Partial<TokenUsageSummary>>
 }
 
 export type AuditVerdict = 'ready' | 'revise_recommended' | 'blocked'

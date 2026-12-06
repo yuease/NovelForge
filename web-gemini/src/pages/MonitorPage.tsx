@@ -36,7 +36,10 @@ import { WorkflowGraph, useWorkflowMonitor } from './monitor/Workflow'
 
 const STAGES: Record<string, string> = {
   topic: '构建选题', topic_selection: '构建选题', topic_lock: '锁定选题', book_plan: '全书规划',
-  chapter_outlines: '分章细纲', chapter_writing: '章节撰写', chapter_verification: '章节审校', chapter_verify: '章节审校',
+  chapter_outlines: '分章细纲', outline_patch: '局部章纲替换', chapter_writing: '章节撰写',
+  chapter_verification: '章节审校', chapter_verify: '章节审校',
+  style_patch: '句级风格快修', fact_patch: '局部事实补丁', seam_patch: '章首接缝补丁',
+  word_adjust: '字数校准', chapter_retitle: '章节标题重写',
   chapter_repair: '章节返修', fact_extraction: '事实提取',
   arc_archive: '单元归档', drift_patch: '单元纠偏回修', volume_archive: '卷摘要归档',
   final_audit: '全书终审', evaluation: '成书评估', full_audit: '全书终审',
@@ -230,6 +233,10 @@ function JobFocus({ job }: { job: JobRecord }) {
                     toast(`已尝试继续，但原模型预计 ${formatDateTime(res.quotaPending.retryAt)} 恢复额度，如再受限可点「切换模型」`, 'info')
                     return
                   }
+                  if (res?.quotaUncertain?.retryAt) {
+                    toast(`已尝试继续；原限流预计 ${formatDateTime(res.quotaUncertain.retryAt)} 恢复（旧记录缺少连接标识，无法确认是否仍受限），如再受限可点「切换模型」`, 'info')
+                    return
+                  }
                   toast('已继续创作', 'success')
                 })}
               >
@@ -248,10 +255,10 @@ function JobFocus({ job }: { job: JobRecord }) {
           <Metric icon={<Hash />} label="Tokens" value={formatTokens(job.tokenUsage?.totalTokens)} suffix={job.tokenUsage?.cacheHitTokens ? `缓存 ${formatTokens(job.tokenUsage.cacheHitTokens)}` : undefined} />
           <Metric
             icon={<Coins />}
-            label={cost.primaryRate.isApproximate ? '参考费用' : '费用估算'}
+            label={cost.hasApproximateRate ? '参考费用' : '费用估算'}
             value={formatCny(cost.spentCny)}
             suffix={job.status !== 'completed' && cost.predictedTotalCny > cost.spentCny ? `预计 ${formatCny(cost.predictedTotalCny)}` : undefined}
-            title={`${cost.primaryRate.rateNote}${cost.basisLabel ? ` · ${cost.basisLabel}` : ''}`}
+            title={`${cost.hasApproximateRate ? '含参考费率估算' : cost.primaryRate.rateNote}${cost.basisLabel ? ` · ${cost.basisLabel}` : ''}`}
           />
         </div>
 
@@ -354,6 +361,7 @@ function JobFocus({ job }: { job: JobRecord }) {
 
       <Drawer open={panel === 'model'} onClose={() => setPanel(null)} title="任务模型" description="调整这部作品使用的模型与重试策略。" width={520}>
         <JobModelPanel
+          key={`${job.id}:${job.llmConfig?.provider ?? ''}:${job.llmConfig?.model ?? ''}:${job.llmConfig?.lightModel ?? ''}:${job.llmConfig?.fastModel ?? ''}:${panel === 'model' ? 'open' : 'closed'}`}
           job={job}
           busy={busy}
           onSave={(c) => void handle(() => updateJobConfig(job.id, c), '模型设置已保存')}
@@ -361,6 +369,10 @@ function JobFocus({ job }: { job: JobRecord }) {
             const res = await resumeJob(job.id, c)
             if (res?.quotaPending?.retryAt) {
               toast(`已尝试继续，但原模型预计 ${formatDateTime(res.quotaPending.retryAt)} 恢复额度，如再受限可切换其他模型`, 'info')
+              return
+            }
+            if (res?.quotaUncertain?.retryAt) {
+              toast(`已尝试继续；原限流预计 ${formatDateTime(res.quotaUncertain.retryAt)} 恢复（旧记录缺少连接标识，无法确认是否仍受限），如再受限可切换其他模型`, 'info')
               return
             }
             toast('已保存并继续创作', 'success')
@@ -621,6 +633,7 @@ function JobModelPanel({ job, busy, onSave, onResume }: { job: JobRecord; busy: 
   const [provider, setProvider] = useState<LLMProvider>(config?.provider ?? 'mock')
   const [model, setModel] = useState(config?.model ?? '')
   const [lightModel, setLightModel] = useState(config?.lightModel ?? '')
+  const [fastModel, setFastModel] = useState(config?.fastModel ?? '')
   const [timeout, setTimeoutSec] = useState(Math.round((config?.timeoutMs ?? 300000) / 1000))
   const [retries, setRetries] = useState(config?.maxRetries ?? 5)
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>(
@@ -637,10 +650,10 @@ function JobModelPanel({ job, busy, onSave, onResume }: { job: JobRecord; busy: 
   const resolved = resolveSelectedModel(catalog, provider, model)
   const saved = isModelChoiceReady(catalog, provider, resolved)
   const canSave = saved || (provider === config?.provider && resolved === config.model)
-  const canThink = supportsThinkingPolicy(provider, resolved, lightModel)
+  const canThink = supportsThinkingPolicy(provider, resolved, lightModel, fastModel)
   const persistBudget = budgetTouched || config?.budgetProfile !== undefined || hasCustomBudgets
   const patch: Partial<LLMConfig> = {
-    provider, model: resolved, lightModel, timeoutMs: Math.max(timeout, 30) * 1000,
+    provider, model: resolved, lightModel, fastModel, timeoutMs: Math.max(timeout, 30) * 1000,
     maxRetries: Math.min(20, Math.max(retries, 0)), autoResumeOnRateLimit: autoResume,
     ...(persistBudget ? {
       budgetProfile,
@@ -658,13 +671,15 @@ function JobModelPanel({ job, busy, onSave, onResume }: { job: JobRecord; busy: 
         catalog={catalog}
         disabled={busy}
         label="主模型"
-        onChange={(p, m) => { if (p !== provider) { setLightModel(''); setStageThinking({}) } setProvider(p); setModel(m) }}
+        onChange={(p, m) => { if (p !== provider) { setLightModel(''); setFastModel(''); setStageThinking({}) } setProvider(p); setModel(m) }}
       />
       <ModelSelect provider={provider} model={lightModel} onChange={setLightModel} catalog={catalog} disabled={busy} label="辅助模型" emptyLabel="与主模型相同" hint="用于审校、事实提取和归档纠偏，推荐 gemini-3.8-flash 或 gemini-4-hydrogen。" />
+      <ModelSelect provider={provider} model={fastModel} onChange={setFastModel} catalog={catalog} disabled={busy} label="快速修改模型" emptyLabel="跟随辅助 / 主模型" hint="用于句级风格快修、局部补丁与标题微调，推荐 gemini-3.8-flash。" />
       <StagePolicyControls
         provider={provider}
         model={resolved}
         lightModel={lightModel}
+        fastModel={fastModel}
         disabled={busy}
         thinkingMode={thinkingMode}
         onThinkingModeChange={setThinkingMode}

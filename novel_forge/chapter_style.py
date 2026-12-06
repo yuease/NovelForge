@@ -146,6 +146,92 @@ def normalize_mock_chapter_prose(text, chapter_number):
     )
 
 
+def _pattern_hits(text, pattern):
+    for offset, prose in _narration(text):
+        for match in pattern.finditer(prose):
+            yield offset + match.start(), offset + match.end(), prose, match
+
+
+def editable_sentence(text, start, end):
+    boundaries = r"[。！？!?\r\n]"
+    left = max((match.end() for match in re.finditer(boundaries, text[:start])), default=0)
+    right = re.search(boundaries, text[end:])
+    stop = end + right.end() if right and right[0] not in "\r\n" else end + right.start() if right else len(text)
+    while left < stop and text[left].isspace():
+        left += 1
+    return left, stop
+
+
+def _filler_excess(hits, word_count):
+    instant = sum(hit[3][0] == "瞬间" for hit in hits)
+    threshold = max(12, (word_count * 45 + 9999) // 10000)
+    return max(0, instant - 5), max(0, len(hits) - threshold + 1) if word_count else 0
+
+
+def _mouth_excess(count, recent_chapters):
+    history = [entry.strip() if isinstance(entry, str) else "" for entry in (recent_chapters or ())[-3:]]
+    prior = sum(reaction_counts(entry).get("mouth", 0) for entry in history)
+    cap = min(2, max(1, 3 - prior)) if sum(bool(entry) for entry in history) >= 2 else 2
+    return max(0, count - cap + 1), prior
+
+
+def _reaction_cap(family, history, number):
+    if number > 5 and sum(bool((history or {}).get(n, {}).get(family))
+                          for n in range(max(1, number - 4), number)) >= 3:
+        return 1
+    return 4
+
+
+def diagnose_chapter_style(text, *, recent_chapters=None, reaction_history=None, chapter_number=1):
+    """Return exact spans for style blockers that can be edited locally."""
+    fixed_cues = {
+        "mouth": r"嘴角|唇角|勾起$|泛起$|扯出$|咧开$|扬起$|浮现$",
+        "soaked": r"^(?:冷汗|后背|裤裆)|(?:一热|湿透|湿了|尿)$",
+        "explaining": r"^(?:这番话|这句话)看似|(?:实则|实际上)$|说白了[，,]?就是",
+        "recap": r"^(?:这甚至不是|这不仅是|打的正是)|(?:更是|而是|算盘)$",
+    }
+
+    def diagnose(rule, family, hits, excess):
+        if excess:
+            for start, end, _, _ in hits:
+                left, right = editable_sentence(text, start, end)
+                cue = fixed_cues.get(family)
+                editable = (tuple((start + part.start(), start + part.end())
+                                  for part in re.finditer(cue, text[start:end])) if cue else ((start, end),))
+                yield {"rule": rule, "family": family, "span": (start, end), "sentenceSpan": (left, right),
+                       "sentence": text[left:right], "excess": excess, "editableSpans": editable}
+
+    fillers = list(_pattern_hits(text, _FILLER))
+    instant, total = _filler_excess(fillers, count_chinese_words(text))
+    yield from diagnose("cliche_filler_density", "instant", (hit for hit in fillers if hit[3][0] == "瞬间"), instant)
+    yield from diagnose("cliche_filler_density", "filler", fillers, total)
+    mouths = list(_pattern_hits(text, _MOUTH_ARC))
+    yield from diagnose("mouth_arc_cliche", "mouth", mouths, _mouth_excess(len(mouths), recent_chapters)[0])
+    for family, pattern in _REACTIONS.items():
+        hits = list(_pattern_hits(text, pattern))
+        cap = _reaction_cap(family, reaction_history, chapter_number)
+        yield from diagnose("formulaic_reaction_window", family, hits, len(hits) - cap + 1 if len(hits) >= cap else 0)
+    explaining = list(_pattern_hits(text, _EXPLAINING))
+    recaps = list(_pattern_hits(text, _RHETORICAL_RECAP))
+    yield from diagnose("explanatory_narration", "explaining", explaining, len(explaining))
+    yield from diagnose("explanatory_narration", "recap", recaps, max(0, len(recaps) - 1))
+
+
+def build_style_cap_warnings(*, recent_chapters=(), reaction_history=None, chapter_number, ai_gate=False):
+    if not ai_gate:
+        return []
+    warnings = []
+    if _mouth_excess(1, recent_chapters)[0]:
+        warnings.append("嘴角或唇角套式本章再出现一次即触顶，改用符合情境的反应。")
+    labels = dict(zip(_REACTIONS, ("瞳孔收缩", "倒吸冷气", "嘴角套式", "指节发白", "喉结滚动",
+                                   "冷汗湿透", "拖死狗", "腿软跪倒", "脸色骤变", "全场沉默")))
+    for family in sorted(_REACTIONS):
+        if _reaction_cap(family, reaction_history, chapter_number) == 1:
+            if family != "mouth" or not warnings:
+                warnings.append(f"{labels[family]}的近五章复用已接近上限，本章避免该套式。")
+    return warnings[:3]
+
+
 def _reaction_hits(text):
     hits = {family: [] for family in _REACTIONS}
     for _, prose in _narration(text):
@@ -181,7 +267,7 @@ def reaction_window_issues(chapter_text: str, reaction_history, *, chapter_numbe
             continue
         issues.append({
             "type": "ai_flavor", "rule": "formulaic_reaction_window", "reactionFamily": family,
-            "severity": "error" if ai_gate and (count >= 4 or distinct >= 4) else "warning",
+            "severity": "error" if ai_gate and count >= _reaction_cap(family, history, chapter_number) else "warning",
             "quote": _issue_quote(hits[0]), "message": message,
             "suggestion": "保留必要反应，其余改为符合当前人物与情境的动作、台词或沉默。",
         })
@@ -306,10 +392,10 @@ def _motif_quote(chapter, tail, history, names):
 
 def _check_new_style(text, word_count, recent_chapters, names, add):
     prose_segments = [prose for _, prose in _narration(text)]
-    fillers = [(prose, match) for prose in prose_segments for match in _FILLER.finditer(prose)]
-    instant = sum(match[0] == "瞬间" for _, match in fillers)
-    if instant >= 6 or len(fillers) >= 12 and word_count > 0 and len(fillers) * 1000 >= word_count * 4.5:
-        prose, match = next((hit for hit in fillers if hit[1][0] == "瞬间"), fillers[0])
+    fillers = list(_pattern_hits(text, _FILLER))
+    instant = sum(hit[3][0] == "瞬间" for hit in fillers)
+    if any(_filler_excess(fillers, word_count)):
+        _, _, prose, match = next((hit for hit in fillers if hit[3][0] == "瞬间"), fillers[0])
         add("cliche_filler_density", _around_match(prose, match),
             f"叙述中填充词出现 {len(fillers)} 次，其中「瞬间」{instant} 次。",
             "保留需要强调的时点，其余用具体动作或直接转场表达。")
@@ -319,8 +405,9 @@ def _check_new_style(text, word_count, recent_chapters, names, add):
     mouths = [(prose, match) for prose in prose_segments for match in _MOUTH_ARC.finditer(prose)]
     if mouths:
         count = len(mouths)
-        combined = count + sum(len(_MOUTH_ARC.findall(prose)) for old in history for _, prose in _narration(old))
-        if count >= 2 or sum(bool(entry) for entry in history) >= 2 and combined >= 3:
+        excess, prior = _mouth_excess(count, history)
+        combined = count + prior
+        if excess:
             add("mouth_arc_cliche", _around_match(*mouths[0]),
                 f"本章出现 {count} 处嘴角套式，连同近章共 {combined} 处。",
                 "保留必要表情，其余改为与人物立场相符的动作、对话或沉默。")

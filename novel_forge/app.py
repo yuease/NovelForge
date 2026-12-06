@@ -24,11 +24,11 @@ from .evaluator import (
 )
 from .feed_transport import PUBLIC_FEEDS, FeedURLForbidden
 from .hotspots import HotspotsFeed, generate_concept
-from .llm import LLMError, test_connection
+from .llm import LLMError, resolved_connection_metadata, test_connection
 from .local_access import LocalAccessMiddleware, dev_ports, listen_settings
 from .memes import MemeStore, MemeSyncBusy, SyncOptionsError
 from .openai_siwc import OpenAISiwc, SiwcError
-from .pipeline import PipelineError, PipelineRuntime, _write
+from .pipeline import PipelineError, PipelineRuntime, _write, quota_resume_config
 from .prompt_budget import read_review_input_budget
 from .providers import ProviderCatalogError, list_model_catalog, sync_provider_models, update_model_settings
 from .rate_limits import seconds_until
@@ -350,10 +350,26 @@ def create_app(data_dir: Path | None = None, *, client=None):
                 app.state.worker.update_progress_status(job_id, "paused")
         elif action == "resume":
             job = await pipeline.resume_job(job_id, llm_config=config)
-            retry_at = (saved.get("error") or {}).get("retryAt")
-            before, after = saved.get("llmConfig") or {}, job.get("llmConfig") or {}
-            if (seconds_until(retry_at) or 0) > 0 and all(before.get(key) == after.get(key) for key in ("provider", "model")):
-                return {"job": job, "quotaPending": {"retryAt": retry_at}}
+            error = saved.get("error") or {}
+            retry_at = error.get("retryAt")
+            if (seconds_until(retry_at) or 0) > 0 and (error.get("quotaScope") or error.get("code") in {
+                "QUOTA_EXCEEDED", "HTTP_429", "OPENAI_RATE_LIMIT", "SIWC_RATE_LIMIT", "SIWC_USAGE_LIMIT",
+            }):
+                restored = await asyncio.to_thread(app.state.store.get_job_record, job_id)
+                effective = quota_resume_config(restored or {}, error)
+                fields = ("provider", "model", "baseUrl", "credentialFingerprint")
+                if not effective or not error.get("credentialFingerprint") or any(error.get(key) is None for key in fields):
+                    return {"job": job, "quotaUncertain": {
+                        "retryAt": retry_at, "reason": "旧记录缺少受限阶段或连接标识，无法确认当前连接是否仍受限。",
+                    }}
+                actual = await resolved_connection_metadata(
+                    provider=effective.get("provider"), model=effective.get("model"),
+                    base_url=effective.get("baseUrl"), api_key=effective.get("apiKey"),
+                    use_saved_connection=effective.get("useSavedConnection", False),
+                    siwc_profile=effective.get("siwcProfile"), store=app.state.store,
+                )
+                if actual and all(actual.get(key) == error[key] for key in fields):
+                    return {"job": job, "quotaPending": {"retryAt": retry_at}}
         elif action == "extend":
             job = await pipeline.extend_job(
                 job_id, **options(payload, "addChapters addWords targetTotalWords direction finalizeBook memeLevel memeSourceMode"),

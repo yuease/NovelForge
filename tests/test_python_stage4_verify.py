@@ -472,7 +472,7 @@ class ReviewIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("曾经的引航员", calls[4][1])
         self.assertNotIn("镇上识货人", calls[4][1])
 
-    async def test_reaction_never_masks_remote_review_and_can_degrade(self):
+    async def test_reaction_error_fast_fails_while_warning_runs_remote_review(self):
         history = {n: {"pupil": 1} for n in (5, 6, 8)}
         body = "白砚的瞳孔骤缩。" + _BODY
         with patch.object(verifier, "call_llm", new_callable=AsyncMock, return_value=_reply(factsDelta={"items": {}})) as model:
@@ -485,21 +485,21 @@ class ReviewIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["canCommitForReview"], gate)
                 self.assertEqual(result["verification"]["issues"][0]["rule"], "formulaic_reaction_window")
                 self.assertEqual(result["factsDelta"], None if gate else {"items": {}})
-            self.assertEqual(model.await_count, 2)
+                self.assertEqual(model.await_count, int(not gate))
 
-    async def test_reaction_keeps_remote_hard_evidence_in_the_verdict(self):
+    async def test_reaction_warning_keeps_remote_hard_evidence_in_the_verdict(self):
         history = {n: {"pupil": 1} for n in (5, 6, 8)}
         body = "白砚的瞳孔骤缩。" + _BODY
         verdict = _reply(issues=[{"type": "world_rule_conflict", "severity": "warning",
                                  "quote": "白砚推开仓门", "message": "仓门在满潮时封闭"}])
         with patch.object(verifier, "call_llm", new_callable=AsyncMock, return_value=verdict) as model:
             result = await verifier.verify_and_repair_chapter(
-                chapter_number=9, chapter_text=body, chapter_ai_gate=True, reaction_history=history, min_words=0,
+                chapter_number=9, chapter_text=body, chapter_ai_gate=False, reaction_history=history, min_words=0,
                 max_retries=0, degrade_on_verify_exhausted=True,
             )
         model.assert_awaited_once()
         self.assertFalse(result["canCommitForReview"])
-        self.assertEqual([issue["type"] for issue in result["verification"]["issues"]], ["ai_flavor", "world_rule_conflict"])
+        self.assertEqual({issue["type"] for issue in result["verification"]["issues"]}, {"ai_flavor", "world_rule_conflict"})
 
     async def test_delta_cleaned_during_verify_and_fallback(self):
         body = "盐铺花费200两，余额100两。"

@@ -160,6 +160,13 @@ def _extract_tool_calls(output_items):
     return calls
 
 
+def _terminal_error(code, message, response, *, reason=None):
+    error = SiwcError(code, 502, message, no_replay=True)
+    error.usage = response.get("usage")
+    error.finish_reason = reason
+    return error
+
+
 async def _stream_responses(service, epoch, body):
     chunks, done, done_items = {}, {}, {}
     refused = False
@@ -197,12 +204,13 @@ async def _stream_responses(service, epoch, body):
                 details = response.get("incomplete_details")
                 reason = details.get("reason") if isinstance(details, dict) else None
                 if reason == "max_output_tokens":
-                    return {"text": "", "finishReason": reason, "usage": {}, "toolCalls": [], "rawOutput": []}
-                raise SiwcError("SIWC_INCOMPLETE", 502, "ChatGPT 未完成该回复，已保留原内容。")
+                    raise _terminal_error("OUTPUT_TRUNCATED", "ChatGPT 输出被截断，请缩小任务范围或换模型后继续。",
+                                          response, reason=reason)
+                raise _terminal_error("SIWC_INCOMPLETE", "ChatGPT 未完成该回复，已保留原内容。", response, reason=reason)
             elif event_type == "response.completed":
                 service.require_epoch(epoch)
                 if not response or response.get("status", "completed") != "completed" or response.get("error"):
-                    raise SiwcError("SIWC_INVALID_STREAM", 502, "ChatGPT 未返回有效的完成事件。")
+                    raise _terminal_error("SIWC_INVALID_STREAM", "ChatGPT 未返回有效的完成事件。", response)
                 parts = {key: "".join(value) for key, value in chunks.items()}
                 parts.update(done)
                 parts.update(_visible_text(response))
@@ -214,7 +222,7 @@ async def _stream_responses(service, epoch, body):
                     raw_output = [item for item in raw_output if isinstance(item, dict)]
                 tool_calls = _extract_tool_calls(raw_output)
                 if refused or (not text.strip() and not tool_calls):
-                    raise SiwcError("SIWC_EMPTY_OUTPUT", 502, "ChatGPT 未返回可见回复。")
+                    raise _terminal_error("SIWC_EMPTY_OUTPUT", "ChatGPT 未返回可见回复。", response)
                 service.quota_limited = False
                 return {
                     "text": text,

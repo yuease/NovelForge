@@ -427,6 +427,29 @@ class SiwcTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, "SIWC_INVALID_STREAM")
         self.stream_content_type = "text/event-stream"
 
+    async def test_sse_terminal_errors_report_actual_usage_once_without_replay(self):
+        await self.connect()
+        usage = {"input_tokens": 120, "output_tokens": 100, "total_tokens": 220,
+                 "input_tokens_details": {"cached_tokens": 30}, "output_tokens_details": {"reasoning_tokens": 45}}
+        for event, response, expected in (
+            ("response.incomplete", {"incomplete_details": {"reason": "max_output_tokens"}}, "OUTPUT_TRUNCATED"),
+            ("response.incomplete", {"incomplete_details": {"reason": "content_filter"}}, "SIWC_INCOMPLETE"),
+            ("response.completed", {"status": "completed", "output": []}, "SIWC_EMPTY_OUTPUT"),
+        ):
+            with self.subTest(event=event, expected=expected):
+                self.stream_contents = events({"type": event, "response": {**response, "usage": usage}})
+                attempts, count = [], len(self.streams)
+                with self.assertRaises(LLMError) as caught:
+                    await call_llm(provider="openai-siwc", model=MODEL, store=self.store, siwc_context="chief-editor",
+                                   on_attempt=lambda *charge: attempts.append(charge))
+                self.assertEqual(caught.exception.code, expected)
+                self.assertTrue(caught.exception.no_replay)
+                self.assertEqual(len(self.streams), count + 1)
+                (charged, _, model), = attempts
+                self.assertEqual(model, MODEL)
+                self.assertEqual(charged, {"promptTokens": 120, "completionTokens": 100, "totalTokens": 220,
+                                          "cacheHitTokens": 30, "thoughtsTokens": 45})
+
     async def test_cancelled_stream_closes_and_does_not_leak_partial_output(self):
         await self.connect()
         waiting = asyncio.Event()
